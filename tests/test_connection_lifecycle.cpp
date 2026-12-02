@@ -32,6 +32,7 @@
 #include "sendspin/client.h"
 #include "sendspin/config.h"
 #include "sendspin/types.h"
+#include "ws_server.h"
 
 #include <gtest/gtest.h>
 #include <ixwebsocket/IXWebSocket.h>
@@ -67,6 +68,7 @@ namespace {
 // Distinct ports per test so a lingering socket from one scenario cannot bleed into the next.
 constexpr uint16_t PROBE_TEST_PORT = 18941;
 constexpr uint16_t OUTBOUND_TEST_PORT = 18942;
+constexpr uint16_t ORIGIN_TEST_PORT = 18943;
 constexpr uint16_t PROXY_LISTEN_PORT = 18951;
 constexpr uint16_t PROXY_BACKEND_PORT = 18952;
 constexpr uint16_t RACE_TEST_PORT = 18961;
@@ -129,6 +131,16 @@ bool socket_closed(int fd) {
         }
         // n > 0: bytes to discard; loop and look again
     }
+}
+
+/// Reads from @p fd until the end of a response head or EOF; returns what arrived.
+std::string read_response_head(int fd) {
+    std::string head;
+    char byte = 0;
+    while (head.find("\r\n\r\n") == std::string::npos && ::recv(fd, &byte, 1, 0) == 1) {
+        head.push_back(byte);
+    }
+    return head;
 }
 
 /// TCP relay that accepts one connection, sits on it without reading for delay_ms (the peer's
@@ -317,6 +329,61 @@ TEST(ConnectionLifecycle, JunkProbeDoesNotBlockRealServer) {
     // The established connection must have been untouched by the probe reap.
     EXPECT_TRUE(client.is_connected())
         << "reaping the held probes must not disturb the established connection";
+}
+
+// A WebSocket upgrade request that carries an Origin header is refused with a 403 and the socket
+// closed, and never reaches the new-connection callback, whatever the header name's case and even
+// with an empty value (connection.md "Server Initiated Connections"). Drives the host listener on
+// its own: its callback is the library's only way in. ESP is compile-only.
+TEST(ConnectionLifecycle, UpgradeWithOriginIsRefused) {
+    SendspinWsServer server;
+    server.set_port(ORIGIN_TEST_PORT);
+    std::atomic<int> delivered{0};
+    server.set_new_connection_callback([&](const std::shared_ptr<SendspinServerConnection>&) {
+        delivered.fetch_add(1);
+        return false;  // refused: the listener closes the socket
+    });
+    ASSERT_TRUE(server.start(false, 0, 0));
+
+    struct Row {
+        const char* label;
+        const char* origin_line;
+        bool refused;
+    };
+    const Row rows[] = {
+        {"Origin header", "Origin: http://example.com\r\n", true},
+        {"lowercase name", "origin: http://example.com\r\n", true},
+        {"empty value", "Origin:\r\n", true},
+        {"Control: no Origin", "", false},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.label);
+        const int delivered_before = delivered.load();
+        const int fd = connect_loopback(ORIGIN_TEST_PORT);
+        ASSERT_GE(fd, 0);
+        const std::string request = std::string("GET /sendspin HTTP/1.1\r\n"
+                                                "Host: 127.0.0.1\r\n"
+                                                "Upgrade: websocket\r\n"
+                                                "Connection: Upgrade\r\n"
+                                                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                                                "Sec-WebSocket-Version: 13\r\n") +
+                                    row.origin_line + "\r\n";
+        ASSERT_EQ(::send(fd, request.data(), request.size(), 0),
+                  static_cast<ssize_t>(request.size()));
+        const std::string head = read_response_head(fd);
+        if (row.refused) {
+            ASSERT_EQ(head.rfind("HTTP/1.1 403", 0), 0U) << head;
+            char byte = 0;
+            EXPECT_EQ(::recv(fd, &byte, 1, 0), 0) << "the refused socket must be closed";
+            // The socket is closed, so its handler has returned without a delivery.
+            EXPECT_EQ(delivered.load(), delivered_before);
+        } else {
+            ASSERT_EQ(head.rfind("HTTP/1.1 101", 0), 0U) << head;
+            // The callback runs after the 101 is written; unbounded, a missing one hangs.
+            wait_until([&] { return delivered.load() == delivered_before + 1; });
+        }
+        ::close(fd);
+    }
 }
 
 // An outbound connect_to() through a slow network (upgrade stalled ~8 s, past every short

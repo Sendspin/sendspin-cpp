@@ -37,10 +37,11 @@ class SendspinServerConnection;
  *
  * Wraps an IXWebSocket server listening on the configured port. A SendspinServerConnection is
  * created and delivered via the NewConnectionCallback only once the peer completes the WebSocket
- * upgrade (the Open event); sockets that never complete the handshake are closed by IXWebSocket's
- * server-side handshake timeout, which start() pins explicitly (WS_HANDSHAKE_TIMEOUT_SECS, 3 s)
- * so the bound cannot be silently rescoped by an IXWebSocket upgrade. Such sockets are invisible
- * to the rest of the library. A connection's messages and its close go to the connection itself
+ * upgrade (the Open event). A socket whose upgrade request is not complete within
+ * WS_HANDSHAKE_TIMEOUT_SECS (3 s, pinned so an IXWebSocket upgrade cannot silently rescope it), or
+ * that carries an Origin header, is closed before the handshake (OriginCheckingServer), and one
+ * that then fails the handshake is closed by IXWebSocket; such sockets are invisible to the rest of
+ * the library. A connection's messages and its close go to the connection itself
  * (SendspinServerConnection::handle_message(), SendspinConnection::notify_transport_closed()),
  * which hands them to the protocol task.
  *
@@ -120,6 +121,10 @@ public:
     }
 
 protected:
+    /// @brief The IXWebSocket server start() runs, which refuses an upgrade request carrying an
+    /// Origin header before the handshake (defined in ws_server.cpp)
+    class OriginCheckingServer;
+
     // Struct fields
 
     NewConnectionCallback new_connection_callback_;

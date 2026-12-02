@@ -18,15 +18,21 @@
 #include "platform/logging.h"
 #include "platform/time.h"
 #include "server_connection.h"
+#include <ixwebsocket/IXCancellationRequest.h>
 #include <ixwebsocket/IXConnectionState.h>
+#include <ixwebsocket/IXHttp.h>
 #include <ixwebsocket/IXNetSystem.h>
+#include <ixwebsocket/IXSocket.h>
 #include <ixwebsocket/IXSocketServer.h>
 #include <ixwebsocket/IXWebSocket.h>
+#include <ixwebsocket/IXWebSocketHttpHeaders.h>
 #include <ixwebsocket/IXWebSocketMessage.h>
 #include <ixwebsocket/IXWebSocketMessageType.h>
 
 #include <atomic>
 #include <cstddef>
+#include <memory>
+#include <string>
 #include <utility>
 
 namespace sendspin {
@@ -41,6 +47,64 @@ static const char* const TAG = "sendspin.ws_server";
 /// ws_server.h depends on the bound existing, so it is pinned here explicitly rather than
 /// inherited from a dependency default an IXWebSocket upgrade could silently rescope.
 static constexpr int WS_HANDSHAKE_TIMEOUT_SECS = 3;
+
+/// @brief IXWebSocket server that refuses an upgrade request carrying an Origin header with a 403
+/// before the handshake, so the connection callback never sees it (connection.md "Server
+/// Initiated Connections").
+class SendspinWsServer::OriginCheckingServer final : public ix::WebSocketServer {
+public:
+    using ix::WebSocketServer::WebSocketServer;
+
+private:
+    /// @brief Runs on the socket's own IXWebSocket thread. Reads the request under the handshake
+    /// deadline and hands it to the handshake, which then does not read it again (the shape of
+    /// IXWebSocket's own HttpServer::handleConnection()).
+    void handleConnection(std::unique_ptr<ix::Socket> socket,
+                          std::shared_ptr<ix::ConnectionState> state) override {
+        ix::HttpRequestPtr request = read_upgrade_request(socket);
+        if (request == nullptr) {
+            SS_LOGD(TAG, "Closing a socket whose upgrade request is malformed or late");
+            send_refusal(socket, "400 Bad Request");
+        } else if (request->headers.find("Origin") != request->headers.end()) {
+            // The header map compares names case-insensitively.
+            SS_LOGW(TAG, "Refusing a WebSocket upgrade that carries an Origin header");
+            send_refusal(socket, "403 Forbidden");
+        } else {
+            this->handleUpgrade(std::move(socket), state, std::move(request));
+        }
+        state->setTerminated();
+    }
+
+    /// @brief Reads an upgrade request's line and headers under the handshake deadline, as
+    /// IXWebSocket's own handshake does, leaving any body unread.
+    /// @return The request, or nullptr when it is malformed or not complete by the deadline.
+    static ix::HttpRequestPtr read_upgrade_request(std::unique_ptr<ix::Socket>& socket) {
+        std::atomic<bool> cancel{false};
+        const ix::CancellationRequest deadline =
+            ix::makeCancellationRequestWithTimeout(WS_HANDSHAKE_TIMEOUT_SECS, cancel);
+        const auto [line_read, line] = socket->readLine(deadline);
+        if (!line_read) {
+            return nullptr;
+        }
+        auto [headers_read, headers] = ix::parseHttpHeaders(socket, deadline);
+        if (!headers_read) {
+            return nullptr;
+        }
+        const auto [method, uri, version] = ix::Http::parseRequestLine(line);
+        return std::make_shared<ix::HttpRequest>(uri, method, version, std::string(), headers);
+    }
+
+    /// @brief Answers an upgrade request with @p status and no body; the socket closes when the
+    /// caller drops it.
+    static void send_refusal(std::unique_ptr<ix::Socket>& socket, const char* status) {
+        // Bounded like IXWebSocket's own handshake error response (WebSocketHandshake).
+        std::atomic<bool> cancel{false};
+        const ix::CancellationRequest give_up = ix::makeCancellationRequestWithTimeout(1, cancel);
+        socket->writeBytes(std::string("HTTP/1.1 ") + status +
+                               "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                           give_up);
+    }
+};
 
 SendspinWsServer::~SendspinWsServer() {
     this->stop();
@@ -64,7 +128,7 @@ bool SendspinWsServer::start(bool /*task_stack_in_psram*/, unsigned /*task_prior
     // Create IXWebSocket server on the configured port. max_connections_ is enforced here (IX
     // closes surplus sockets at accept), so the configured budget is real on host, matching the
     // ESP build's httpd max_open_sockets.
-    this->server_ = std::make_unique<ix::WebSocketServer>(
+    this->server_ = std::make_unique<OriginCheckingServer>(
         this->server_port_, "0.0.0.0", ix::SocketServer::kDefaultTcpBacklog, this->max_connections_,
         WS_HANDSHAKE_TIMEOUT_SECS);
 
@@ -88,11 +152,10 @@ bool SendspinWsServer::start(bool /*task_stack_in_psram*/, unsigned /*task_prior
             SS_LOGD(TAG, "Accepted connection (synthetic sockfd %d), awaiting WS upgrade",
                     synthetic_sockfd);
 
-            // This callback fires at TCP accept, before the WebSocket handshake. Nothing is
-            // created or delivered here: a socket that never completes the handshake (port scan,
-            // health check, plain HTTP) is IXWebSocket's problem; its server-side handshake timeout
-            // (3 s) closes such sockets without ever surfacing an event. The manager only ever
-            // learns about connections that reach Open.
+            // This callback fires once OriginCheckingServer has read the upgrade request, before
+            // the WebSocket handshake. Nothing is created or delivered here: a socket that fails
+            // the handshake (a plain HTTP request, say) is closed by IXWebSocket without ever
+            // surfacing an event. The manager only ever learns about connections that reach Open.
             //
             // The connection delivered for this socket, observed (the manager is its long-term
             // owner). Filled at Open so the Close event can report the connection by identity. A

@@ -542,6 +542,9 @@ public:
                                     options.psk_category.value_or("")),
           options_(std::move(options)) {
         this->ws_.setUrl(url);
+        // connection.md "Server Initiated Connections": a server sends no Origin header, and the
+        // client refuses an upgrade that carries one.
+        this->ws_.setDisabledDefaultHeaders({"Origin"});
         this->ws_.disableAutomaticReconnection();
         this->ws_.setOnMessageCallback(
             [this](const ix::WebSocketMessagePtr& msg) { this->on_message(msg); });

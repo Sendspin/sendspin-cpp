@@ -114,15 +114,17 @@ bool SendspinWsServer::start(bool task_stack_in_psram, unsigned task_priority,
     // There is no fallback path: no version fires both (skip-GET builds return before invoking the
     // handler), and delivery is idempotent regardless. The component's Kconfig selects the option
     // wherever it exists, and the version-gated error below trips if a future IDF breaks that.
-    const httpd_uri_t sendspin_ws_uri = {.uri = "/sendspin",
-                                         .method = HTTP_GET,
-                                         .handler = SendspinWsServer::websocket_handler,
-                                         .user_ctx = static_cast<void*>(this),
-                                         .is_websocket = true,
-                                         .handle_ws_control_frames = false,
-                                         .supported_subprotocol = nullptr,
+    const httpd_uri_t sendspin_ws_uri = {
+        .uri = "/sendspin",
+        .method = HTTP_GET,
+        .handler = SendspinWsServer::websocket_handler,
+        .user_ctx = static_cast<void*>(this),
+        .is_websocket = true,
+        .handle_ws_control_frames = false,
+        .supported_subprotocol = nullptr,
+        .ws_pre_handshake_cb = SendspinWsServer::check_upgrade_origin,
 #ifdef CONFIG_HTTPD_WS_POST_HANDSHAKE_CB_SUPPORT
-                                         .ws_post_handshake_cb = SendspinWsServer::websocket_handler
+        .ws_post_handshake_cb = SendspinWsServer::websocket_handler
 #endif
     };
 
@@ -356,6 +358,20 @@ void SendspinWsServer::close_callback(httpd_handle_t handle, int sockfd) {
     // SHUT_RD (not SHUT_RDWR) lets the FIN still go out cleanly.
     shutdown(sockfd, SHUT_RD);
     close(sockfd);
+}
+
+esp_err_t SendspinWsServer::check_upgrade_origin(httpd_req_t* req) {
+    // A one-byte buffer holds only the terminator, so the lookup reports ESP_ERR_NOT_FOUND only
+    // when the header is absent: an empty Origin still counts as carried.
+    char value = '\0';
+    if (httpd_req_get_hdr_value_str(req, "Origin", &value, sizeof(value)) == ESP_ERR_NOT_FOUND) {
+        return ESP_OK;
+    }
+    SS_LOGW(TAG, "Refusing a WebSocket upgrade that carries an Origin header");
+    // The shape of httpd's own refusals (httpd_req_handle_err()): the ESP_FAIL closes the session
+    // whether or not the response went out.
+    httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, nullptr);
+    return ESP_FAIL;
 }
 
 SS_HOT esp_err_t SendspinWsServer::websocket_handler(httpd_req_t* req) {

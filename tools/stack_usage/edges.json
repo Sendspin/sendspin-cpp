@@ -114,6 +114,7 @@
    "httpd_process_session"
   ],
   "httpd_uri": [
+   "sym:SendspinWsServer20check_upgrade_origin",
    "sym:SendspinWsServer17websocket_handler"
   ],
   "httpd_ws_get_frame_type": [
