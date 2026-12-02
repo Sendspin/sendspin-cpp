@@ -828,8 +828,8 @@ struct SourceRoleConfig {
     uint8_t bit_depth{16};    ///< Bits per sample: 16, 24 (3 packed bytes), or 32 (16 for OPUS)
     bool psram_stack{false};  ///< Allocate the source task stack in PSRAM (ESP-IDF only)
     /// @deprecated Ignored: every source reports its signal (SourceRole::set_signal()). Removed
-    /// in v0.11.0.
-    [[deprecated("ignored; delete the assignment, removed in v0.11.0")]] bool line_sense{false};
+    /// in v0.12.0.
+    [[deprecated("ignored; delete the assignment, removed in v0.12.0")]] bool line_sense{false};
 };
 
 #pragma GCC diagnostic pop
