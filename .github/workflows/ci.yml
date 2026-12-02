@@ -96,8 +96,8 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-test-${{ github.sha }}
-          restore-keys: ccache-test-
+          key: ccache-test-asan-${{ github.sha }}
+          restore-keys: ccache-test-asan-
 
       - name: Configure CMake
         # BUILD_EXAMPLES=OFF so the test job configures only sendspin + tests and skips the
@@ -116,7 +116,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-test-${{ github.sha }}
+          key: ccache-test-asan-${{ github.sha }}
 
       - name: Run tests
         run: ctest --test-dir build-tests --output-on-failure
