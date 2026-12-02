@@ -250,9 +250,9 @@ public:
 
     /// @brief Takes the latest snapshot, if one was published since the last take. Protocol task
     /// only.
-    /// @param[out] out Receives the snapshot.
+    /// @param[out] out Receives the snapshot; left as it is when none is waiting.
     /// @return false when no snapshot is waiting.
-    bool take_state(ClientStateMessage& out);
+    bool take_state(std::optional<ClientStateMessage>& out);
 
     /// @brief Merges lifecycle requests into the waiting ones and wakes the task. Any thread.
     ///

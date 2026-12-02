@@ -199,12 +199,12 @@ void ProtocolTask::publish_state(const ClientStateMessage& state) {
     this->wake();
 }
 
-bool ProtocolTask::take_state(ClientStateMessage& out) {
+bool ProtocolTask::take_state(std::optional<ClientStateMessage>& out) {
     std::lock_guard<std::mutex> lock(this->command_mutex_);
     if (!this->latest_state_.has_value()) {
         return false;
     }
-    out = *this->latest_state_;
+    out = this->latest_state_;
     this->latest_state_.reset();
     return true;
 }
