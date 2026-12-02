@@ -559,8 +559,8 @@ TEST(ClientStateForRoles, CarriesOnlyTheGivenRoles) {
     }
 }
 
-// roles/player/v1.md "Output delay": a client that holds a pairing record does not list
-// set_output_delay on an unpaired session. The commands it lists on every session stay.
+// roles/player/v1.md "Output delay" and "Multichannel Groups": a client that holds a pairing record
+// does not list set_output_delay or set_multichannel_group on an unpaired session. The commands it lists on every session stay.
 TEST(WithholdPairedOnlyCommands, LeavesOutOnlyThePairedOnlyCommands) {
     using Commands = EnumSet<SendspinPlayerCommand>;
     struct Row {
@@ -576,6 +576,9 @@ TEST(WithholdPairedOnlyCommands, LeavesOutOnlyThePairedOnlyCommands) {
          {SendspinPlayerCommand::VOLUME, SendspinPlayerCommand::MUTE,
           SendspinPlayerCommand::SET_OUTPUT_DELAY},
          {SendspinPlayerCommand::VOLUME, SendspinPlayerCommand::MUTE}},
+        {"set_multichannel_group",
+         {SendspinPlayerCommand::VOLUME, SendspinPlayerCommand::SET_MULTICHANNEL_GROUP},
+         {SendspinPlayerCommand::VOLUME}},
     };
     for (const Row& row : rows) {
         SCOPED_TRACE(row.name);

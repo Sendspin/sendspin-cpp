@@ -194,7 +194,10 @@ public:
 /// runtime event: `KEYPAIR` when none is stored, and `PAIRING_PSK` when none is stored and
 /// `SendspinClientConfig::pairing_psk` is unset. After a server renamed the client,
 /// `start()` also writes `CLIENT_NAME` into a provider that differs from the previous `start()`'s
-/// and holds none.
+/// and holds none. With PlayerRoleConfig::multichannel_group_adjustable on, it does the same with
+/// `MULTICHANNEL_GROUP` for the group the player has, and also writes a group
+/// PlayerRole::update_multichannel_group() set while the client was stopped, unless the provider
+/// already stores it.
 ///
 /// Re-entrancy: implementations must not call back into the library from inside
 /// read_blob/write_blob/commit. Every call is made from the middle of a library step that is
@@ -937,7 +940,8 @@ private:
     /// @brief Builds the client/state snapshot publish_state() hands the protocol task: the
     /// availability, the client object and every role's state object. Main loop only, where that
     /// state lives.
-    ClientStateMessage build_client_state() const;
+    /// @return The snapshot, valid until the next call.
+    const ClientStateMessage& build_client_state();
 
     // ========================================
     // Message processing
@@ -972,10 +976,11 @@ private:
     /// with the first measurement.
     void publish_client_state(SendspinConnection* conn);
 
-    /// @brief Makes `snapshot` the client/state every admitted connection's is built from, and
-    /// sends each admitted connection its copy (publish_client_state()). An unavailable snapshot
-    /// first ends the source's input stream. Protocol task only.
-    void adopt_client_state(const ClientStateMessage& snapshot);
+    /// @brief Takes the newest client/state snapshot the main loop published, if one is waiting,
+    /// as the one every admitted connection's client/state is built from, and sends each admitted
+    /// connection its copy (publish_client_state()). An unavailable snapshot first ends the
+    /// source's input stream. Protocol task only.
+    void adopt_client_state();
 
     /// @brief Whether the adopted client/state snapshot reports the client available; false before
     /// the first is adopted (adopt_client_state()). Protocol task only.

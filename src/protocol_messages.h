@@ -74,8 +74,12 @@ constexpr size_t MAX_FRIENDLY_NAME_BYTES = 64;
 /// @brief The server's friendly name from server/hello
 using ServerName = InlineText<MAX_FRIENDLY_NAME_BYTES>;
 
-/// @brief The client's own name
+/// @brief The client's own name, or its multichannel group's
 using FriendlyName = InlineText<MAX_FRIENDLY_NAME_BYTES>;
+
+/// @brief Whether `text` goes out in a JSON string as valid JSON and UTF-8: well-formed UTF-8 whose
+/// only control characters below U+0020 are the five JSON has a short escape for (\b \f \n \r \t)
+bool is_sendable_text(std::string_view text);
 
 /// @brief Role field values for binary message type bytes
 ///
@@ -498,13 +502,15 @@ inline const char* to_cstr(SendspinPlayerCommand cmd) {
             return "mute";
         case SendspinPlayerCommand::SET_OUTPUT_DELAY:
             return "set_output_delay";
+        case SendspinPlayerCommand::SET_MULTICHANNEL_GROUP:
+            return "set_multichannel_group";
         default:
             return "unknown";
     }
 }
 
 inline std::optional<SendspinPlayerCommand> player_command_from_string(std::string_view str) {
-    return enum_from_string<SendspinPlayerCommand::SET_OUTPUT_DELAY>(str);
+    return enum_from_string<SendspinPlayerCommand::SET_MULTICHANNEL_GROUP>(str);
 }
 
 /// @brief Player capabilities advertised to the server during the hello handshake, viewing the
@@ -548,6 +554,37 @@ inline bool is_opus_sample_rate(uint32_t sample_rate) {
     return std::find(RATES.begin(), RATES.end(), sample_rate) != RATES.end();
 }
 
+/// @brief Longest channel of a multichannel group speaker, in UTF-8 bytes (roles/player/v1.md
+/// "client/state player object")
+constexpr size_t MAX_CHANNEL_BYTES = 32;
+
+/// @brief Most speakers one player drives in its multichannel group
+constexpr size_t MAX_MULTICHANNEL_SPEAKERS = 8;
+
+/// @brief Whether a multichannel group's speaker count is the 1 to MAX_MULTICHANNEL_SPEAKERS
+/// roles/player/v1.md "client/state player object" allows
+constexpr bool is_multichannel_group_size(size_t speakers) {
+    return speakers != 0 && speakers <= MAX_MULTICHANNEL_SPEAKERS;
+}
+
+/// @brief The multichannel group the player holds (roles/player/v1.md "Multichannel Groups"), its
+/// text inline
+struct MultichannelGroupState {
+    IdText id{};
+    std::optional<FriendlyName> name{};
+    /// @brief Each speaker's channel, in the order of the channels in the player's stream
+    InlineVector<InlineText<MAX_CHANNEL_BYTES>, MAX_MULTICHANNEL_SPEAKERS> channels{};
+
+    /// @brief Makes this the group `id` names, with `name` and no speaker yet. Both are within
+    /// their limits, so each fits.
+    void assign(std::string_view id, std::optional<std::string_view> name);
+
+    /// @brief Adds a speaker after the last, its channel at most MAX_CHANNEL_BYTES
+    void add_channel(std::string_view channel);
+
+    bool operator==(const MultichannelGroupState& other) const;
+};
+
 /// @brief Player state reported by the client to the server in client/state messages
 struct ClientPlayerStateObject {
     std::optional<uint8_t> volume;
@@ -556,6 +593,7 @@ struct ClientPlayerStateObject {
     uint16_t required_lead_time_ms{};
     uint16_t min_buffer_ms{};
     EnumSet<SendspinPlayerCommand> supported_commands{};
+    std::optional<MultichannelGroupState> multichannel_group{};
 };
 
 // --- controller_role.h ---
@@ -1063,9 +1101,11 @@ inline ClientStateMessage client_state_for_roles(const ClientStateMessage& snaps
 }
 
 /// @brief Removes from `commands` those a client that holds a pairing record offers only on
-/// paired sessions (roles/player/v1.md "Output delay"): set_output_delay
+/// paired sessions (roles/player/v1.md "Output delay" and "client/state player object"):
+/// set_output_delay and set_multichannel_group
 inline void withhold_paired_only_commands(EnumSet<SendspinPlayerCommand>& commands) {
     commands.erase(SendspinPlayerCommand::SET_OUTPUT_DELAY);
+    commands.erase(SendspinPlayerCommand::SET_MULTICHANNEL_GROUP);
 }
 
 /// @brief Outgoing client-stream/start message announcing the source's input stream format
@@ -1278,6 +1318,29 @@ enum class ClientCommandOutcome : uint8_t {
 /// "server/command")
 /// @param name Receives the name of a set_name.
 ClientCommandOutcome process_server_command_client(JsonObject root, FriendlyName* name);
+
+/// @brief Whether `text` is 43 base64url characters, the form of a group or multichannel group id
+bool is_base64url_id(std::string_view text);
+
+/// @brief What check_multichannel_group() found in a player command
+enum class MultichannelGroupOutcome : uint8_t {
+    SET,       ///< A multichannel group to store (read_multichannel_group())
+    REMOVE,    ///< No multichannel group: the stored one is removed
+    IGNORED,   ///< A multichannel_group that is malformed or has a channel that is not sendable
+               ///< (is_sendable_text()); logged
+    REJECTED,  ///< A value outside its range or form: a protocol error
+};
+
+/// @brief Checks the multichannel_group of a player command (roles/player/v1.md "server/command
+/// player object") without copying it
+/// @return REJECTED for a value outside its range or form anywhere in the group, whatever else it
+///         holds; otherwise IGNORED for a group that is malformed or has a channel that is not
+///         sendable; otherwise SET, or REMOVE for no group.
+MultichannelGroupOutcome check_multichannel_group(JsonVariantConst group);
+
+/// @brief Copies a multichannel_group check_multichannel_group() found SET into `out`, the control
+/// characters in its name replaced (replace_control_characters())
+void read_multichannel_group(JsonVariantConst group, MultichannelGroupState* out);
 
 /// @brief Reads a text field of a server/state metadata object, at most `cap` bytes
 /// (roles/metadata/v1.md "server/state metadata object")
