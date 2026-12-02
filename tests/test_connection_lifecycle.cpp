@@ -55,6 +55,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <string>
 #include <thread>
@@ -69,6 +70,7 @@ namespace {
 constexpr uint16_t PROBE_TEST_PORT = 18941;
 constexpr uint16_t OUTBOUND_TEST_PORT = 18942;
 constexpr uint16_t ORIGIN_TEST_PORT = 18943;
+constexpr uint16_t DUAL_STACK_TEST_PORT = 18944;
 constexpr uint16_t PROXY_LISTEN_PORT = 18951;
 constexpr uint16_t PROXY_BACKEND_PORT = 18952;
 constexpr uint16_t RACE_TEST_PORT = 18961;
@@ -101,20 +103,56 @@ FakeEncryptedServerOptions rank_zero_peer_options() {
     return options;
 }
 
-int connect_loopback(uint16_t port) {
-    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+/// Connects to @p port on the loopback address of @p family (AF_INET or AF_INET6).
+int connect_loopback(uint16_t port, int family = AF_INET) {
+    int fd = ::socket(family, SOCK_STREAM, 0);
     if (fd < 0) {
         return -1;
     }
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = htons(port);
-    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    int result = -1;
+    if (family == AF_INET6) {
+        sockaddr_in6 addr{};
+        addr.sin6_family = AF_INET6;
+        addr.sin6_addr = in6addr_loopback;
+        addr.sin6_port = htons(port);
+        result = ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    } else {
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(port);
+        result = ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    }
+    if (result != 0) {
         ::close(fd);
         return -1;
     }
     return fd;
+}
+
+/// Whether this host can bind the IPv6 loopback address (some CI containers have no IPv6).
+bool ipv6_loopback_available() {
+    const int fd = ::socket(AF_INET6, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return false;
+    }
+    sockaddr_in6 addr{};
+    addr.sin6_family = AF_INET6;
+    addr.sin6_addr = in6addr_loopback;
+    const bool bound = ::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0;
+    ::close(fd);
+    return bound;
+}
+
+/// A WebSocket upgrade request for /sendspin with @p extra_headers (each ending in CRLF).
+std::string upgrade_request(const char* extra_headers) {
+    return std::string("GET /sendspin HTTP/1.1\r\n"
+                       "Host: localhost\r\n"
+                       "Upgrade: websocket\r\n"
+                       "Connection: Upgrade\r\n"
+                       "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                       "Sec-WebSocket-Version: 13\r\n") +
+           extra_headers + "\r\n";
 }
 
 /// Non-blocking check for EOF/reset on a raw socket. Drains any pending bytes (a goodbye frame
@@ -361,13 +399,7 @@ TEST(ConnectionLifecycle, UpgradeWithOriginIsRefused) {
         const int delivered_before = delivered.load();
         const int fd = connect_loopback(ORIGIN_TEST_PORT);
         ASSERT_GE(fd, 0);
-        const std::string request = std::string("GET /sendspin HTTP/1.1\r\n"
-                                                "Host: 127.0.0.1\r\n"
-                                                "Upgrade: websocket\r\n"
-                                                "Connection: Upgrade\r\n"
-                                                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-                                                "Sec-WebSocket-Version: 13\r\n") +
-                                    row.origin_line + "\r\n";
+        const std::string request = upgrade_request(row.origin_line);
         ASSERT_EQ(::send(fd, request.data(), request.size(), 0),
                   static_cast<ssize_t>(request.size()));
         const std::string head = read_response_head(fd);
@@ -382,6 +414,38 @@ TEST(ConnectionLifecycle, UpgradeWithOriginIsRefused) {
             // The callback runs after the 101 is written; unbounded, a missing one hangs.
             wait_until([&] { return delivered.load() == delivered_before + 1; });
         }
+        ::close(fd);
+    }
+}
+
+// The host listener accepts a WebSocket upgrade over IPv4 and, where the host has an IPv6
+// loopback, over IPv6 on the same port.
+TEST(ConnectionLifecycle, ListenerAcceptsIpv4AndIpv6) {
+    SendspinWsServer server;
+    server.set_port(DUAL_STACK_TEST_PORT);
+    std::atomic<int> delivered{0};
+    server.set_new_connection_callback([&](const std::shared_ptr<SendspinServerConnection>&) {
+        delivered.fetch_add(1);
+        return false;  // refused: the listener closes the socket
+    });
+    ASSERT_TRUE(server.start(false, 0, 0));
+
+    std::vector<std::pair<const char*, int>> families = {{"IPv4", AF_INET}};
+    if (ipv6_loopback_available()) {
+        families.emplace_back("IPv6", AF_INET6);
+    }
+    for (const auto& [label, family] : families) {
+        SCOPED_TRACE(label);
+        const int delivered_before = delivered.load();
+        const int fd = connect_loopback(DUAL_STACK_TEST_PORT, family);
+        ASSERT_GE(fd, 0) << "connect failed: " << std::strerror(errno);
+        const std::string request = upgrade_request("");
+        ASSERT_EQ(::send(fd, request.data(), request.size(), 0),
+                  static_cast<ssize_t>(request.size()));
+        const std::string head = read_response_head(fd);
+        ASSERT_EQ(head.rfind("HTTP/1.1 101", 0), 0U) << head;
+        // The callback runs after the 101 is written; unbounded, a missing one hangs.
+        wait_until([&] { return delivered.load() == delivered_before + 1; });
         ::close(fd);
     }
 }

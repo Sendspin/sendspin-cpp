@@ -29,9 +29,14 @@
 #include <ixwebsocket/IXWebSocketMessage.h>
 #include <ixwebsocket/IXWebSocketMessageType.h>
 
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <string>
 #include <utility>
@@ -48,6 +53,37 @@ static const char* const TAG = "sendspin.ws_server";
 /// ws_server.h depends on the bound existing, so it is pinned here explicitly rather than
 /// inherited from a dependency default an IXWebSocket upgrade could silently rescope.
 static constexpr int WS_HANDSHAKE_TIMEOUT_SECS = 3;
+
+/// @brief A wildcard address start() tries to listen on.
+struct ListenAddress {
+    const char* host;
+    int family;
+};
+
+/// @brief The addresses start() tries in order, keeping the first that binds. The IPv4 entry
+/// covers a host with IPv6 disabled or not dual-stack (ipv6_wildcard_is_dual_stack()).
+static constexpr ListenAddress LISTEN_ADDRESSES[] = {{"::", AF_INET6}, {"0.0.0.0", AF_INET}};
+
+/// @brief Whether a socket bound to "::" also accepts IPv4 peers. IXWebSocket opens and binds the
+/// socket inside listen() and never sets IPV6_V6ONLY, so the platform default decides: read here
+/// on Linux and macOS (off unless an admin turned it on), assumed IPv6-only elsewhere.
+static bool ipv6_wildcard_is_dual_stack() {
+#if defined(__linux__)
+    std::FILE* file = std::fopen("/proc/sys/net/ipv6/bindv6only", "r");
+    if (file == nullptr) {
+        return false;
+    }
+    const int value = std::fgetc(file);
+    std::fclose(file);
+    return value == '0';
+#elif defined(__APPLE__)
+    int v6only = 1;
+    size_t size = sizeof(v6only);
+    return sysctlbyname("net.inet6.ip6.v6only", &v6only, &size, nullptr, 0) == 0 && v6only == 0;
+#else
+    return false;
+#endif
+}
 
 /// @brief IXWebSocket server that refuses an upgrade request carrying an Origin header with a 403
 /// before the handshake, so the connection callback never sees it (connection.md "Server
@@ -130,12 +166,35 @@ bool SendspinWsServer::start(bool /*task_stack_in_psram*/, unsigned /*task_prior
         return false;
     }
 
-    // Create IXWebSocket server on the configured port. max_connections_ is enforced here (IX
+    SS_LOGI(TAG, "Starting server on port: %u (max connections: %d)",
+            static_cast<unsigned int>(this->server_port_), this->max_connections_);
+
+    // Create the IXWebSocket server on the configured port. Its address family is fixed at
+    // construction, so each address gets its own server. max_connections_ is enforced here (IX
     // closes surplus sockets at accept), so the configured budget is real on host, matching the
     // ESP build's httpd max_open_sockets.
-    this->server_ = std::make_unique<OriginCheckingServer>(
-        this->server_port_, "0.0.0.0", ix::SocketServer::kDefaultTcpBacklog, this->max_connections_,
-        WS_HANDSHAKE_TIMEOUT_SECS);
+    const bool dual_stack = ipv6_wildcard_is_dual_stack();
+    std::string last_error;
+    for (const ListenAddress& address : LISTEN_ADDRESSES) {
+        if (address.family == AF_INET6 && !dual_stack) {
+            continue;
+        }
+        this->server_ = std::make_unique<OriginCheckingServer>(
+            this->server_port_, address.host, ix::SocketServer::kDefaultTcpBacklog,
+            this->max_connections_, WS_HANDSHAKE_TIMEOUT_SECS, address.family);
+        auto result = this->server_->listen();
+        if (result.first) {
+            SS_LOGD(TAG, "Listening on %s", address.host);
+            break;
+        }
+        SS_LOGD(TAG, "Could not listen on %s: %s", address.host, result.second.c_str());
+        this->server_.reset();
+        last_error = std::move(result.second);
+    }
+    if (this->server_ == nullptr) {
+        SS_LOGE(TAG, "Error starting server: %s", last_error.c_str());
+        return false;
+    }
 
     this->server_->setOnConnectionCallback(
         [this](const std::weak_ptr<ix::WebSocket>& weak_ws,
@@ -227,16 +286,6 @@ bool SendspinWsServer::start(bool /*task_stack_in_psram*/, unsigned /*task_prior
                 }
             });
         });
-
-    SS_LOGI(TAG, "Starting server on port: %u (max connections: %d)",
-            static_cast<unsigned int>(this->server_port_), this->max_connections_);
-
-    auto result = this->server_->listen();
-    if (!result.first) {
-        SS_LOGE(TAG, "Error starting server: %s", result.second.c_str());
-        this->server_.reset();
-        return false;
-    }
 
     this->server_->start();
     return true;
