@@ -33,6 +33,7 @@
 #include <ArduinoJson.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -1734,7 +1735,45 @@ TEST(Protocol, ClientHelloFitsMeasuresTheLongestHello) {
         const std::string name(row.size - wire_size(msg), 'n');
         msg.name = name;
         ASSERT_EQ(wire_size(msg), row.size);
-        EXPECT_EQ(client_hello_fits(msg), row.expect_fits);
+        EXPECT_EQ(client_hello_fits(msg, false), row.expect_fits);
+    }
+}
+
+// A server can rename a client whose name is adjustable to any name it would accept, so
+// client_hello_fits() measures that hello with the longest: 64 bytes that each escape to two.
+TEST(Protocol, ClientHelloFitsMeasuresAnAdjustableNameAtItsLongest) {
+    constexpr size_t CAP = 16384;
+    const auto wire_size = [](const ClientHelloMessage& msg) {
+        return built_text([&](JsonDocument& message) { build_client_hello_message(&msg, message); })
+            .size();
+    };
+    const std::string longest(MAX_FRIENDLY_NAME_BYTES, '"');
+    struct Row {
+        const char* name;
+        bool adjustable;
+        size_t size;  // the hello's size with the longest name in place of its own
+        bool expect_fits;
+    };
+    const Row rows[] = {
+        {"over the cap with the longest name", true, CAP + 1, false},
+        // Control: the longest name exactly at the cap.
+        {"the longest name at the cap", true, CAP, true},
+        // Control: a name that is not adjustable is measured as it is.
+        {"a name that is not adjustable", false, CAP + 1, true},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        ClientHelloMessage msg;
+        msg.device_info.emplace();
+        msg.device_info->mac_address = "aa:bb:cc:dd:ee:ff";
+        msg.unpaired_access_enabled = false;
+        msg.name = longest;
+        msg.device_info->product_name = "";
+        const std::string padding(row.size - wire_size(msg), 'p');
+        msg.device_info->product_name = padding;
+        ASSERT_EQ(wire_size(msg), row.size);
+        msg.name = "Kitchen";
+        EXPECT_EQ(client_hello_fits(msg, row.adjustable), row.expect_fits);
     }
 }
 
@@ -2099,8 +2138,13 @@ TEST(Protocol, ServerActivateParsesTheActivitiesList) {
 // library implements plus whether it names any role at all. A version this library does not
 // implement sets no bit but still makes the set non-empty, which admission reads, and so does an
 // entry that is not a string. A null active_roles keeps the prior set, and one that is not an array
-// rejects the activate.
+// rejects the activate. An entry naming one of the client's application roles, which the parser is
+// given, is noted apart (ActiveRoles::names_application_role()), wherever it stands in the list and
+// whatever follows it.
 TEST(Protocol, ServerActivateReadsActiveRoles) {
+    const std::vector<SendspinApplicationRole> application_roles = {
+        {"_acme_display@v1", std::nullopt}, {"_acme_lights@v1", std::nullopt}};
+    const auto player = static_cast<uint16_t>(role_mask_bit(SendspinRole::PLAYER));
     struct Row {
         const char* name;
         const char* roles_json;
@@ -2108,18 +2152,33 @@ TEST(Protocol, ServerActivateReadsActiveRoles) {
         bool has_roles;
         uint16_t mask;
         bool empty;
+        bool names_application_role;
+        bool given_application_roles{true};
     };
     const Row rows[] = {
         {"Control: implemented roles", R"(["player@v1","metadata@v1"])", true, true,
          static_cast<uint16_t>(role_mask_bit(SendspinRole::PLAYER) |
                                role_mask_bit(SendspinRole::METADATA)),
+         false, false},
+        {"a version this library does not implement", R"(["player@v2"])", true, true, 0, false,
          false},
-        {"a version this library does not implement", R"(["player@v2"])", true, true, 0, false},
-        {"an explicit empty set", "[]", true, true, 0, true},
-        {"an entry that is not a string", "[7]", true, true, 0, false},
-        {"null keeps the prior set", "null", true, false, 0, false},
-        {"a string", R"("player@v1")", false, false, 0, false},
-        {"an object", R"({"player@v1":true})", false, false, 0, false},
+        {"an explicit empty set", "[]", true, true, 0, true, false},
+        {"an entry that is not a string", "[7]", true, true, 0, false, false},
+        {"null keeps the prior set", "null", true, false, 0, false, false},
+        {"a string", R"("player@v1")", false, false, 0, false, false},
+        {"an object", R"({"player@v1":true})", false, false, 0, false, false},
+        {"one of the client's application roles", R"(["_acme_lights@v1"])", true, true, 0, false,
+         true},
+        {"another client's application role", R"(["_other_display@v1"])", true, true, 0, false,
+         false},
+        {"an application role, then an implemented one", R"(["_acme_display@v1","player@v1"])",
+         true, true, player, false, true},
+        {"an implemented role, then an application role", R"(["player@v1","_acme_lights@v1"])",
+         true, true, player, false, true},
+        {"an application role, then another client's", R"(["_acme_display@v1","_other@v1"])",
+         true, true, 0, false, true},
+        {"no application role given to the parser", R"(["_acme_display@v1"])", true, true, 0,
+         false, false, false},
     };
     for (const Row& row : rows) {
         SCOPED_TRACE(row.name);
@@ -2130,7 +2189,10 @@ TEST(Protocol, ServerActivateReadsActiveRoles) {
                               row.roles_json + "}}",
                           doc, root));
         ServerActivateMessage msg;
-        const bool accepted = process_server_activate_message(root, &msg);
+        const bool accepted = process_server_activate_message(
+            root, &msg,
+            row.given_application_roles ? std::span<const SendspinApplicationRole>(application_roles)
+                                        : std::span<const SendspinApplicationRole>());
         EXPECT_EQ(accepted, row.accepted);
         if (!accepted || !row.accepted) {
             continue;
@@ -2139,6 +2201,7 @@ TEST(Protocol, ServerActivateReadsActiveRoles) {
         if (row.has_roles && msg.active_roles.has_value()) {
             EXPECT_EQ(msg.active_roles->mask(), row.mask);
             EXPECT_EQ(msg.active_roles->empty(), row.empty);
+            EXPECT_EQ(msg.active_roles->names_application_role(), row.names_application_role);
         }
     }
 }
@@ -2586,5 +2649,138 @@ TEST(Protocol, ServerCommandSourceValidation) {
         ServerCommandMessage player_msg;
         const bool player_parsed = process_server_command_message(root, &player_msg);
         EXPECT_EQ(player_parsed && player_msg.player.has_value(), row.player);
+    }
+}
+
+// is_sendable_text(): the JSON writer sends the text as valid JSON and UTF-8. Of the control
+// characters, it escapes the five JSON has a short escape for and passes the others through raw.
+TEST(Protocol, SendableTextIsUtf8WithOnlyShortEscapedControlCharacters) {
+    struct Row {
+        const char* name;
+        std::string text;
+        bool sendable;
+    };
+    const Row rows[] = {
+        {"Control: plain text", "Kitchen", true},
+        {"multi-byte UTF-8", "K\xC3\xBC"
+                             "che",
+         true},
+        {"the five short escapes", "\b\f\n\r\t", true},
+        {"a quote and a backslash", "\"\\", true},
+        {"a control character without a short escape", "a\x01"
+                                                       "b",
+         false},
+        {"the last control character", "a\x1F", false},
+        {"NUL", std::string("a\0b", 3), false},
+        {"a lone lead byte at the end", "Kitchen\xC3", false},
+        {"an overlong form", "\xC0\x80", false},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        EXPECT_EQ(is_sendable_text(row.text), row.sendable);
+        if (!row.sendable) {
+            continue;
+        }
+        JsonDocument doc;
+        doc["name"] = row.text;
+        std::string out;
+        serializeJson(doc, out);
+        EXPECT_TRUE(is_valid_utf8(out));
+        // Minified, so any byte below 0x20 would be a raw control character.
+        EXPECT_TRUE(std::none_of(out.begin(), out.end(),
+                                 [](char c) { return static_cast<unsigned char>(c) < 0x20; }))
+            << out;
+    }
+}
+
+// messaging.md "server/command": the client object's set_name carries the new name, plain text of
+// at most 64 bytes in UTF-8. A longer one is a protocol error (messaging.md "Out-of-range
+// values"); a client object that is malformed or names a command this client does not know is
+// ignored, and so is a name the client could not send back (is_sendable_text()).
+TEST(Protocol, ServerCommandClientValidation) {
+    const std::string longest(MAX_FRIENDLY_NAME_BYTES, 'n');
+    const auto set_name = [](const std::string& name_json) {
+        return R"({"client":{"command":"set_name","name":)" + name_json + "}}";
+    };
+    struct Row {
+        const char* name;
+        std::string payload;
+        ClientCommandOutcome outcome;
+        std::string set_to;
+    };
+    const Row rows[] = {
+        {"Control: set_name", set_name(R"("Kitchen")"), ClientCommandOutcome::SET_NAME, "Kitchen"},
+        {"a name at the cap", set_name('"' + longest + '"'), ClientCommandOutcome::SET_NAME,
+         longest},
+        {"an empty name", set_name(R"("")"), ClientCommandOutcome::SET_NAME, ""},
+        {"a name with a tab", set_name(R"("Living\troom")"), ClientCommandOutcome::SET_NAME,
+         "Living\troom"},
+        {"a name over the cap", set_name('"' + longest + "n\""), ClientCommandOutcome::REJECTED,
+         ""},
+        {"a name with a control character JSON has no short escape for",
+         set_name(R"("Living\u0001room")"), ClientCommandOutcome::NONE, ""},
+        {"a name that is not a string", set_name("5"), ClientCommandOutcome::NONE, ""},
+        {"set_name without a name", R"({"client":{"command":"set_name"}})",
+         ClientCommandOutcome::NONE, ""},
+        {"a command this client does not know",
+         R"({"client":{"command":"set_icon","name":"Kitchen"}})", ClientCommandOutcome::NONE, ""},
+        {"no command", R"({"client":{"name":"Kitchen"}})", ClientCommandOutcome::NONE, ""},
+        {"a client object that is not an object", R"({"client":"set_name"})",
+         ClientCommandOutcome::NONE, ""},
+        {"no client object", R"({"player":{"command":"volume","volume":5}})",
+         ClientCommandOutcome::NONE, ""},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        JsonDocument doc;
+        JsonObject root;
+        ASSERT_TRUE(parse(R"({"type":"server/command","payload":)" + row.payload + "}", doc, root));
+        FriendlyName name;
+        EXPECT_EQ(process_server_command_client(root, &name), row.outcome);
+        if (row.outcome == ClientCommandOutcome::SET_NAME) {
+            EXPECT_EQ(name.view(), row.set_to);
+        }
+    }
+}
+
+// messaging.md "client/state": the client object carries the client-level commands this
+// connection may send, an empty list when it may send none, and the client's name. A client that
+// offers no client-level command leaves the object out.
+TEST(Protocol, FormatClientStateClientObject) {
+    struct Row {
+        const char* name;
+        bool reported;
+        EnumSet<ClientCommand> commands;
+    };
+    const Row rows[] = {
+        {"Control: set_name listed", true, {ClientCommand::SET_NAME}},
+        {"no command listed", true, {}},
+        {"no client object", false, {}},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        ClientStateMessage msg;
+        if (row.reported) {
+            ClientLevelStateObject client;
+            client.supported_commands = row.commands;
+            ASSERT_TRUE(client.name.assign("Kitchen"));
+            msg.client = client;
+        }
+        JsonDocument doc;
+        ASSERT_FALSE(deserializeJson(doc, built_text([&](JsonDocument& message) {
+                                         build_client_state_message(&msg, message);
+                                     })));
+        JsonVariantConst client = doc["payload"]["client"];
+        ASSERT_EQ(!client.isNull(), row.reported);
+        if (!row.reported) {
+            continue;
+        }
+        EXPECT_EQ(client["name"].as<std::string>(), "Kitchen");
+        ASSERT_TRUE(client["supported_commands"].is<JsonArrayConst>());
+        JsonArrayConst commands = client["supported_commands"].as<JsonArrayConst>();
+        ASSERT_EQ(commands.size(), row.commands.contains(ClientCommand::SET_NAME) ? 1U : 0U);
+        if (commands.size() == 1) {
+            EXPECT_STREQ(commands[0], "set_name");
+        }
     }
 }

@@ -777,9 +777,11 @@ void ConnectionManager::on_server_activate(SendspinConnection* conn,
                         to_cstr(pairing_method.value()), conn->get_server_id().c_str());
                 this->handle_enter_pairing(conn);
                 // connection.md "Re-handshake" makes a post-re-handshake activation a subsequent
-                // one, so messaging.md "client/state" owes an update for a role it activates.
+                // one, so messaging.md "client/state" owes an update for a role it activates, and
+                // one for a command the session stops or starts being offered.
                 const bool adds_role = (conn->get_active_role_mask() & ~roles_before) != 0;
-                if (is_first && adds_role && !activities.contains(SendspinActivity::PLAYBACK)) {
+                if (is_first && (adds_role || this->client_->listing_stale(*conn)) &&
+                    !activities.contains(SendspinActivity::PLAYBACK)) {
                     this->client_->publish_client_state(conn);
                 }
             }
@@ -790,8 +792,10 @@ void ConnectionManager::on_server_activate(SendspinConnection* conn,
         // messaging.md "client/state": a role that becomes active in active_roles must be told
         // about in an update that includes that role's object, before the server may send its
         // binary data. A first activate publishes through on_handshake_complete(), or above when
-        // it selects pairing alone and adds a role; this covers every later one that moves the set.
-        if (roles_changed && !is_first && conn->is_operational()) {
+        // it selects pairing alone and adds a role; this covers every later one that moves the
+        // set, or changes which commands the connection is offered.
+        if ((roles_changed || this->client_->listing_stale(*conn)) && !is_first &&
+            conn->is_operational()) {
             this->client_->publish_client_state(conn);
         }
         return;

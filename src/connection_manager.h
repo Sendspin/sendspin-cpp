@@ -134,6 +134,9 @@ struct AdmittedEntry {
     /// A client/state for this connection waits for its first clock measurement (see
     /// SendspinClient::publish_client_state()).
     bool state_held{false};
+    /// The last client/state sent to this connection listed the client's set_name
+    /// (SendspinClient::takes_set_name()).
+    bool set_name_listed{false};
     /// This connection's time burst holds a high-performance request: from the tick its burst
     /// came due until no burst runs once it is granted, or the connection leaves the slot. The
     /// burst sends nothing until the main loop has granted the request (see run_time_sync()).

@@ -574,6 +574,63 @@ TEST(ClientLifecycle, OversizedHelloRollsBackStartedRoles) {
     }
 }
 
+// While a server can rename the client (an adjustable name with a persistence provider), start()
+// measures client/hello with the longest name a server can set (client_hello_fits()), so a hello
+// that fits only with its configured name refuses to start. Without a provider no server can rename
+// it, and the configured name is measured.
+// The padding is sized from build_client_hello() on a stopped probe client: nothing public builds
+// the hello start() measures.
+TEST(ClientLifecycle, StartMeasuresAnAdjustableNameAtItsLongest) {
+    const auto config_with = [](size_t padding, bool adjustable) {
+        SendspinClientConfig config = make_config(0);
+        config.name = "n";
+        config.name_adjustable = adjustable;
+        config.application_roles = {
+            {"_acme_display@v1", R"({"a":")" + std::string(padding, 'x') + R"("})"}};
+        return config;
+    };
+    // The padding that puts the hello with its configured name exactly at the cap: a padding byte
+    // and a name byte are each one byte of the hello.
+    size_t padding = 0;
+    {
+        SendspinClient probe(config_with(0, false));
+        ClientHelloMessage hello;
+        probe.build_client_hello(hello);
+        // client_hello_fits() sets the fields that vary to their longest, the same on every call.
+        size_t fits = 0;
+        size_t over = MAX_CLIENT_HELLO_BYTES;
+        while (over - fits > 1) {
+            const size_t mid = (fits + over) / 2;
+            const std::string name = "n" + std::string(mid, 'n');
+            hello.name = name;
+            (client_hello_fits(hello, false) ? fits : over) = mid;
+        }
+        padding = fits;
+    }
+
+    struct Row {
+        const char* name;
+        bool adjustable;
+        bool provider;
+        bool starts;
+    };
+    const Row rows[] = {
+        {"Control: a name that is not adjustable", false, true, true},
+        {"an adjustable name with a persistence provider", true, true, false},
+        {"an adjustable name with no persistence provider", true, false, true},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        InMemoryPersistenceProvider persistence;
+        TestNetworkProvider network;
+        SendspinClient client(config_with(padding, row.adjustable));
+        client.set_network_provider(&network);
+        client.set_persistence_provider(row.provider ? &persistence : nullptr);
+        EXPECT_EQ(client.start(), row.starts);
+        client.stop();
+    }
+}
+
 /// How far ahead of now a visualizer frame is stamped so it is still in the future when the drain
 /// thread takes it, clear of the time filter's error on the same host.
 constexpr int64_t VISUALIZER_LEAD_US = 50 * 1000;

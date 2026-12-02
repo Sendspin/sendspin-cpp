@@ -23,6 +23,7 @@
 #include "inbound_ring.h"
 #include "inbox.h"
 #include "pairing_offers.h"
+#include "persisted_name.h"
 #include "platform/base64.h"
 #include "platform/crypto.h"
 #include "platform/json_arena.h"
@@ -303,6 +304,13 @@ struct SendspinClient::EventState {
     /// The server information the drain last took from server_slot, which server_information()
     /// views. Main loop only.
     std::optional<PublishedServer> server_information;
+    /// The name of a server's set_name, written by the protocol task, latest-wins.
+    InboxSlot<FriendlyName> name_slot{inbox, INBOX_TOPIC_CLIENT_NAME};
+    /// The client's name, which name() views. Main loop only.
+    FriendlyName name;
+    /// The persistence provider the name was last loaded from (load_name()); nullopt before the
+    /// first start(). Main loop only.
+    std::optional<SendspinPersistenceProvider*> name_loaded_from;
 
     /// @brief Appends `note` to the pairing slot. Every SendspinClient::note_*() method funnels
     /// through this so the append lives once. PairingNote is anonymous-namespace-private to this
@@ -384,6 +392,9 @@ SendspinClient::~SendspinClient() {
     // listeners must outlive the client.
     if (this->lifecycle_.load(std::memory_order_relaxed) != LifecycleState::STOPPED) {
         this->close_transports();
+        // A rename that arrived after the last loop() tick is still stored, though no listener
+        // hears of it.
+        (void)this->take_pending_name();
         // The role threads next, as stop() does: each returns the items it holds and unbinds its
         // list from the ring, so the ring's reset below never reaches a list the role resets
         // destroy (a LOCAL item its holder returned but the protocol task never took is counted
@@ -548,6 +559,13 @@ bool SendspinClient::start() {
             return false;
         }
         this->identity_provider_ = this->persistence_provider_;
+    }
+    // Read when the provider differs from the previous start's, as the store is: a rename this boot
+    // stays across a restart, its write rejected or not
+    // (SendspinPersistenceProvider::write_blob()).
+    if (this->event_state_->name_loaded_from != this->persistence_provider_) {
+        this->load_name();
+        this->event_state_->name_loaded_from = this->persistence_provider_;
     }
 
     // A store that came up owing a write (a duplicate slot cleared at load) flushes on the first
@@ -954,9 +972,9 @@ void SendspinClient::drain_inbox() {
     // loop thread, to avoid cross-thread data races. Two poll() snapshots gate the work below:
     // inbox_bits (here) gates the high-performance requests, the time-sync report and the
     // event-ring drain immediately following it; slot_bits (taken after that drain completes,
-    // below) gates the pairing notes, the role drains and the group-update drain, since a slot can
-    // be written by a producer between this snapshot and that one. The provider writes poll for
-    // themselves right before the pairing notes.
+    // below) gates the pairing notes, the role drains, the name drain and the group-update drain,
+    // since a slot can be written by a producer between this snapshot and that one. The provider
+    // writes poll for themselves right before the pairing notes.
     auto& es = *this->event_state_;
 
     // Catches each role up on a teardown: with `cleared` null, to the role's current generation;
@@ -1092,8 +1110,8 @@ void SendspinClient::drain_inbox() {
     }
 
     // Second snapshot: catches topic bits a producer set while the ring drain above was running.
-    // Gates the pairing notes, the role drains and the group drain below; see the inbox_bits
-    // comment above for the staleness argument, which applies identically here.
+    // Gates the pairing notes, the role drains, the name drain and the group drain below; see the
+    // inbox_bits comment above for the staleness argument, which applies identically here.
     const uint32_t slot_bits = es.inbox.poll();
 
     // --- Pairing notifications, and the deferred provider writes ---
@@ -1191,6 +1209,16 @@ void SendspinClient::drain_inbox() {
         this->visualizer_->impl_->drain_events();
     }
 #endif
+
+    // --- A server's set_name ---
+    // messaging.md "server/command" "Name": persisted, then reported on every connection; a name
+    // the client already has costs no flash write.
+    if ((slot_bits & INBOX_TOPIC_CLIENT_NAME) != 0 && this->take_pending_name()) {
+        this->publish_state();
+        if (this->listener_) {
+            this->listener_->on_name_changed(es.name.view());
+        }
+    }
 
     // --- Group update events ---
     if ((slot_bits & INBOX_TOPIC_GROUP) != 0) {
@@ -1340,6 +1368,10 @@ bool SendspinClient::is_output_held() const {
     return this->connection_manager_->is_output_held();
 }
 
+std::string_view SendspinClient::name() const {
+    return this->event_state_->name.view();
+}
+
 bool SendspinClient::is_time_synced() const {
     // See ConnectionManager::clock().
     const std::optional<TimeTransform> clock = this->connection_manager_->clock();
@@ -1403,6 +1435,13 @@ void SendspinClient::publish_state() {
 ClientStateMessage SendspinClient::build_client_state() const {
     ClientStateMessage state_msg;
     state_msg.available = this->available_;
+    // messaging.md "client/state": a client that offers a client-level command reports the client
+    // object, from its initial client/state on.
+    if (this->name_settable()) {
+        ClientLevelStateObject& client = state_msg.client.emplace();
+        client.supported_commands.insert(ClientCommand::SET_NAME);
+        client.name = this->event_state_->name;
+    }
 
     // Every role's object: the protocol task sends each admitted connection the objects of the
     // roles it owns and has active (client_state_for_roles()). Only the player, artwork,
@@ -1496,13 +1535,13 @@ void SendspinClient::cleanup_connection_state(uint16_t teardown_roles) {
 bool SendspinClient::hello_within_cap() {
     ClientHelloMessage hello;
     this->build_client_hello(hello);
-    return client_hello_fits(hello);
+    return client_hello_fits(hello, this->name_settable());
 }
 
 void SendspinClient::build_client_hello(ClientHelloMessage& msg) {
     // Reached from start(), once the roles have started and before the protocol task runs, and
     // from ConnectionManager::send_hello_message() for each connection.
-    msg.name = this->config_.name;
+    msg.name = this->adopted_name();
 
     const auto view = [](const std::optional<std::string>& value) {
         return value.has_value() ? std::optional<std::string_view>(value.value()) : std::nullopt;
@@ -1600,9 +1639,22 @@ void SendspinClient::publish_client_state(SendspinConnection* conn) {
     if (this->withholds_paired_only_commands(*conn)) {
         withhold_paired_only_commands(state_msg);
     }
+    // messaging.md "server/command" "Name": the client object goes to every connection, listing
+    // set_name only where it is offered. What the last state sent lists decides what the client
+    // takes from this connection (takes_set_name()).
+    if (state_msg.client.has_value() && !this->offers_set_name(*conn)) {
+        state_msg.client->supported_commands.erase(ClientCommand::SET_NAME);
+    }
+    const bool lists_set_name =
+        state_msg.client.has_value() &&
+        state_msg.client->supported_commands.contains(ClientCommand::SET_NAME);
     JsonDocument json = make_json_document(*this->json_arena_);
     build_client_state_message(&state_msg, json);
-    conn->send_json(json);
+    // A state that was not sent, which send_json() can refuse without closing the connection,
+    // leaves the listing the server last received.
+    if (conn->send_json(json) == SsErr::OK) {
+        entry->set_name_listed = lists_set_name;
+    }
 }
 
 void SendspinClient::adopt_client_state(const ClientStateMessage& snapshot) {
@@ -1633,12 +1685,64 @@ void SendspinClient::note_records_changed(bool had_records) {
     if (this->record_store_->has_records() == had_records) {
         return;
     }
-    // roles/player/v1.md "Output delay": only the player object an unpaired session is sent
-    // changes, so a paired session or one without an active player is left alone.
-    SendspinConnection* holder = this->connection_manager_->role_owner(SendspinRole::PLAYER);
-    if (holder != nullptr && holder->get_psk_category() != PskCategory::LONG_TERM) {
-        this->publish_client_state(holder);
+    // Only the paired-only commands an unpaired session is sent change: set_output_delay where it
+    // owns the active player (roles/player/v1.md "Output delay"), and a command whose listing no
+    // longer matches its offer. A paired session, or one with neither, is left alone.
+    this->connection_manager_->for_each_admitted([this](AdmittedEntry& entry) {
+        SendspinConnection* conn = entry.conn.get();
+        if (conn->get_psk_category() != PskCategory::LONG_TERM &&
+            (this->connection_manager_->owns_role(conn, SendspinRole::PLAYER) ||
+             this->listing_stale(*conn))) {
+            this->publish_client_state(conn);
+        }
+    });
+}
+
+std::string_view SendspinClient::adopted_name() const {
+    const std::optional<ClientStateMessage>& client_state = this->task_state_->client_state;
+    if (client_state.has_value() && client_state->client.has_value()) {
+        return client_state->client->name.view();
     }
+    return this->config_.name;
+}
+
+bool SendspinClient::offers_set_name(const SendspinConnection& conn) const {
+    // messaging.md "server/command" "Name": a server can rename the client only on a connection
+    // where it has activated a role.
+    return this->name_settable() && this->connection_manager_->find_admitted(&conn) != nullptr &&
+           this->has_supported_role_active(conn) && !this->withholds_paired_only_commands(conn);
+}
+
+bool SendspinClient::name_settable() const {
+    // messaging.md "server/command" "Name": the client MUST persist a name a server sets
+    return this->config_.name_adjustable && this->persistence_provider_ != nullptr;
+}
+
+bool SendspinClient::takes_set_name(const SendspinConnection& conn) const {
+    // messaging.md "server/command": set_name MUST be listed in the latest client object the
+    // server received, and the client ignores it once it no longer lists it.
+    const AdmittedEntry* entry = this->connection_manager_->find_admitted(&conn);
+    return entry != nullptr && entry->set_name_listed && this->offers_set_name(conn);
+}
+
+bool SendspinClient::listing_stale(const SendspinConnection& conn) const {
+    const AdmittedEntry* entry = this->connection_manager_->find_admitted(&conn);
+    return entry != nullptr && entry->set_name_listed != this->offers_set_name(conn);
+}
+
+bool SendspinClient::has_supported_role_active(const SendspinConnection& conn) const {
+    uint16_t supported = 0;
+    this->for_each_role([&supported](const auto& /*impl*/, SendspinRole role) {
+        supported |= role_mask_bit(role);
+    });
+    return (conn.get_active_role_mask() & supported) != 0 ||
+           conn.get_active_roles().names_application_role();
+}
+
+void SendspinClient::handle_set_name(std::string_view name) {
+    // A name of at most MAX_FRIENDLY_NAME_BYTES (process_server_command_client()), so it fits
+    this->event_state_->name_slot.update(
+        [name](FriendlyName& current) { (void)current.assign(name); });
 }
 
 void SendspinClient::merge_group_update(const GroupUpdatePayload& delta) {
@@ -1719,6 +1823,53 @@ void SendspinClient::load_last_played_server() {
         std::string server_id = b64url_encode(key_blob.data(), key_blob.size());
         this->connection_manager_->set_last_played_server_id(server_id);
         SS_LOGI(TAG, "Loaded last played server: %s", server_id.c_str());
+    }
+}
+
+void SendspinClient::load_name() {
+    FriendlyName& name = this->event_state_->name;
+    if (!this->event_state_->name_loaded_from.has_value()) {
+        // start() has cut the configured name to MAX_FRIENDLY_NAME_BYTES, so it fits
+        (void)name.assign(this->config_.name);
+    }
+    if (!this->name_settable()) {
+        return;
+    }
+    PersistedName blob{};
+    if (this->persistence_provider_->read_blob(persistence_keys::CLIENT_NAME, blob) ==
+        persistence_keys::CLIENT_NAME_SIZE) {
+        if (const std::optional<std::string_view> stored = decode_persisted_name(blob)) {
+            (void)name.assign(stored.value());
+            SS_LOGI(TAG, "Loaded client name: %s", name.c_str());
+            return;
+        }
+        SS_LOGW(TAG, "Persisted client name is malformed, ignoring");
+    }
+    // RAM is authoritative for this boot (SendspinPersistenceProvider::write_blob()), so a
+    // provider that holds no name is given the one the client has.
+    if (name.view() != this->config_.name) {
+        this->persist_name();
+    }
+}
+
+bool SendspinClient::take_pending_name() {
+    EventState& es = *this->event_state_;
+    FriendlyName name;
+    if (!es.name_slot.take(name) || name.view() == es.name.view()) {
+        return false;
+    }
+    es.name = name;
+    this->persist_name();
+    return true;
+}
+
+void SendspinClient::persist_name() const {
+    if (!this->persistence_provider_) {
+        return;
+    }
+    if (!this->persistence_provider_->write_blob(persistence_keys::CLIENT_NAME,
+                                                 encode_persisted_name(this->event_state_->name))) {
+        SS_LOGW(TAG, "Failed to persist the client name; the previous one returns at reboot");
     }
 }
 
