@@ -209,7 +209,7 @@ TrackMetadata MetadataRole::Impl::track_metadata() const {
             .progress = payload.progress};
 }
 
-void MetadataRole::Impl::apply_current_state() {
+void MetadataRole::Impl::apply_current_state() const {
     if (this->listener == nullptr) {
         return;
     }

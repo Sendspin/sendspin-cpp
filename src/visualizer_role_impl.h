@@ -240,7 +240,7 @@ struct VisualizerRole::Impl : RoleTeardown {
     bool take_start_notice(uint16_t ordinal, StartNotice& out) const;
     /// @brief Fires on_visualizer_stream_started() with a STREAM_START's admitted stream. Main
     /// loop.
-    void fire_stream_start(const StartNotice& notice);
+    void fire_stream_start(const StartNotice& notice) const;
     /// @brief The spectrum bins the configuration requests: n_disp_bins when its types include
     /// SPECTRUM, otherwise none.
     uint8_t configured_spectrum_bins() const;

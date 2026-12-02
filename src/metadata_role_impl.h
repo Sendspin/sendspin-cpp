@@ -110,7 +110,7 @@ struct MetadataRole::Impl : RoleTeardown {
     /// Whether a state's server-clock deadline has passed on the synchronized client clock.
     bool state_is_due(int64_t timestamp) const;
     /// @brief Hands the current state to on_track_metadata(). Main loop, with no lock held.
-    void apply_current_state();
+    void apply_current_state() const;
     /// @brief The public view of the current state, its text viewing the current block. Main loop.
     TrackMetadata track_metadata() const;
     /// @brief The text `state` carries for `field`, viewing its block; nullopt when it carries

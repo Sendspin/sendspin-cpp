@@ -631,7 +631,7 @@ bool VisualizerRole::Impl::take_start_notice(uint16_t ordinal, StartNotice& out)
     return taken;
 }
 
-void VisualizerRole::Impl::fire_stream_start(const StartNotice& notice) {
+void VisualizerRole::Impl::fire_stream_start(const StartNotice& notice) const {
     if (this->listener != nullptr) {
         this->listener->on_visualizer_stream_started(notice.stream);
     }
