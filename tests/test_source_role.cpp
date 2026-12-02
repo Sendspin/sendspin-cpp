@@ -20,10 +20,12 @@
 
 #include "connection_manager.h"
 #include "crypto/constants.h"
+#include "fake_persistence.h"
 #include "lifecycle_test_fixtures.h"
 #include "log_capture.h"
 #include "loopback_connection.h"
 #include "outbound_ring.h"
+#include "persisted_name.h"
 #include "platform/base64.h"
 #include "platform/crypto.h"
 #include "platform/time.h"
@@ -63,11 +65,23 @@ using namespace sendspin;  // NOLINT(google-build-using-namespace): test-local c
 
 namespace {
 
-// Distinct ports per wire test, above the ranges the other lifecycle suites use.
+// Distinct ports per wire test, apart from those the other lifecycle suites use.
 constexpr uint16_t STREAM_TEST_PORT = 19200;
 constexpr uint16_t CLOCK_GATE_TEST_PORT = 19201;
 constexpr uint16_t CLOCK_GATE_CONTROL_TEST_PORT = 19202;
 constexpr uint16_t CLIENT_RESTART_TEST_PORT = 19203;
+constexpr uint16_t SOURCE_NAME_NO_RECORD_TEST_PORT = 19144;
+constexpr uint16_t SOURCE_NAME_RECORD_TEST_PORT = 19145;
+constexpr uint16_t SOURCE_NAME_OFFERED_OVER_CAP_TEST_PORT = 19164;
+constexpr uint16_t SOURCE_NAME_FIXED_OVER_CAP_TEST_PORT = 19165;
+constexpr uint16_t SOURCE_NAME_INACTIVE_OVER_CAP_TEST_PORT = 19166;
+constexpr uint16_t SOURCE_NAME_UNPAIRED_OVER_CAP_TEST_PORT = 19167;
+constexpr uint16_t MIXED_COMMAND_VALID_TEST_PORT = 19168;
+constexpr uint16_t MIXED_COMMAND_SOURCE_REJECTED_TEST_PORT = 19169;
+constexpr uint16_t MIXED_COMMAND_CLIENT_REJECTED_TEST_PORT = 19170;
+constexpr uint16_t SOURCE_NAME_NO_PROVIDER_OVER_CAP_TEST_PORT = 19180;
+constexpr uint16_t SOURCE_NAME_CLOCK_HELD_OVER_CAP_TEST_PORT = 19181;
+constexpr uint16_t SOURCE_NAME_REPAIRING_TEST_PORT = 19182;
 
 /// Whether this build has the Opus encoder; an OPUS config is valid only then.
 #ifdef SENDSPIN_ENABLE_OPUS
@@ -96,9 +110,13 @@ public:
     void on_streaming_stopped() override {
         ++this->stops;
     }
+    void on_input_name_changed(std::string_view name) override {
+        this->names.emplace_back(name);
+    }
 
     int starts{0};
     int stops{0};
+    std::vector<std::string> names;
 };
 
 /// Never reports the network ready, so a started client opens no listening socket.
@@ -529,7 +547,7 @@ TEST(SourceRoleObjects, HelloAndStateFields) {
     ClientHelloMessage bad_hello;
     bad.impl_->build_hello_fields(bad_hello);
     EXPECT_TRUE(bad_hello.supported_roles.empty());
-    EXPECT_TRUE(bad.impl_->start(nullptr));
+    EXPECT_TRUE(bad.impl_->start(nullptr, nullptr));
     EXPECT_EQ(bad.impl_->task->outbound_ring(), nullptr) << "an unusable source started its task";
 }
 
@@ -842,8 +860,10 @@ namespace {
 /// Reached, to install the stand-in as the protocol task does and play that task's steps:
 /// SendspinClient's protocol_task_ (stopped), connection_manager_ (its install_admitted(),
 /// find_admitted(), close_admission() and liveness_timeout_us_, off so the stand-in's silence does
-/// not close it), json_arena_, process_json_message(), protocol_tick() and
-/// high_performance_ref_count_ (an open stream's hold); SendspinTimeBurst's
+/// not close it), json_arena_, process_json_message(), protocol_tick(),
+/// high_performance_ref_count_ (an open stream's hold) and offers_source_name(), whose answer is
+/// the listing the client/state the stand-in is never sent would have recorded;
+/// SendspinTimeBurst's
 /// next_burst_due_time_ (no burst falls due); and SourceRole's impl_ (the task's
 /// chunk_message_bytes_, to complete a chunk as the source task would, and the stream gate).
 class SourceStandIn {
@@ -862,6 +882,7 @@ public:
         config.name = "Source Stand-in Client";
         this->client = std::make_unique<SendspinClient>(config);
         this->client->set_network_provider(&this->network);
+        this->client->set_persistence_provider(&this->persistence);
         if (!add_after_start) {
             this->source = &this->client->add_source(source_config);
         }
@@ -909,6 +930,9 @@ public:
         }
         this->client->connection_manager_->install_admitted(conn,
                                                             role_mask_bit(SendspinRole::SOURCE));
+        // The listing the client/state the stand-in is never sent would have recorded
+        this->client->connection_manager_->find_admitted(conn.get())->source_name_listed =
+            this->client->offers_source_name(*conn);
         this->peers.push_back(Peer{conn, std::move(loopback.value())});
     }
 
@@ -977,6 +1001,9 @@ public:
                     const std::string type = doc["type"] | "";
                     if (type == "client/state") {
                         name = doc["payload"]["available"].as<bool>() ? "state+" : "state-";
+                        std::string source_object;
+                        serializeJson(doc["payload"]["source"], source_object);
+                        this->source_states.push_back(source_object);
                     } else if (type == "client-stream/start") {
                         name = "start";
                         std::string source_object;
@@ -1016,6 +1043,7 @@ public:
     }
 
     NotReadyNetworkProvider network;
+    InMemoryPersistenceProvider persistence;
     RecordingSourceListener listener;
     std::unique_ptr<SendspinClient> client;
     SourceRole* source{nullptr};
@@ -1024,6 +1052,8 @@ public:
     std::vector<std::vector<uint8_t>> chunks;
     /// The source object of each client-stream/start, serialized.
     std::vector<std::string> stream_starts;
+    /// The source object of each client/state, serialized.
+    std::vector<std::string> source_states;
 };
 
 }  // namespace
@@ -2022,7 +2052,7 @@ TEST(SourceOpusStream, EachRunWarmsUpItsOwnThread) {
     const std::vector<uint8_t> pcm = counting_bytes(2 * WRITE_BYTES, 0);
     for (int run = 1; run <= 2; ++run) {
         SCOPED_TRACE(run);
-        ASSERT_TRUE(impl.start(rig.client->protocol_task_.get()));
+        ASSERT_TRUE(impl.start(&rig.persistence, rig.client->protocol_task_.get()));
         rig.deliver(source_command_json("start"));
         rig.tick();
         ASSERT_TRUE(rig.source->is_streaming());
@@ -2343,4 +2373,922 @@ TEST(SourceWire, ClientStopAndDestroyWhileStreaming) {
     }
     ASSERT_NE(server, nullptr);
     wait_until([&] { return server->closed(); });
+}
+
+// ============================================================================
+// The input's name (roles/source/v1.md "Input name")
+// ============================================================================
+
+namespace {
+
+/// The persistence_keys::SOURCE_NAME blob holding `name`.
+std::vector<uint8_t> source_name_blob(std::string_view name) {
+    FriendlyName text;
+    EXPECT_TRUE(text.assign(name));
+    const PersistedName blob = encode_persisted_name(text);
+    return {blob.begin(), blob.end()};
+}
+
+std::string source_set_name_json(const std::string& name) {
+    return R"({"type":"server/command","payload":{"source":{"command":"set_name","name":")" +
+           name + R"("}}})";
+}
+
+SourceRoleConfig name_adjustable_config(bool adjustable) {
+    SourceRoleConfig config;
+    config.name_adjustable = adjustable;
+    return config;
+}
+
+}  // namespace
+
+// roles/source/v1.md "client/state source object": the source lists set_name only while its name
+// is adjustable, and reports a name only while the input has one, whether a server or the device
+// set it (an optical input names itself without set_name). The object is built through SourceRole's
+// impl_ (build_state_fields()): no public call returns the role's part of the snapshot.
+TEST(SourceInputName, StateListsSetNameOnlyWhileAdjustableAndTheNameWhileItHasOne) {
+    struct Row {
+        const char* name;
+        bool adjustable;
+        std::string input_name;
+    };
+    const Row rows[] = {
+        {"Control: adjustable and named", true, "Record player"},
+        {"adjustable, no name", true, ""},
+        {"not adjustable, named by the device", false, "Optical"},
+        {"neither", false, ""},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        SendspinClient client(SendspinClientConfig{});
+        SourceRole& source = client.add_source(name_adjustable_config(row.adjustable));
+        source.update_name(row.input_name);
+        ClientStateMessage state;
+        source.impl_->build_state_fields(state);
+        ASSERT_TRUE(state.source.has_value());
+        EXPECT_EQ(state.source->supported_commands.contains(SourceCommand::SET_NAME),
+                  row.adjustable);
+        ASSERT_EQ(state.source->name.has_value(), !row.input_name.empty());
+        if (!row.input_name.empty()) {
+            EXPECT_EQ(state.source->name->view(), row.input_name);
+        }
+    }
+}
+
+// A name the device sets is cut at a character boundary to the 64 bytes the input name holds
+// (roles/source/v1.md "client/state source object"); an empty one removes the name. One the client
+// could not send (is_sendable_text()) is refused, and the name held before stays.
+TEST(SourceInputName, UpdateCutsALongNameAtACharacterBoundary) {
+    struct Row {
+        const char* name;
+        std::string given;
+        bool accepted;
+        std::string kept;
+    };
+    const Row rows[] = {
+        {"Control: a name at the cap", std::string(64, 'n'), true, std::string(64, 'n')},
+        {"a name over the cap", std::string(65, 'n'), true, std::string(64, 'n')},
+        {"a two-byte character across the cap", std::string(63, 'n') + "\xC3\xA9", true,
+         std::string(63, 'n')},
+        {"an empty name", "", true, ""},
+        {"a name with a tab", "Tape\tdeck", true, "Tape\tdeck"},
+        {"a name with a control character JSON has no short escape for",
+         "Tape\x01"
+         "deck",
+         false, "Before"},
+        {"a name ending in a lone lead byte", "Tape deck\xC3", false, "Before"},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        SendspinClient client(SendspinClientConfig{});
+        SourceRole& source = client.add_source(SourceRoleConfig{});
+        ASSERT_TRUE(source.update_name("Before"));
+        EXPECT_EQ(source.update_name(row.given), row.accepted);
+        EXPECT_EQ(source.name(), row.kept);
+    }
+}
+
+// roles/source/v1.md "Input name": a name the source may be told to change is persisted and
+// loaded at start, and a name it already has costs no write. A name that is not adjustable never
+// reads or writes the key: a platform provider that knows no such key warns on every access.
+TEST(SourceInputName, TheNameIsPersistedOnlyWhileItIsAdjustable) {
+    struct Row {
+        const char* name;
+        bool adjustable;
+    };
+    const Row rows[] = {
+        {"Control: adjustable", true},
+        {"not adjustable", false},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        InMemoryPersistenceProvider provider;
+        provider.seed_blob(persistence_keys::SOURCE_NAME, source_name_blob("Stored"));
+        NotReadyNetworkProvider network;
+        SendspinClient client(SendspinClientConfig{});
+        client.set_network_provider(&network);
+        client.set_persistence_provider(&provider);
+        SourceRole& source = client.add_source(name_adjustable_config(row.adjustable));
+        ASSERT_TRUE(client.start());
+        EXPECT_EQ(source.name(), row.adjustable ? "Stored" : "");
+
+        source.update_name("Turntable");
+        source.update_name("Turntable");
+        source.update_name("");
+        if (row.adjustable) {
+            EXPECT_EQ(provider.load_attempts(persistence_keys::SOURCE_NAME), 1);
+            EXPECT_EQ(provider.save_attempts(persistence_keys::SOURCE_NAME), 2)
+                << "one write for the new name and one for its removal";
+            EXPECT_EQ(provider.blob(persistence_keys::SOURCE_NAME), source_name_blob(""));
+        } else {
+            EXPECT_EQ(provider.load_attempts(persistence_keys::SOURCE_NAME), 0);
+            EXPECT_EQ(provider.save_attempts(persistence_keys::SOURCE_NAME), 0);
+        }
+        client.stop();
+    }
+}
+
+// A stored name the client could not send (is_sendable_text()) loads as absent.
+TEST(SourceInputName, AStoredNameTheClientCouldNotSendLoadsAsAbsent) {
+    // A blob written as is: a length byte over 64 is one source_name_blob() cannot produce
+    const auto raw_blob = [](uint8_t length) {
+        std::vector<uint8_t> blob(persistence_keys::SOURCE_NAME_SIZE, 'n');
+        blob[0] = length;
+        return blob;
+    };
+    struct Row {
+        const char* name;
+        std::vector<uint8_t> blob;
+        std::string loaded;
+    };
+    const Row rows[] = {
+        {"Control: a stored name", source_name_blob("Turntable"), "Turntable"},
+        {"Control: a raw blob of the longest name", raw_blob(64), std::string(64, 'n')},
+        {"a lone lead byte at the end", source_name_blob("Turntable\xC3"), ""},
+        {"a control character JSON has no short escape for",
+         source_name_blob("Turn\x01"
+                          "table"),
+         ""},
+        {"a length byte of 65", raw_blob(65), ""},
+        {"a length byte of 255", raw_blob(255), ""},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        InMemoryPersistenceProvider provider;
+        provider.seed_blob(persistence_keys::SOURCE_NAME, row.blob);
+        NotReadyNetworkProvider network;
+        SendspinClient client(SendspinClientConfig{});
+        client.set_network_provider(&network);
+        client.set_persistence_provider(&provider);
+        SourceRole& source = client.add_source(name_adjustable_config(true));
+        ASSERT_TRUE(client.start());
+        EXPECT_EQ(source.name(), row.loaded);
+        client.stop();
+    }
+}
+
+// A listener that names the input from inside on_input_name_changed() keeps the server's name it was
+// given, unchanged, for the whole call; the name it set is the input's name after. The client is
+// never started: its inbox is bound by add_source(), and the test hands the server's name to the
+// role (impl_) and drains it as the protocol task and the main loop would.
+TEST(SourceInputName, ANameSetFromInsideTheCallbackLeavesTheOneGiven) {
+    // Sets `replacement`, when there is one, then keeps the name it was given
+    class RenamingListener : public SourceRoleListener {
+    public:
+        void on_input_name_changed(std::string_view name) override {
+            if (this->replacement.has_value()) {
+                EXPECT_TRUE(this->source->update_name(this->replacement.value()));
+            }
+            this->given.emplace_back(name);
+        }
+
+        SourceRole* source{nullptr};
+        std::optional<std::string> replacement;
+        std::vector<std::string> given;
+    };
+    struct Row {
+        const char* name;
+        std::optional<std::string> replacement;
+    };
+    const Row rows[] = {
+        {"Control: the listener sets no name", std::nullopt},
+        {"the listener sets another name", "Tape deck"},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        RenamingListener listener;  // Outlives the role that holds it
+        SendspinClient client(SendspinClientConfig{});
+        SourceRole& source = client.add_source(name_adjustable_config(true));
+        source.set_listener(&listener);
+        listener.source = &source;
+        listener.replacement = row.replacement;
+        source.impl_->handle_set_name("Record player");
+        source.impl_->drain_events();
+        EXPECT_EQ(listener.given, std::vector<std::string>{"Record player"});
+        EXPECT_EQ(source.name(), row.replacement.value_or("Record player"));
+    }
+}
+
+// A name the device sets while the client is stopped wins over the stored one: start() keeps it and
+// stores it in its place, a removal included, whether the provider was set before or after
+// add_source().
+TEST(SourceInputName, ANameSetBeforeStartWinsOverTheStoredOne) {
+    struct Row {
+        const char* name;
+        bool provider_before_add;
+        const char* set;
+    };
+    const Row rows[] = {
+        {"a name, the provider set before add_source()", true, "Tape deck"},
+        {"a name, the provider set after add_source()", false, "Tape deck"},
+        {"a removal, the provider set before add_source()", true, ""},
+        {"a removal, the provider set after add_source()", false, ""},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        InMemoryPersistenceProvider provider;
+        provider.seed_blob(persistence_keys::SOURCE_NAME, source_name_blob("Turntable"));
+        NotReadyNetworkProvider network;
+        SendspinClient client(SendspinClientConfig{});
+        client.set_network_provider(&network);
+        if (row.provider_before_add) {
+            client.set_persistence_provider(&provider);
+        }
+        SourceRole& source = client.add_source(name_adjustable_config(true));
+        if (!row.provider_before_add) {
+            client.set_persistence_provider(&provider);
+        }
+        EXPECT_TRUE(source.update_name(row.set));
+        ASSERT_TRUE(client.start());
+        EXPECT_EQ(source.name(), row.set);
+        EXPECT_EQ(provider.blob(persistence_keys::SOURCE_NAME), source_name_blob(row.set));
+        client.stop();
+    }
+}
+
+// A name set while the client is stopped is written nowhere: the provider the client ran with may
+// have been removed or replaced since. The next start() stores it once, through the provider set
+// then.
+TEST(SourceInputName, ANameSetWhileStoppedIsStoredOnlyThroughTheNextProvider) {
+    struct Row {
+        const char* name;
+        bool replaced;  // otherwise removed, the new provider set only just before start()
+    };
+    const Row rows[] = {
+        {"the provider removed", false},
+        {"the provider replaced", true},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        InMemoryPersistenceProvider earlier;
+        InMemoryPersistenceProvider later;
+        NotReadyNetworkProvider network;
+        SendspinClient client(SendspinClientConfig{});
+        client.set_network_provider(&network);
+        client.set_persistence_provider(&earlier);
+        SourceRole& source = client.add_source(name_adjustable_config(true));
+        ASSERT_TRUE(client.start());
+        client.stop();
+        const int earlier_writes = earlier.save_attempts(persistence_keys::SOURCE_NAME);
+
+        client.set_persistence_provider(row.replaced ? &later : nullptr);
+        EXPECT_TRUE(source.update_name("Tape deck"));
+        EXPECT_EQ(earlier.save_attempts(persistence_keys::SOURCE_NAME), earlier_writes);
+        EXPECT_EQ(later.save_attempts(persistence_keys::SOURCE_NAME), 0);
+
+        client.set_persistence_provider(&later);
+        ASSERT_TRUE(client.start());
+        EXPECT_EQ(later.save_attempts(persistence_keys::SOURCE_NAME), 1);
+        EXPECT_EQ(later.blob(persistence_keys::SOURCE_NAME), source_name_blob("Tape deck"));
+        EXPECT_EQ(earlier.save_attempts(persistence_keys::SOURCE_NAME), earlier_writes);
+        client.stop();
+    }
+}
+
+// docs/conventions.md "Persistence writes are coalesced and deferred": the names a server sets
+// between two drains cost one write, of the last one, and stop() writes a name still pending. A
+// drain that ends on the name the input already has costs no write and no callback, whatever
+// names came before it. The test thread plays the protocol task (protocol_task_ stopped) and hands
+// each name to the role (impl_) as the dispatch would.
+TEST(SourceInputName, NamesSetBetweenTwoDrainsCostOneWrite) {
+    // The input starts named "Turntable", loaded from the provider.
+    struct Row {
+        const char* name;
+        std::vector<std::string> sent;
+        std::vector<std::string> reported;
+    };
+    const Row rows[] = {
+        {"Control: three names", {"Tape deck", "Record player", "Optical"}, {"Optical"}},
+        {"the name the input has", {"Turntable"}, {}},
+        {"a name, another, then the first again", {"Turntable", "Tape deck", "Turntable"}, {}},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        InMemoryPersistenceProvider provider;
+        provider.seed_blob(persistence_keys::SOURCE_NAME, source_name_blob("Turntable"));
+        NotReadyNetworkProvider network;
+        RecordingSourceListener listener;  // Outlives the role that holds it
+        SendspinClient client(SendspinClientConfig{});
+        client.set_network_provider(&network);
+        client.set_persistence_provider(&provider);
+        SourceRole& source = client.add_source(name_adjustable_config(true));
+        source.set_listener(&listener);
+        ASSERT_TRUE(client.start());
+        client.protocol_task_->stop();
+        for (const std::string& name : row.sent) {
+            source.impl_->handle_set_name(name);
+        }
+        client.loop();
+        EXPECT_EQ(source.name(), row.sent.back());
+        EXPECT_EQ(listener.names, row.reported);
+        EXPECT_EQ(provider.save_attempts(persistence_keys::SOURCE_NAME),
+                  static_cast<int>(row.reported.size()));
+        if (!row.reported.empty()) {
+            EXPECT_EQ(provider.blob(persistence_keys::SOURCE_NAME),
+                      source_name_blob(row.reported.back()));
+        }
+
+        source.impl_->handle_set_name("Radio");
+        client.stop();
+        EXPECT_EQ(provider.save_attempts(persistence_keys::SOURCE_NAME),
+                  static_cast<int>(row.reported.size()) + 1);
+        EXPECT_EQ(provider.blob(persistence_keys::SOURCE_NAME), source_name_blob("Radio"));
+    }
+}
+
+// SendspinPersistenceProvider::write_blob(): the role's RAM stays authoritative for the boot, so a
+// restart keeps a name whose write was rejected rather than loading the stored one again.
+TEST(SourceInputName, ARestartKeepsANameWhoseWriteWasRejected) {
+    InMemoryPersistenceProvider provider;
+    provider.seed_blob(persistence_keys::SOURCE_NAME, source_name_blob("Turntable"));
+    provider.reject_save_keys.insert(persistence_keys::SOURCE_NAME);
+    NotReadyNetworkProvider network;
+    SendspinClient client(SendspinClientConfig{});
+    client.set_network_provider(&network);
+    client.set_persistence_provider(&provider);
+    SourceRole& source = client.add_source(name_adjustable_config(true));
+    ASSERT_TRUE(client.start());
+    ASSERT_EQ(source.name(), "Turntable");
+    ASSERT_TRUE(source.update_name("Tape deck"));
+    ASSERT_EQ(provider.blob(persistence_keys::SOURCE_NAME), source_name_blob("Turntable"))
+        << "the write was rejected";
+
+    client.stop();
+    ASSERT_TRUE(client.start());
+    EXPECT_EQ(source.name(), "Tape deck");
+    client.stop();
+}
+
+// A name a server set after the last loop() tick is still stored when a running client is
+// destroyed, though no listener hears of it. The test thread plays the protocol task
+// (protocol_task_ stopped) and hands the name to the role (impl_) as the dispatch would.
+TEST(SourceInputName, DestroyingARunningClientStoresAPendingName) {
+    InMemoryPersistenceProvider provider;
+    NotReadyNetworkProvider network;
+    RecordingSourceListener listener;  // Outlives the role that holds it
+    auto client = std::make_unique<SendspinClient>(SendspinClientConfig{});
+    client->set_network_provider(&network);
+    client->set_persistence_provider(&provider);
+    SourceRole& source = client->add_source(name_adjustable_config(true));
+    source.set_listener(&listener);
+    ASSERT_TRUE(client->start());
+    client->protocol_task_->stop();
+    source.impl_->handle_set_name("Tape deck");
+    client.reset();
+    EXPECT_EQ(provider.save_attempts(persistence_keys::SOURCE_NAME), 1);
+    EXPECT_EQ(provider.blob(persistence_keys::SOURCE_NAME), source_name_blob("Tape deck"));
+    EXPECT_TRUE(listener.names.empty());
+}
+
+// SendspinPersistenceProvider::write_blob(): the role's RAM stays authoritative for the boot. A
+// start() with a provider it has not read yet loads the name stored there, or stores the input's
+// name in one that holds none.
+TEST(SourceInputName, ANewPersistenceProviderLoadsItsNameOrIsGivenTheCurrentOne) {
+    struct Row {
+        const char* name;
+        bool named;
+        std::optional<std::string> stored;
+        std::string expected;
+        int writes;
+    };
+    const Row rows[] = {
+        {"Control: the new provider holds a name", true, "Turntable", "Turntable", 0},
+        {"the new provider holds none", true, std::nullopt, "Tape deck", 1},
+        {"no name, the new provider holds none", false, std::nullopt, "", 0},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        InMemoryPersistenceProvider earlier;
+        InMemoryPersistenceProvider later;
+        if (row.stored.has_value()) {
+            later.seed_blob(persistence_keys::SOURCE_NAME, source_name_blob(row.stored.value()));
+        }
+        NotReadyNetworkProvider network;
+        SendspinClient client(SendspinClientConfig{});
+        client.set_network_provider(&network);
+        client.set_persistence_provider(&earlier);
+        SourceRole& source = client.add_source(name_adjustable_config(true));
+        ASSERT_TRUE(client.start());
+        if (row.named) {
+            ASSERT_TRUE(source.update_name("Tape deck"));
+        }
+        client.stop();
+        client.set_persistence_provider(&later);
+        ASSERT_TRUE(client.start());
+        EXPECT_EQ(source.name(), row.expected);
+        EXPECT_EQ(later.save_attempts(persistence_keys::SOURCE_NAME), row.writes);
+        if (row.writes > 0) {
+            EXPECT_EQ(later.blob(persistence_keys::SOURCE_NAME), source_name_blob("Tape deck"));
+        }
+        client.stop();
+    }
+}
+
+// roles/source/v1.md "server/command source object": a name is read only from set_name, so a start
+// or a stop that carries one moves the stream as usual and renames nothing.
+TEST(SourceInputName, AStartOrStopCarryingANameRenamesNothing) {
+    const auto with_name = [](const char* command) {
+        return std::string(R"({"type":"server/command","payload":{"source":{"command":")") +
+               command + R"(","name":"Renamed"}}})";
+    };
+    SourceStandIn rig(/*synced=*/true, name_adjustable_config(true));
+    rig.deliver(with_name("start"));
+    rig.tick();
+    EXPECT_TRUE(rig.source->is_streaming()) << "Control: the start is taken";
+    rig.deliver(with_name("stop"));
+    rig.tick();
+    EXPECT_FALSE(rig.source->is_streaming()) << "Control: the stop is taken";
+    EXPECT_EQ(rig.source->name(), "");
+    EXPECT_TRUE(rig.listener.names.empty());
+}
+
+// roles/source/v1.md "Input name": a server's set_name names the input, and an empty one removes
+// the name; it neither starts nor stops the input stream, a malformed one included. A name over 64
+// bytes is a protocol error that closes the connection (messaging.md "Out-of-range values"), and a
+// source whose name is not adjustable ignores set_name. The stand-in's session is a paired one.
+TEST(SourceInputName, ASetNameNamesTheInputWithoutTouchingTheStream) {
+    struct Row {
+        const char* name;
+        bool adjustable;
+        bool streaming;
+        std::vector<std::string> messages;
+        std::string kept;
+        std::vector<std::string> reported;
+        bool closes;
+    };
+    const Row rows[] = {
+        {"Control: a name", true, false, {source_set_name_json("Record player")}, "Record player",
+         {"Record player"}, false},
+        {"a name while the stream is open", true, true, {source_set_name_json("Record player")},
+         "Record player", {"Record player"}, false},
+        {"an empty name removes it", true, false,
+         {source_set_name_json("Record player"), source_set_name_json("")}, "",
+         {"Record player", ""}, false},
+        {"a name over 64 bytes", true, false, {source_set_name_json(std::string(65, 'n'))}, "", {},
+         true},
+        {"a set_name without a name", true, false,
+         {R"({"type":"server/command","payload":{"source":{"command":"set_name"}}})"}, "", {},
+         false},
+        {"a name with a tab", true, false, {source_set_name_json(R"(Record\tplayer)")},
+         "Record\tplayer", {"Record\tplayer"}, false},
+        {"a name with a control character JSON has no short escape for", true, false,
+         {source_set_name_json(R"(Record\u0001player)")}, "", {}, false},
+        {"the name is not adjustable", false, false, {source_set_name_json("Record player")}, "",
+         {}, false},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        SourceStandIn rig(/*synced=*/true, name_adjustable_config(row.adjustable));
+        if (row.streaming) {
+            rig.deliver(source_command_json("start"));
+            rig.tick();
+            ASSERT_TRUE(rig.source->is_streaming());
+        }
+        for (const std::string& message : row.messages) {
+            rig.deliver(message);
+            rig.tick();
+        }
+        EXPECT_EQ(rig.source->name(), row.kept);
+        EXPECT_EQ(rig.listener.names, row.reported);
+        EXPECT_EQ(rig.conn().close_transport_now_calls_, row.closes ? 1 : 0);
+        EXPECT_EQ(rig.listener.starts, row.streaming ? 1 : 0)
+            << "set_name started the input stream";
+        EXPECT_EQ(rig.listener.stops, 0) << "set_name stopped the input stream";
+    }
+}
+
+// messaging.md "server/command": what the client takes follows the latest client/state the server
+// received, so a state the client could not send leaves the listing it had (takes_source_name()).
+// Reached: SendspinClient's publish_client_state(), called straight after the stand-in's write is
+// refused, rather than through a tick: a refused write closes the connection, and the next tick
+// frees its slot, so only the slot between the two shows the listing the failed send left.
+TEST(SourceInputName, AClientStateThatIsNotSentLeavesTheListing) {
+    struct Row {
+        const char* name;
+        bool refused;
+    };
+    const Row rows[] = {
+        {"Control: the client/state is sent", false},
+        {"the client/state's write is refused", true},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        SourceStandIn rig(/*synced=*/true, name_adjustable_config(true));
+        rig.tick();  // Adopts the snapshot start() published
+        AdmittedEntry* entry = rig.client->connection_manager_->find_admitted(&rig.conn());
+        ASSERT_NE(entry, nullptr);
+        entry->source_name_listed = false;  // As a client/state that did not list it left it
+        if (row.refused) {
+            rig.conn().writes_before_refusal = 0;
+        }
+        rig.client->publish_client_state(&rig.conn());
+        EXPECT_EQ(entry->source_name_listed, !row.refused);
+    }
+}
+
+// roles/source/v1.md "Input name": a client that holds a pairing record does not list the source's
+// set_name on an unpaired session, and ignores it there; one that holds none may offer it on any
+// session, and the source state it sends next carries the name, or none once an empty name removes
+// it. The record belongs to another server, so the Sentinel session is the unpaired one.
+TEST(SourceInputName, AClientThatHoldsARecordOffersSetNameOnlyOnPairedSessions) {
+    struct Row {
+        const char* name;
+        bool holds_record;
+        uint16_t port;
+    };
+    const Row rows[] = {
+        {"Control: a client that holds no record", false, SOURCE_NAME_NO_RECORD_TEST_PORT},
+        {"a client that holds a record", true, SOURCE_NAME_RECORD_TEST_PORT},
+    };
+    // Whether the source object of the latest client/state lists set_name; nullopt before one
+    // with a source object arrived.
+    const auto lists_set_name = [](const FakeEncryptedServer& server) -> std::optional<bool> {
+        const std::vector<std::string> states = server.client_states();
+        JsonDocument doc;
+        if (states.empty() || deserializeJson(doc, states.back()) ||
+            doc["payload"]["source"].isNull()) {
+            return std::nullopt;
+        }
+        bool listed = false;
+        for (JsonVariantConst command :
+             doc["payload"]["source"]["supported_commands"].as<JsonArrayConst>()) {
+            listed |= command.as<std::string_view>() == "set_name";
+        }
+        return listed;
+    };
+    // The name in the source object of the latest client/state: nullopt before one with a source
+    // object arrived, an empty optional inside for an object that carries no name.
+    const auto reported_name =
+        [](const FakeEncryptedServer& server) -> std::optional<std::optional<std::string>> {
+        const std::vector<std::string> states = server.client_states();
+        JsonDocument doc;
+        if (states.empty() || deserializeJson(doc, states.back()) ||
+            doc["payload"]["source"].isNull()) {
+            return std::nullopt;
+        }
+        JsonVariantConst name = doc["payload"]["source"]["name"];
+        return name.isNull() ? std::optional<std::string>() : name.as<std::string>();
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        InMemoryPersistenceProvider provider;
+        if (row.holds_record) {
+            seed_records(provider, {make_client_record("Earlier Server")});
+        }
+        TestNetworkProvider network;
+        RecordingSourceListener listener;
+        SendspinClientConfig config;
+        config.name = "Source Name Pairing Test Client";
+        config.server_port = row.port;
+        SendspinClient client(config);
+        client.set_unpaired_access_enabled(true);
+        client.add_source(name_adjustable_config(true)).set_listener(&listener);
+        client.set_network_provider(&network);
+        client.set_persistence_provider(&provider);
+        ASSERT_TRUE(client.start());
+        FakeEncryptedServerOptions options;
+        options.answer_time = true;  // An active source's state waits for clock sync.
+        options.first_roles_json = R"(["source@v1"])";
+        FakeEncryptedServer server(server_url(row.port), std::string(NOISE_SUITE_CHACHAPOLY),
+                                   Identity::generate().value(), std::string(SENTINEL_PSK_ID),
+                                   SENTINEL_PSK, std::move(options));
+        pump_until(client, [&] { return lists_set_name(server).has_value(); });
+        EXPECT_EQ(lists_set_name(server), !row.holds_record);
+
+        ASSERT_TRUE(server.send_app_json(source_set_name_json("Record player")));
+        if (row.holds_record) {
+            // Must-not-happen window for the rename.
+            pump_for(client, 200);
+            EXPECT_TRUE(listener.names.empty());
+            EXPECT_EQ(client.source()->name(), "");
+        } else {
+            pump_until(client, [&] { return !listener.names.empty(); });
+            EXPECT_EQ(client.source()->name(), "Record player");
+            // The next source state on the wire carries the name, and none once it is removed
+            pump_until(client, [&] {
+                return reported_name(server) == std::optional<std::string>("Record player");
+            });
+            ASSERT_TRUE(server.send_app_json(source_set_name_json("")));
+            pump_until(client, [&] { return listener.names.size() == 2; });
+            pump_until(client, [&] {
+                const auto now = reported_name(server);
+                return now.has_value() && !now->has_value();
+            });
+        }
+        client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
+        pump_for(client, 100);
+    }
+}
+
+// roles/source/v1.md "Input name": an unpaired session is sent the source's set_name only while the
+// client holds no pairing record, so the record a pairing elsewhere stores withdraws it there at
+// once, on a session without a player too. The stand-in's session is made unpaired, its first state
+// is sent as a tick would (publish_client_state()), and the record is stored and announced as
+// server/pair-finalize does (record_store_, note_records_changed()): the stand-in has no pairing
+// of its own.
+TEST(SourceInputName, AStoredRecordWithdrawsSetNameFromAnUnpairedSession) {
+    SourceStandIn rig(/*synced=*/true, name_adjustable_config(true));
+    rig.conn().set_noise_handshake_result(id_text("stand-in-server"), PskCategory::SENTINEL,
+                                          id_text("stand-in"));
+    rig.client->publish_client_state(&rig.conn());
+    rig.collect(0);
+    ASSERT_FALSE(rig.source_states.empty());
+    EXPECT_NE(rig.source_states.back().find("set_name"), std::string::npos)
+        << "Control: offered with no record held";
+
+    const bool had_records = rig.client->record_store_->has_records();
+    ASSERT_TRUE(rig.client->record_store_->store_record_superseding(
+        PairingRecord(make_client_record("Paired Server")), {}));
+    rig.client->note_records_changed(had_records);
+    const size_t states_before = rig.source_states.size();
+    rig.collect(1);
+    ASSERT_GT(rig.source_states.size(), states_before) << "no client/state was sent again";
+    EXPECT_EQ(rig.source_states.back().find("set_name"), std::string::npos);
+}
+
+// roles/source/v1.md "Input name": a set_name the connection does not take is ignored before its
+// name is read, so a name over 64 bytes closes the connection only where the command is offered and
+// the latest client/state listed it. The source MUST keep the name across reboots, so without a
+// persistence provider it is never offered.
+TEST(SourceInputName, AnUnofferedSetNameIsIgnoredUnread) {
+    enum class Session : uint8_t {
+        PAIRED,
+        UNPAIRED_WITH_RECORD,       // a Sentinel session of a client holding a record
+        UNPAIRED_WITHOUT_PROVIDER,  // a Sentinel session of a client with no persistence provider
+    };
+    struct Row {
+        const char* name;
+        bool adjustable;
+        const char* roles_json;
+        Session session;
+        bool answer_time;  // false: the source's first client/state waits for the clock
+        bool closes;
+        uint16_t port;
+    };
+    const Row rows[] = {
+        {"Control: offered", true, R"(["source@v1"])", Session::PAIRED, true, true,
+         SOURCE_NAME_OFFERED_OVER_CAP_TEST_PORT},
+        {"the name is not adjustable", false, R"(["source@v1"])", Session::PAIRED, true, false,
+         SOURCE_NAME_FIXED_OVER_CAP_TEST_PORT},
+        {"the source is not active", true, "[]", Session::PAIRED, true, false,
+         SOURCE_NAME_INACTIVE_OVER_CAP_TEST_PORT},
+        {"an unpaired session of a client that holds a record", true, R"(["source@v1"])",
+         Session::UNPAIRED_WITH_RECORD, true, false, SOURCE_NAME_UNPAIRED_OVER_CAP_TEST_PORT},
+        {"no persistence provider", true, R"(["source@v1"])", Session::UNPAIRED_WITHOUT_PROVIDER,
+         true, false, SOURCE_NAME_NO_PROVIDER_OVER_CAP_TEST_PORT},
+        {"the first client/state waits for the clock", true, R"(["source@v1"])", Session::PAIRED,
+         false, false, SOURCE_NAME_CLOCK_HELD_OVER_CAP_TEST_PORT},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        RecordingSourceListener listener;  // Outlives the client that holds it
+        InMemoryPersistenceProvider provider;
+        const PairedPeer peer = make_paired_peer();
+        seed_records(provider, {row.session == Session::UNPAIRED_WITH_RECORD
+                                    ? make_client_record("Earlier Server")
+                                    : peer.record});
+        TestNetworkProvider network;
+        SendspinClientConfig config;
+        config.name = "Unoffered Source Name Test Client";
+        config.server_port = row.port;
+        SendspinClient client(config);
+        client.set_unpaired_access_enabled(row.session != Session::PAIRED);
+        client.add_source(name_adjustable_config(row.adjustable)).set_listener(&listener);
+        client.set_network_provider(&network);
+        client.set_persistence_provider(
+            row.session == Session::UNPAIRED_WITHOUT_PROVIDER ? nullptr : &provider);
+        ASSERT_TRUE(client.start());
+        FakeEncryptedServerOptions options;
+        options.answer_time = row.answer_time;  // An active source's state waits for clock sync.
+        options.first_roles_json = row.roles_json;
+        auto server =
+            row.session != Session::PAIRED
+                ? std::make_unique<FakeEncryptedServer>(
+                      server_url(row.port), std::string(NOISE_SUITE_CHACHAPOLY),
+                      Identity::generate().value(), std::string(SENTINEL_PSK_ID), SENTINEL_PSK,
+                      std::move(options))
+                : std::make_unique<FakeEncryptedServer>(
+                      server_url(row.port), std::string(NOISE_SUITE_CHACHAPOLY),
+                      peer.server_identity, peer.record.psk_id, peer.psk, std::move(options));
+        if (row.answer_time) {
+            pump_until(client, [&] { return server->client_state_count() > 0; });
+        } else {
+            pump_until(client, [&] { return client.is_connected(); });
+            pump_for(client, 100);
+            ASSERT_EQ(server->client_state_count(), 0);
+        }
+
+        ASSERT_TRUE(server->send_app_json(
+            source_set_name_json(std::string(MAX_FRIENDLY_NAME_BYTES + 1, 'n'))));
+        if (row.closes) {
+            pump_until(client, [&] { return server->closed(); });
+        } else {
+            // Must-not-happen window for the close.
+            pump_for(client, 200);
+            EXPECT_FALSE(server->closed());
+        }
+        EXPECT_TRUE(listener.names.empty());
+        EXPECT_EQ(client.source()->name(), "");
+        client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
+        pump_for(client, 100);
+    }
+}
+
+// roles/source/v1.md "Input name": a paired session that re-handshakes onto the Pairing PSK is
+// unpaired, so a client that holds a record withdraws the source's set_name there. The pairing
+// activation that follows leaves the roles as they are and still sends client/state without it,
+// after client/pair-finalize (pairing.md "Pairing PSK Flow").
+TEST(SourceInputName, ARehandshakeOntoThePairingPskWithdrawsSetName) {
+    const Identity server_identity = Identity::generate().value();
+    PairedPeer peer = make_paired_peer();
+    peer.record.server_id = server_identity.peer_id();
+    SendspinPairingPsk pairing_psk;
+    pairing_psk.psk.fill(0xC7);
+    pairing_psk.psk_id = psk_id_for(pairing_psk.psk);
+    InMemoryPersistenceProvider provider;
+    seed_records(provider, {peer.record});
+    const auto encoded_psk = encode_pairing_psk(pairing_psk);
+    provider.seed_blob(persistence_keys::PAIRING_PSK, {encoded_psk.begin(), encoded_psk.end()});
+    TestNetworkProvider network;
+    RecordingSourceListener listener;  // Outlives the client that holds it
+    SendspinClientConfig config;
+    config.name = "Repairing Source Name Test Client";
+    config.server_port = SOURCE_NAME_REPAIRING_TEST_PORT;
+    SendspinClient client(config);
+    client.add_source(name_adjustable_config(true)).set_listener(&listener);
+    // Keeps the source active on the Pairing PSK session (messaging.md "Playback-capable
+    // connections")
+    client.set_unpaired_access_enabled(true);
+    client.set_network_provider(&network);
+    client.set_persistence_provider(&provider);
+    ASSERT_TRUE(client.start());
+    FakeEncryptedServerOptions options;
+    options.answer_time = true;  // An active source's state waits for clock sync.
+    options.first_roles_json = R"(["source@v1"])";
+    options.second_activities_json = R"(["pairing"])";
+    options.second_roles_json = "";  // Omitted: the roles stay as they are
+    options.second_pairing_method = "pairing_psk";
+    FakeEncryptedServer server(server_url(SOURCE_NAME_REPAIRING_TEST_PORT),
+                               std::string(NOISE_SUITE_CHACHAPOLY), server_identity,
+                               peer.record.psk_id, peer.psk, options);
+    // Whether the source object of the latest client/state lists set_name; nullopt before one
+    // with a source object arrived.
+    const auto lists_set_name = [&server]() -> std::optional<bool> {
+        const std::vector<std::string> states = server.client_states();
+        JsonDocument doc;
+        if (states.empty() || deserializeJson(doc, states.back()) ||
+            doc["payload"]["source"].isNull()) {
+            return std::nullopt;
+        }
+        bool listed = false;
+        for (JsonVariantConst command :
+             doc["payload"]["source"]["supported_commands"].as<JsonArrayConst>()) {
+            listed |= command.as<std::string_view>() == "set_name";
+        }
+        return listed;
+    };
+    pump_until(client, [&] { return lists_set_name().has_value(); });
+    ASSERT_TRUE(lists_set_name().value()) << "Control: set_name is listed while paired";
+
+    ASSERT_TRUE(server.trigger_rehandshake(pairing_psk.psk_id, pairing_psk.psk, "pr"));
+    // The client/state the pairing activation owes, the first after it; with no timeout, a state
+    // that is never sent hangs here for the suite watchdog to name.
+    pump_until(client, [&] {
+        return server.learned_psk_id().has_value() &&
+               server.client_state_count() > server.client_states_at_last_activate();
+    });
+    ASSERT_TRUE(lists_set_name().has_value());
+    EXPECT_FALSE(lists_set_name().value()) << "set_name is still listed on the unpaired session";
+    std::optional<size_t> finalize_at;
+    std::optional<size_t> last_state_at;
+    const auto messages = server.messages();
+    for (size_t i = 0; i < messages.size(); ++i) {
+        if (messages[i].type == "client/pair-finalize") {
+            finalize_at = i;
+        } else if (messages[i].type == "client/state") {
+            last_state_at = i;
+        }
+    }
+    ASSERT_TRUE(finalize_at.has_value());
+    ASSERT_TRUE(last_state_at.has_value());
+    EXPECT_GT(last_state_at.value(), finalize_at.value())
+        << "client/state reached the server before client/pair-finalize";
+    client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
+    pump_for(client, 100);
+}
+
+// messaging.md "Out-of-range values": a protocol error anywhere in a server/command closes the
+// connection with nothing in the message applied, so a valid sibling of a rejected object is
+// neither taken nor persisted. Control: a message whose objects are all valid applies each one.
+TEST(SourceInputName, AServerCommandWithARejectedObjectAppliesNoSibling) {
+    const std::string over_long(MAX_FRIENDLY_NAME_BYTES + 1, 'n');
+    const std::string group =
+        R"({"id":"dkq0o1sWbDR216UH6JWUM70eQpyjPgJqPaGo-PGWC88","speakers":[{"channel":"lfe"}]})";
+    // A server/command carrying each object whose value is given
+    const auto command = [&group](const std::optional<std::string>& client_name, bool with_group,
+                                  const std::optional<std::string>& source_name) {
+        std::string payload;
+        if (client_name.has_value()) {
+            payload += R"("client":{"command":"set_name","name":")" + client_name.value() + R"("})";
+        }
+        if (with_group) {
+            payload += std::string(payload.empty() ? "" : ",") +
+                       R"("player":{"command":"set_multichannel_group","multichannel_group":)" +
+                       group + "}";
+        }
+        if (source_name.has_value()) {
+            payload += std::string(payload.empty() ? "" : ",") +
+                       R"("source":{"command":"set_name","name":")" + source_name.value() + R"("})";
+        }
+        return R"({"type":"server/command","payload":{)" + payload + "}}";
+    };
+    struct Row {
+        const char* name;
+        std::string message;
+        bool closes;
+        uint16_t port;
+    };
+    const Row rows[] = {
+        {"Control: every object valid", command("Renamed", true, "Record player"), false,
+         MIXED_COMMAND_VALID_TEST_PORT},
+        {"a valid group and an over-long source name", command(std::nullopt, true, over_long),
+         true, MIXED_COMMAND_SOURCE_REJECTED_TEST_PORT},
+        {"a valid source name and an over-long client name",
+         command(over_long, false, "Record player"), true, MIXED_COMMAND_CLIENT_REJECTED_TEST_PORT},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        const PairedPeer peer = make_paired_peer();
+        InMemoryPersistenceProvider provider;
+        seed_records(provider, {peer.record});
+        TestNetworkProvider network;
+        SendspinClientConfig config;
+        config.name = "Configured Name";
+        config.name_adjustable = true;
+        config.server_port = row.port;
+        SendspinClient client(config);
+        PlayerRoleConfig player_config = make_pcm_player_config();
+        player_config.multichannel_group_adjustable = true;
+        client.add_player(std::move(player_config));
+        client.add_source(name_adjustable_config(true));
+        client.set_network_provider(&network);
+        client.set_persistence_provider(&provider);
+        ASSERT_TRUE(client.start());
+        FakeEncryptedServerOptions options;
+        options.answer_time = true;  // Active player and source states wait for clock sync.
+        options.first_roles_json = R"(["player@v1","source@v1"])";
+        FakeEncryptedServer server(server_url(row.port), std::string(NOISE_SUITE_CHACHAPOLY),
+                                   peer.server_identity, peer.record.psk_id, peer.psk,
+                                   std::move(options));
+        pump_until(client, [&] { return server.client_state_count() > 0; });
+
+        ASSERT_TRUE(server.send_app_json(row.message));
+        if (row.closes) {
+            pump_until(client, [&] { return server.closed(); });
+            // Must-not-happen window for a sibling's drain.
+            pump_for(client, 200);
+            EXPECT_EQ(client.name(), "Configured Name");
+            EXPECT_FALSE(client.player()->multichannel_group().has_value());
+            EXPECT_EQ(client.source()->name(), "");
+            for (const char* key : {persistence_keys::CLIENT_NAME,
+                                    persistence_keys::MULTICHANNEL_GROUP,
+                                    persistence_keys::SOURCE_NAME}) {
+                EXPECT_EQ(provider.save_attempts(key), 0) << key;
+            }
+        } else {
+            pump_until(client, [&] {
+                return client.name() == "Renamed" &&
+                       client.player()->multichannel_group().has_value() &&
+                       client.source()->name() == "Record player";
+            });
+            for (const char* key : {persistence_keys::CLIENT_NAME,
+                                    persistence_keys::MULTICHANNEL_GROUP,
+                                    persistence_keys::SOURCE_NAME}) {
+                EXPECT_EQ(provider.save_attempts(key), 1) << key;
+            }
+            EXPECT_FALSE(server.closed());
+        }
+        client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
+        pump_for(client, 100);
+    }
 }

@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string_view>
 
 namespace sendspin {
 
@@ -50,6 +51,12 @@ public:
     /// server dropping the 'playback' activity, the client becoming unavailable, the connection
     /// ending, or the client stopping); write_audio() rejects audio again
     virtual void on_streaming_stopped() {}
+
+    /// @brief Called on the main loop when a server named the input, or removed its name (empty)
+    /// (SourceRoleConfig::name_adjustable), only for an actual change: a name the input already
+    /// has sets nothing. It comes after the persistence attempt and, while the client runs, with
+    /// the client/state update queued. The view is valid for the duration of the call.
+    virtual void on_input_name_changed(std::string_view /*name*/) {}
 };
 
 /**
@@ -124,6 +131,22 @@ public:
     /// @brief Whether the input stream is open, as the started/stopped callbacks last reported.
     /// Main loop only.
     bool is_streaming() const;
+
+    /// @brief Names the input, or removes its name (empty), and publishes client state; a name
+    /// over 64 bytes of UTF-8 is cut at a character boundary. Main loop only.
+    ///
+    /// For an input the device names itself, such as an optical input (roles/source/v1.md "Input
+    /// name"). Persisted while SourceRoleConfig::name_adjustable is on. A name set while the client
+    /// is stopped is written nowhere then and wins over the stored one: the next
+    /// SendspinClient::start() keeps it and stores it through the persistence provider set at that
+    /// point.
+    /// @return false, leaving the name unchanged, when `name` is not UTF-8 or holds a control
+    /// character other than backspace, form feed, newline, carriage return and tab.
+    bool update_name(std::string_view name);
+
+    /// @brief Returns the input's name, empty while it has none. Main loop only; the view is
+    /// valid until the name next changes (update_name(), loop()) or until stop().
+    std::string_view name() const;
 
 private:
     std::unique_ptr<Impl> impl_;

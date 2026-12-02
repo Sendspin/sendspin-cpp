@@ -193,11 +193,12 @@ public:
 /// runtime event: `KEYPAIR` when none is stored, and `PAIRING_PSK` when none is stored and
 /// `SendspinClientConfig::pairing_psk` is unset. `start()` also writes the current value of a
 /// setting it keeps into a provider that differs from the previous `start()`'s and holds none:
-/// `CLIENT_NAME`, after a server renamed the client, and, with
-/// PlayerRoleConfig::multichannel_group_adjustable on, `MULTICHANNEL_GROUP`, while the player has
-/// a group. With that setting on, it writes `MULTICHANNEL_GROUP` too when
-/// PlayerRole::update_multichannel_group() set a group while the client was stopped that the
-/// provider does not already store.
+/// `CLIENT_NAME`, after a server renamed the client, with
+/// PlayerRoleConfig::multichannel_group_adjustable on `MULTICHANNEL_GROUP`, while the player has a
+/// group, and with SourceRoleConfig::name_adjustable on `SOURCE_NAME`, while the input has a name.
+/// With those settings on, it writes `MULTICHANNEL_GROUP` and `SOURCE_NAME` too when
+/// PlayerRole::update_multichannel_group() or SourceRole::update_name() set a value while the
+/// client was stopped that the provider does not already store.
 ///
 /// Re-entrancy: implementations must not call back into the library from inside
 /// read_blob/write_blob/commit. Every call is made from the middle of a library step that is
@@ -1006,7 +1007,8 @@ private:
     bool takes_set_name(const SendspinConnection& conn) const;
 
     /// @brief Whether what the last client/state sent to `conn` listed differs from what it is
-    /// offered now (offers_set_name(), offers_multichannel_group()). Protocol task only.
+    /// offered now (offers_set_name(), offers_multichannel_group(), offers_source_name()).
+    /// Protocol task only.
     bool listing_stale(const SendspinConnection& conn) const;
 
     /// @brief Whether `conn` has a role active that this client supports: one it has added, or
@@ -1025,6 +1027,19 @@ private:
     /// it listed the command, and it is still offered (offers_multichannel_group()). Protocol task
     /// only.
     bool takes_multichannel_group(const SendspinConnection& conn) const;
+#endif
+
+#ifdef SENDSPIN_ENABLE_SOURCE
+    /// @brief Whether `conn` is offered the source's set_name now (roles/source/v1.md "Input
+    /// name"): the input name is adjustable with a persistence provider set, `conn` owns the
+    /// active source role, and it does not withhold paired-only commands
+    /// (withholds_paired_only_commands()). Each client/state sent to `conn` lists the command
+    /// exactly then (publish_client_state()). Protocol task only.
+    bool offers_source_name(const SendspinConnection& conn) const;
+
+    /// @brief Whether the source's set_name from `conn` is read: the last client/state sent to it
+    /// listed the command, and it is still offered (offers_source_name()). Protocol task only.
+    bool takes_source_name(const SendspinConnection& conn) const;
 #endif
 
     /// @brief Hands the name of a set_name the dispatch took from a connection to the main loop,

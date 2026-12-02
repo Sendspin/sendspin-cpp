@@ -728,7 +728,9 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
         case SendspinServerToClientMessageType::SERVER_COMMAND: {
             // One parse serves the client object and both role objects, as for server/state: each
             // role object is parsed only when its role takes it, and a malformed object never
-            // affects another.
+            // affects another. messaging.md "server/command": a command this connection does not
+            // take is ignored, its values unread.
+            const bool takes_set_name = this->takes_set_name(*conn);
 #ifdef SENDSPIN_ENABLE_PLAYER
             const bool take_player =
                 this->player_ &&
@@ -744,17 +746,18 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
             const bool take_source =
                 this->source_ &&
                 role_accepts_traffic(*this->connection_manager_, conn, SendspinRole::SOURCE);
+            const bool takes_source_name = this->takes_source_name(*conn);
             ServerSourceCommandObject source_cmd;
             bool source_valid = false;
+            std::optional<NameFieldOutcome> source_name_outcome;
 #endif
-            // messaging.md "server/command": a client-level command this connection does not take
-            // is ignored, its values unvalidated.
-            const bool takes_set_name = this->takes_set_name(*conn);
             FriendlyName name;
             ClientCommandOutcome client_command = ClientCommandOutcome::NONE;
+            bool rejected = false;
             parsed.extract([&](JsonObject root) {
                 if (takes_set_name) {
                     client_command = process_server_command_client(root, &name);
+                    rejected = client_command == ClientCommandOutcome::REJECTED;
                 } else if (!root["payload"]["client"].isNull()) {
                     SS_LOGD(TAG, "Ignoring the client object: set_name is not offered");
                 }
@@ -767,28 +770,48 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
                 // volume, mute or output delay, so its object goes to the group path alone and
                 // never to the generic player handler.
                 player_valid = player_valid && !sets_group;
+                JsonVariantConst group;
                 if (sets_group && !takes_multichannel_group) {
                     SS_LOGD(TAG, "Ignoring set_multichannel_group: not taken on this connection");
                 } else if (sets_group) {
-                    JsonVariantConst group = root["payload"]["player"]["multichannel_group"];
+                    group = root["payload"]["player"]["multichannel_group"];
                     group_outcome = check_multichannel_group(group);
-                    const bool valid = group_outcome == MultichannelGroupOutcome::SET ||
-                                       group_outcome == MultichannelGroupOutcome::REMOVE;
-                    if (valid && client_command != ClientCommandOutcome::REJECTED) {
-                        // Taken here: the group is read from the document, alive only inside
-                        // extract()
-                        this->player_->impl_->handle_set_multichannel_group(group);
-                    }
+                    rejected = rejected || group_outcome == MultichannelGroupOutcome::REJECTED;
                 }
 #endif
 #ifdef SENDSPIN_ENABLE_SOURCE
                 source_valid = take_source && process_server_command_source(root, &source_cmd);
+                const bool sets_source_name =
+                    source_valid && source_cmd.command == SourceCommand::SET_NAME;
+                std::string_view source_name;
+                if (sets_source_name && !takes_source_name) {
+                    SS_LOGD(TAG, "Ignoring source set_name: not offered");
+                } else if (sets_source_name) {
+                    source_name_outcome =
+                        read_name_field(root["payload"]["source"]["name"], &source_name);
+                    rejected = rejected || source_name_outcome == NameFieldOutcome::REJECTED;
+                }
+#endif
+                if (rejected) {
+                    return;
+                }
+                // The group and the input name are handed over here, read from the document,
+                // which lives only inside extract(), once nothing in the message is a protocol
+                // error.
+#ifdef SENDSPIN_ENABLE_PLAYER
+                if (group_outcome == MultichannelGroupOutcome::SET ||
+                    group_outcome == MultichannelGroupOutcome::REMOVE) {
+                    this->player_->impl_->handle_set_multichannel_group(group);
+                }
+#endif
+#ifdef SENDSPIN_ENABLE_SOURCE
+                // roles/source/v1.md "Input name": set_name does not start or stop the input
+                // stream.
+                if (source_name_outcome == NameFieldOutcome::KEPT) {
+                    this->source_->impl_->handle_set_name(source_name);
+                }
 #endif
             });
-            bool rejected = client_command == ClientCommandOutcome::REJECTED;
-#ifdef SENDSPIN_ENABLE_PLAYER
-            rejected = rejected || group_outcome == MultichannelGroupOutcome::REJECTED;
-#endif
             if (rejected) {
                 // messaging.md "Out-of-range values" and roles/player/v1.md "client/state player
                 // object": a protocol error the client MUST close the connection on, so nothing
@@ -814,7 +837,7 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
             }
 #endif
 #ifdef SENDSPIN_ENABLE_SOURCE
-            if (source_valid) {
+            if (source_valid && source_cmd.command != SourceCommand::SET_NAME) {
                 // The availability step 3 adopted
                 this->source_->impl_->handle_server_command(
                     source_cmd, *conn, this->adopted_state_available() && carries_playback(conn));

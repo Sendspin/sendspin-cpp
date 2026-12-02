@@ -711,23 +711,37 @@ ClientCommandOutcome process_server_command_client(JsonObject root, FriendlyName
         SS_LOGW(TAG, "Rejecting server/command client object: missing or invalid 'command'");
         return ClientCommandOutcome::NONE;
     }
-    JsonVariantConst name_var = client["name"];
-    if (!name_var.is<const char*>()) {
-        SS_LOGW(TAG, "Rejecting set_name: 'name' is missing or not a string");
-        return ClientCommandOutcome::NONE;
+    std::string_view text;
+    switch (read_name_field(client["name"], &text)) {
+        case NameFieldOutcome::KEPT:
+            (void)name->assign(text);  // At most MAX_FRIENDLY_NAME_BYTES, so it fits
+            return ClientCommandOutcome::SET_NAME;
+        case NameFieldOutcome::IGNORED:
+            return ClientCommandOutcome::NONE;
+        case NameFieldOutcome::REJECTED:
+            return ClientCommandOutcome::REJECTED;
     }
+    return ClientCommandOutcome::NONE;
+}
+
+NameFieldOutcome read_name_field(JsonVariantConst var, std::string_view* name) {
+    if (!var.is<const char*>()) {
+        SS_LOGW(TAG, "Rejecting set_name: 'name' is missing or not a string");
+        return NameFieldOutcome::IGNORED;
+    }
+    *name = var.as<std::string_view>();
     // messaging.md "Out-of-range values": a name over its 64 bytes closes the connection.
-    if (!name->assign(name_var.as<std::string_view>())) {
+    if (name->size() > MAX_FRIENDLY_NAME_BYTES) {
         SS_LOGW(TAG, "Invalid set_name: name longer than %zu bytes; closing connection",
                 MAX_FRIENDLY_NAME_BYTES);
-        return ClientCommandOutcome::REJECTED;
+        return NameFieldOutcome::REJECTED;
     }
-    // Reported back in client/state and client/hello, so a name that cannot go out is ignored
-    if (!is_sendable_text(name->view())) {
+    // Reported back in client/state, so a name that cannot go out is ignored
+    if (!is_sendable_text(*name)) {
         SS_LOGW(TAG, "Ignoring set_name: name is not UTF-8 or holds a control character");
-        return ClientCommandOutcome::NONE;
+        return NameFieldOutcome::IGNORED;
     }
-    return ClientCommandOutcome::SET_NAME;
+    return NameFieldOutcome::KEPT;
 }
 
 bool MultichannelGroupState::operator==(const MultichannelGroupState& other) const {
@@ -1432,9 +1446,20 @@ void build_client_state_message(const ClientStateMessage* msg, JsonDocument& doc
         }
     }
 
-    // roles/source/v1.md "client/state source object": signal is required.
+    // roles/source/v1.md "client/state source object": signal is required; supported_commands and
+    // name are absent while there is none.
     if (msg->source.has_value()) {
-        root["payload"]["source"]["signal"] = to_cstr(msg->source.value().signal);
+        const ClientSourceStateObject& source = msg->source.value();
+        JsonObject source_json = root["payload"]["source"].to<JsonObject>();
+        source_json["signal"] = to_cstr(source.signal);
+        if (source.supported_commands != EnumSet<SourceCommand>{}) {
+            JsonArray commands_list = source_json["supported_commands"].to<JsonArray>();
+            source.supported_commands.for_each(
+                [&commands_list](SourceCommand cmd) { commands_list.add(to_cstr(cmd)); });
+        }
+        if (source.name.has_value()) {
+            source_json["name"] = source.name->view();
+        }
     }
 }
 
