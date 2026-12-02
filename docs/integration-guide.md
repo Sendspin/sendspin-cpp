@@ -183,7 +183,7 @@ auto& source = client.add_source(source_config);
 
 An invalid config (see [SourceRoleConfig](#sourceroleconfig)) leaves the role inert; a valid config whose buffers cannot be allocated fails `client.start()` instead. A `FLAC` or `OPUS` role streams its codec only to a server whose `server/hello` lists it, and the same capture as PCM otherwise.
 
-Feed the capture to `write_audio()` from one capture thread, with the capture time of each buffer's first sample on the client's clock (`SendspinClient::now_us()`), or 0 to have the write stamped as ending now:
+Feed the capture to `write_audio()` from one capture thread, with the capture time of each buffer's first sample on the client's clock (`SendspinClient::now_us()`), or 0 to have the write stamped as ending now. Interleave the channels in FLAC order for every codec (roles/source/v1.md "client-stream/start source object"): left, right for stereo; front left, front right, front center, LFE, back left, back right for 5.1.
 
 ```cpp
 source.write_audio(pcm_bytes, len, capture_time_us);
@@ -1487,7 +1487,7 @@ Configuration passed to `client.add_player()`.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `audio_formats` | `std::vector<AudioSupportedFormatObject>` | `{}` | Audio formats the player supports, in priority order; advertised to the server during the hello handshake. Each `stream/start` must name one of them (`bit_depth` aside for Opus), and a FLAC one carry a STREAMINFO that describes it (a narrower depth in the same whole bytes counts); the player refuses any other and ends the stream it would have replaced. Must list at least one `FLAC` or `PCM` entry, the codecs every server supports; `OPUS` may be listed in addition when the build has the Opus decoder (`SENDSPIN_ENABLE_OPUS`). Every entry needs `channels` and a `sample_rate`, and a `FLAC` or `PCM` entry a `bit_depth` of 1 to 32. `start()` fails and logs otherwise. |
+| `audio_formats` | `std::vector<AudioSupportedFormatObject>` | `{}` | Audio formats the player supports, in priority order; advertised to the server during the hello handshake. Each `stream/start` must name one of them (`bit_depth` aside for Opus), and a FLAC one carry a STREAMINFO that describes it (a narrower depth in the same whole bytes counts); the player refuses any other and ends the stream it would have replaced. Must list at least one `FLAC` or `PCM` entry, the codecs every server supports; `OPUS` may be listed in addition when the build has the Opus decoder (`SENDSPIN_ENABLE_OPUS`). Every entry needs 1 to 8 `channels` (1 or 2 for `OPUS`) and a `sample_rate`, and a `FLAC` or `PCM` entry a `bit_depth` of 1 to 32. `start()` fails and logs otherwise. |
 | `audio_buffer_capacity` | `size_t` | `1000000` | Bytes of the shared inbound ring the player may hold as encoded audio (its quota; the ring is sized to include it). Each chunk is charged its stored size, so the client advertises the share that holds encoded frames at the smallest chunk size (2/3 of it) to the server; a server filling that share with frames under 144 bytes overruns the quota, and the excess is dropped with a warning. The advertised value is at most the ring's largest item so that any single chunk the server may send fits (623,808 bytes with the default ring, below the 666,666-byte share). The ring also holds the traffic that arrives while the oldest chunk is held (`derive_inbound_ring_bytes()` in `src/inbound_ring.h`), so the default quota yields a 1,247,696-byte ring; a visualizer's frame rate and the artwork channels' images add to it (1,646,768 bytes with one 128 KB artwork channel). Larger buffers absorb more jitter at the cost of memory. While the oldest chunk is held, the control messages and time replies have only that pass-through allowance; a sync task stalled in `on_audio_output()` or a server far over the advertised buffer can exhaust it, and an exhausted ring closes the connection with "ring pinned behind held items" ([The Inbound Ring](internals.md#the-inbound-ring)). |
 | `fixed_delay_us` | `int32_t` | `0` | Fixed platform-level delay offset in microseconds (e.g., a known I2S pipeline delay). Applied on top of the user-adjustable output delay. |
 | `initial_output_delay_ms` | `uint16_t` | `0` | Initial value for the user-adjustable output delay in milliseconds. Overridden by the persisted value if a `SendspinPersistenceProvider` is set. A value over 5000 is clamped to 5000, as `update_output_delay()` does. |
@@ -1503,7 +1503,7 @@ Each entry in `audio_formats` is an `AudioSupportedFormatObject`:
 | Field | Type | Description |
 |---|---|---|
 | `codec` | `SendspinCodecFormat` | Audio codec (`FLAC`, `OPUS`, or `PCM`) |
-| `channels` | `uint8_t` | Number of audio channels |
+| `channels` | `uint8_t` | Number of audio channels, 1 to 8 (1 or 2 for `OPUS`) |
 | `sample_rate` | `uint32_t` | Sample rate in Hz |
 | `bit_depth` | `uint8_t` | Bits per sample |
 
@@ -1587,7 +1587,7 @@ Configuration passed to `client.add_source()`. A value that breaks any rule belo
 |---|---|---|---|
 | `codec` | `SendspinCodecFormat` | `PCM` | `PCM` sends the capture bytes untouched; `FLAC` encodes each chunk losslessly into one FLAC frame; `OPUS` encodes each chunk into one CELT-only Opus packet (needs `SENDSPIN_ENABLE_OPUS`). `FLAC` costs the micro-flac encoder (about 2 KB) and a chunk of scratch. `OPUS` costs the encoder state plus a micro-opus scratch arena for the source task (about 120 KB, PSRAM-preferring, allocated before the first Opus chunk is encoded), separate from the one the player's sync task holds. |
 | `sample_rate` | `uint32_t` | `48000` | Capture rate in Hz, more than 0. `OPUS` takes 8000, 12000, 16000, 24000, or 48000. |
-| `channels` | `uint8_t` | `2` | Capture channel count, at least 1 (at most 8 for `FLAC`, 1 or 2 for `OPUS`) |
+| `channels` | `uint8_t` | `2` | Capture channel count, 1 to 8 (1 or 2 for `OPUS`) |
 | `bit_depth` | `uint8_t` | `16` | 16, 24 (3 packed bytes), or 32; `OPUS` takes 16 |
 | `chunk_duration_ms` | `uint32_t` | `20` | Audio per chunk, 5 to 150 ms; one chunk with its header must fit one Noise transport message. `FLAC` needs at least 16 frames a chunk, and its worst-case frame, a little over the PCM, must fit too. `OPUS` takes 5, 10, 20, 40, or 60. |
 | `capture_buffer_ms` | `uint32_t` | `500` | More than 0 ms; about the longest network stall the stream rides out without a gap; a longer one resumes from live capture. A single write must fit in just under 5/8 of it. |

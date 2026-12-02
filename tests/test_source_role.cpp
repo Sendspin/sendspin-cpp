@@ -333,6 +333,8 @@ TEST(SourceConfigValidation, RejectsUnusableFormats) {
          true},
         {"zero sample rate", [](SourceRoleConfig& c) { c.sample_rate = 0; }, false},
         {"zero channels", [](SourceRoleConfig& c) { c.channels = 0; }, false},
+        {"Control: eight channels", [](SourceRoleConfig& c) { c.channels = 8; }, true},
+        {"nine channels", [](SourceRoleConfig& c) { c.channels = 9; }, false},
         {"8-bit samples", [](SourceRoleConfig& c) { c.bit_depth = 8; }, false},
         {"chunk below 5 ms", [](SourceRoleConfig& c) { c.chunk_duration_ms = 4; }, false},
         {"chunk above 150 ms", [](SourceRoleConfig& c) { c.chunk_duration_ms = 151; }, false},
@@ -348,8 +350,8 @@ TEST(SourceConfigValidation, RejectsUnusableFormats) {
          [](SourceRoleConfig& c) { c.capture_buffer_ms = UINT32_MAX; }, false},
         {"an unsupported codec",
          [](SourceRoleConfig& c) { c.codec = SendspinCodecFormat::UNSUPPORTED; }, false},
-        // FLAC rules: micro-flac's channel counts, at least 16 frames a chunk, and a worst-case
-        // frame within one transport message
+        // FLAC rules: at least 16 frames a chunk, and a worst-case frame within one transport
+        // message
         {"Control: flac at the defaults",
          [](SourceRoleConfig& c) { c.codec = SendspinCodecFormat::FLAC; }, true},
         {"Control: flac ignores the opus settings",
@@ -380,12 +382,6 @@ TEST(SourceConfigValidation, RejectsUnusableFormats) {
              c.chunk_duration_ms = 5;
          },
          false},
-        {"flac with nine channels",
-         [](SourceRoleConfig& c) {
-             c.codec = SendspinCodecFormat::FLAC;
-             c.channels = 9;
-         },
-         false},
         // 150 ms of 16-bit stereo: the PCM fits one transport message at both rates (up to
         // 109186 Hz), micro-flac's worst-case frame (which charges each stereo channel one bit
         // wider) only at the first
@@ -403,7 +399,7 @@ TEST(SourceConfigValidation, RejectsUnusableFormats) {
              c.chunk_duration_ms = 150;
          },
          false},
-        // Opus rules: libopus's rates and channel counts, 16-bit, one legal frame per chunk; none
+        // Opus rules: libopus's rates, 1 or 2 channels, 16-bit, one legal frame per chunk; none
         // is valid in a build without the encoder
         {"Control: opus at the defaults",
          [](SourceRoleConfig& c) { c.codec = SendspinCodecFormat::OPUS; }, OPUS_ENABLED},

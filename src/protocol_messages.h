@@ -549,6 +549,12 @@ static_assert(std::is_trivially_copyable_v<PlayerStreamPayload>,
 /// @brief Protocol maximum for every volume field: volume is 0-100 on the wire.
 static constexpr uint8_t VOLUME_MAX = 100;
 
+/// @brief Most channels an audio format may carry: 1-8 in player supported_formats and source
+/// client-stream/start, 1 or 2 for opus (roles/player/v1.md "client/hello player@v1 support
+/// object", roles/source/v1.md "client-stream/start source object").
+static constexpr uint8_t MAX_AUDIO_CHANNELS = 8;
+static constexpr uint8_t MAX_OPUS_CHANNELS = 2;
+
 /// @brief Player state reported by the client to the server in client/state messages
 struct ClientPlayerStateObject {
     std::optional<uint8_t> volume;

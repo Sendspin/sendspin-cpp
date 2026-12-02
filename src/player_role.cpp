@@ -107,19 +107,21 @@ namespace sendspin {
 /// roles/player/v1.md "client/hello player@v1 support object" requires supported_formats to be a
 /// non-empty list in which the player lists either flac or pcm, since those are the two codecs
 /// every server supports and a player is not told which others a server has. Opus may be listed
-/// only when this build decodes it (SENDSPIN_ENABLE_OPUS). Every entry has channels and a sample
-/// rate, and a pcm or flac entry a bit depth of 1 to 32, since a stream/start may name only a
-/// listed format.
+/// only when this build decodes it (SENDSPIN_ENABLE_OPUS). Every entry has 1 to MAX_AUDIO_CHANNELS
+/// channels (MAX_OPUS_CHANNELS for opus) and a sample rate, and a pcm or flac entry a bit depth of
+/// 1 to 32, since a stream/start may name only a listed format.
 static bool audio_formats_valid(const std::vector<AudioSupportedFormatObject>& formats) {
     bool has_baseline = false;
     bool has_opus = false;
     for (const auto& format : formats) {
-        if (format.channels == 0 || format.sample_rate == 0 ||
+        const uint8_t max_channels =
+            format.codec == SendspinCodecFormat::OPUS ? MAX_OPUS_CHANNELS : MAX_AUDIO_CHANNELS;
+        if (format.channels == 0 || format.channels > max_channels || format.sample_rate == 0 ||
             (format.codec != SendspinCodecFormat::OPUS &&
              (format.bit_depth == 0 || format.bit_depth > 32))) {
             SS_LOGE(TAG,
-                    "audio_formats has an entry with a zero channel count or sample rate, or a "
-                    "bit depth outside 1 to 32");
+                    "audio_formats has an entry with a channel count outside 1 to 8 (1 to 2 for "
+                    "opus), a zero sample rate, or a bit depth outside 1 to 32");
             return false;
         }
         if (format.codec == SendspinCodecFormat::FLAC || format.codec == SendspinCodecFormat::PCM) {

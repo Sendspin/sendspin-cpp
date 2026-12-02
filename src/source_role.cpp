@@ -37,8 +37,8 @@ static constexpr bool OPUS_ENCODER_ENABLED = false;
 namespace sendspin {
 
 /// @brief The Opus-only format rules: 16-bit capture (the encoder consumes int16), a chunk that
-/// is exactly one legal Opus frame, and libopus's sample rates, channel counts, and bitrate and
-/// complexity ranges
+/// is exactly one legal Opus frame, libopus's sample rates and bitrate and complexity ranges, and
+/// the 1 or 2 channels roles/source/v1.md "client-stream/start source object" allows
 static bool validate_opus_config(const SourceRoleConfig& config) {
     static constexpr uint32_t OPUS_SAMPLE_RATES[] = {8000, 12000, 16000, 24000, 48000};
     // Opus frame durations within the chunk bounds of roles/source/v1.md "Source Audio Chunks
@@ -60,7 +60,7 @@ static bool validate_opus_config(const SourceRoleConfig& config) {
                 config.sample_rate);
         valid = false;
     }
-    if (config.channels != 1 && config.channels != 2) {
+    if (config.channels > MAX_OPUS_CHANNELS) {
         SS_LOGE(TAG, "Rejecting source config: opus channels must be 1 or 2 (got %u)",
                 config.channels);
         valid = false;
@@ -94,16 +94,15 @@ static bool validate_opus_config(const SourceRoleConfig& config) {
     return valid;
 }
 
-/// @brief The FLAC-only format rules, which micro-flac's encoder decides (at most 8 channels and
-/// 1048575 Hz, at least 16 frames a chunk), plus a worst-case frame that fits one transport
-/// message. Checked once the chunk itself is known to be usable.
+/// @brief The FLAC-only format rules, which micro-flac's encoder decides (at most 1048575 Hz, at
+/// least 16 frames a chunk), plus a worst-case frame that fits one transport message. Checked
+/// once the chunk itself is known to be usable.
 static bool validate_flac_config(const SourceRoleConfig& config) {
     const size_t max_payload = FlacSourceEncoder::max_payload_bytes(config);
     if (max_payload == 0) {
         SS_LOGE(TAG,
                 "Rejecting source config: flac cannot encode %u channels at %" PRIu32
-                " Hz in %" PRIu32
-                " ms chunks (at most 8 channels and 1048575 Hz, at least 16 frames a chunk)",
+                " Hz in %" PRIu32 " ms chunks (at most 1048575 Hz, at least 16 frames a chunk)",
                 config.channels, config.sample_rate, config.chunk_duration_ms);
         return false;
     }
@@ -145,8 +144,8 @@ bool SourceRole::Impl::validate_config(const SourceRoleConfig& config) {
         SS_LOGE(TAG, "Rejecting source config: sample_rate must be > 0");
         valid = false;
     }
-    if (config.channels == 0) {
-        SS_LOGE(TAG, "Rejecting source config: channels must be > 0");
+    if (config.channels == 0 || config.channels > MAX_AUDIO_CHANNELS) {
+        SS_LOGE(TAG, "Rejecting source config: channels must be 1 to 8 (got %u)", config.channels);
         valid = false;
     }
     if (config.bit_depth != 16 && config.bit_depth != 24 && config.bit_depth != 32) {
