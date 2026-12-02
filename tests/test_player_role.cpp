@@ -87,7 +87,8 @@ ClientPlayerStateObject build_player_state(PlayerRole& player) {
 // that breaks the rule rather than advertising it, and refuses an opus entry in a build without the
 // Opus decoder (SENDSPIN_ENABLE_OPUS), so the hello never advertises a codec it cannot decode. A
 // stream/start may name only a listed format, so an entry is refused too without channels and a
-// sample rate, or for pcm and flac without a bit depth of 1 to 32 (opus ignores the depth).
+// sample rate, with more than 8 channels (2 for opus), or for pcm and flac without a bit depth of
+// 1 to 32 (opus ignores the depth).
 TEST(PlayerRoleFormats, StartValidatesTheFormatList) {
 #ifdef SENDSPIN_ENABLE_OPUS
     constexpr bool OPUS_DECODES = true;
@@ -109,6 +110,9 @@ TEST(PlayerRoleFormats, StartValidatesTheFormatList) {
         {"Control: pcm alone", {pcm}, true},
         {"opus beside pcm", {opus, pcm}, OPUS_DECODES},
         {"an entry without channels", {pcm, {SendspinCodecFormat::PCM, 0, 44100, 16}}, false},
+        {"Control: an 8-channel entry", {pcm, {SendspinCodecFormat::FLAC, 8, 48000, 24}}, true},
+        {"a 9-channel entry", {pcm, {SendspinCodecFormat::PCM, 9, 48000, 16}}, false},
+        {"3-channel opus", {pcm, {SendspinCodecFormat::OPUS, 3, 48000, 16}}, false},
         {"an entry without a sample rate", {pcm, {SendspinCodecFormat::FLAC, 2, 0, 16}}, false},
         {"an entry without a bit depth", {pcm, {SendspinCodecFormat::PCM, 2, 44100, 0}}, false},
         {"Control: a 32-bit entry", {pcm, {SendspinCodecFormat::PCM, 2, 44100, 32}}, true},

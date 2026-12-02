@@ -101,7 +101,8 @@ public:
     /// the client is destroyed.
     ///
     /// @param data Interleaved little-endian signed PCM in the configured format (24-bit as 3
-    ///        packed bytes per sample); never null.
+    ///        packed bytes per sample), channels in FLAC order (roles/source/v1.md
+    ///        "client-stream/start source object"); never null.
     /// @param len Length in bytes; a write that is not a whole number of frames (one sample
     ///        across all channels) is rejected as a whole.
     /// @param capture_time_us Local-clock capture time (platform time, the domain of
