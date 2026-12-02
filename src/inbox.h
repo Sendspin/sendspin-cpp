@@ -57,6 +57,7 @@ static constexpr uint32_t INBOX_TOPIC_SERVER = 1U << 14;               // Server
 static constexpr uint32_t INBOX_TOPIC_VISUALIZER_START = 1U << 15;     // Visualizer start notice
 static constexpr uint32_t INBOX_TOPIC_CLIENT_NAME = 1U << 16;          // A server's set_name
 static constexpr uint32_t INBOX_TOPIC_PLAYER_MULTICHANNEL_GROUP = 1U << 17;  // Player group slot
+static constexpr uint32_t INBOX_TOPIC_SOURCE_NAME = 1U << 18;  // A server's source set_name
 
 // ============================================================================
 // Event ring types

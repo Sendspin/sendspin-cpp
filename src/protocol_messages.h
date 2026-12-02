@@ -74,7 +74,7 @@ constexpr size_t MAX_FRIENDLY_NAME_BYTES = 64;
 /// @brief The server's friendly name from server/hello
 using ServerName = InlineText<MAX_FRIENDLY_NAME_BYTES>;
 
-/// @brief The client's own name, or its multichannel group's
+/// @brief The client's own name, its multichannel group's or its input's
 using FriendlyName = InlineText<MAX_FRIENDLY_NAME_BYTES>;
 
 /// @brief Whether `text` goes out in a JSON string as valid JSON and UTF-8: well-formed UTF-8 whose
@@ -942,18 +942,25 @@ inline const char* to_cstr(SourceSignal signal) {
 
 /// @brief Commands addressed to the source role in server/command messages
 enum class SourceCommand : uint8_t {
-    START,  // Authorize one opening of the input stream
-    STOP,   // Clear any pending authorization and end the input stream
+    START,     // Authorize one opening of the input stream
+    STOP,      // Clear any pending authorization and end the input stream
+    SET_NAME,  // Name the input, or remove its name
 };
 
+inline const char* to_cstr(SourceCommand command) {
+    switch (command) {
+        case SourceCommand::START:
+            return "start";
+        case SourceCommand::STOP:
+            return "stop";
+        case SourceCommand::SET_NAME:
+            return "set_name";
+    }
+    return "unknown";
+}
+
 inline std::optional<SourceCommand> source_command_from_string(std::string_view str) {
-    if (str == "start") {
-        return SourceCommand::START;
-    }
-    if (str == "stop") {
-        return SourceCommand::STOP;
-    }
-    return std::nullopt;
+    return enum_from_string<SourceCommand::SET_NAME>(str);
 }
 
 /// @brief A server/command source object (roles/source/v1.md "server/command source object")
@@ -967,6 +974,9 @@ struct ServerSourceCommandObject {
 /// object"), whose signal is required
 struct ClientSourceStateObject {
     SourceSignal signal{SourceSignal::ABSENT};
+    /// @brief The commands besides start and stop the source accepts on this connection
+    EnumSet<SourceCommand> supported_commands{};
+    std::optional<FriendlyName> name{};
 };
 
 // ============================================================================
@@ -1306,6 +1316,13 @@ ParseOutcome process_server_command_message(JsonObject root, EnumSet<SendspinPla
 /// @brief Parses the source section of a server/command JSON message; false when the section
 /// is absent or invalid
 bool process_server_command_source(JsonObject root, ServerSourceCommandObject* source_cmd);
+
+/// @brief Reads the name of the source's set_name, at most MAX_FRIENDLY_NAME_BYTES
+/// (roles/source/v1.md "server/command source object")
+/// @param out Views the name in the document for KEPT, its control characters not yet replaced
+///        (replace_control_characters()); left untouched otherwise.
+/// @return ABSENT, logged, also for no name at all, since set_name requires one.
+FieldOutcome source_name_from_wire(JsonVariantConst var, std::string_view* out);
 
 /// @brief What process_server_command_client() found in a server/command
 enum class ClientCommandOutcome : uint8_t {
