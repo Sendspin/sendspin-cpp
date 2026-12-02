@@ -1012,6 +1012,11 @@ private:
     /// the first is adopted (adopt_client_state()). Protocol task only.
     bool adopted_state_available() const;
 
+    /// @brief Whether `conn` may list, and take, the commands a client that holds a pairing record
+    /// offers only on paired sessions (withhold_paired_only_commands()): on a paired session, or
+    /// while the client holds no record. Protocol task only.
+    bool offers_paired_only_commands(const SendspinConnection& conn) const;
+
     /// @brief Folds a group/update delta from the primary admitted connection into group_slot
     /// for the main loop. Protocol task only.
     void merge_group_update(const GroupUpdatePayload& delta);

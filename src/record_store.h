@@ -126,9 +126,10 @@ struct ResolvedPsk {
 /// mutators (`store_record_superseding`, `note_record_removed`, `note_record_played`), which defer
 /// their provider flush, `persist_records`, to the main loop. `mutex_` guards `records_` and its
 /// dirty-slot bookkeeping between those mutators and the main loop's flush; `resolve_by_psk_id`
-/// (protocol task, Noise handshake and re-handshake) only reads `records_` on the thread that
-/// changes it, so it takes no lock. `pairing_psk_` is set by the constructor and never written
-/// afterwards, so it is read without the lock. No provider call is ever made under `mutex_`.
+/// (protocol task, Noise handshake and re-handshake) and `holds_records` only read `records_` on
+/// the thread that changes it, so they take no lock. `pairing_psk_` is set by the constructor and
+/// never written afterwards, so it is read without the lock. No provider call is ever made under
+/// `mutex_`.
 class RecordStore {
 public:
     /// @brief Default cap on retained long-term records; mirrors
@@ -178,6 +179,11 @@ public:
     // ========================================
     // Long-term record management
     // ========================================
+
+    /// @brief Whether the store holds any long-term record. Protocol task only.
+    [[nodiscard]] bool holds_records() const {
+        return !this->records_.empty();
+    }
 
     /// @brief Store a long-term record in RAM, replacing any record with the same psk_id and
     /// retiring any other record bound to the same server_id (pairing mints a fresh per-server

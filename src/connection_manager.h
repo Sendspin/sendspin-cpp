@@ -287,6 +287,11 @@ public:
     ///   the standing round limit.
     /// - The socket budget: GRACEFUL_SOCKETS in start(), the default server_max_connections, and
     ///   the MAX_OPEN_CONNECTIONS < RecordStore::MIN_MAX_RECORDS static_assert below.
+    /// - No client/state is sent again when the record store gains its first record or loses its
+    ///   last, which changes the commands an unpaired session may list
+    ///   (SendspinClient::offers_paired_only_commands()): the store changes only on the admitted
+    ///   connection, which a pairing leaves quiet until its rekeyed activation and an unpair
+    ///   drops.
     static constexpr size_t MAX_ADMITTED = 1;
 
     /// @brief Maximum connections open at once: the admitted ones plus the nursery bound.

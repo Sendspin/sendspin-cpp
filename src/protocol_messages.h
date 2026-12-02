@@ -1135,6 +1135,15 @@ inline ClientStateMessage client_state_for_roles(const ClientStateMessage& snaps
     return msg;
 }
 
+/// @brief Removes from `msg` the commands a client that holds a pairing record lists only on
+/// paired sessions (roles/player/v1.md "Output delay"): set_output_delay
+/// @param msg One connection's client/state, as client_state_for_roles() built it.
+inline void withhold_paired_only_commands(ClientStateMessage& msg) {
+    if (msg.player.has_value()) {
+        msg.player->supported_commands.erase(SendspinPlayerCommand::SET_OUTPUT_DELAY);
+    }
+}
+
 /// @brief Outgoing client-stream/start message announcing the source's input stream format
 /// (roles/source/v1.md "client-stream/start"). codec_header is required for flac and absent for
 /// pcm and opus; that is the producer's contract, not checked here.

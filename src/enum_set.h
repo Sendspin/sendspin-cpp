@@ -44,6 +44,10 @@ public:
         this->bits_ |= bit(member);
     }
 
+    void erase(E member) {
+        this->bits_ &= static_cast<Bits>(~bit(member));
+    }
+
     bool contains(E member) const {
         return (this->bits_ & bit(member)) != 0;
     }

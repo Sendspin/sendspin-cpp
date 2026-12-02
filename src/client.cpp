@@ -1714,8 +1714,11 @@ void SendspinClient::publish_client_state(SendspinConnection* conn) {
     // messaging.md "client/state": a role object is included only while that role is active.
     // This client includes every owned, active role's object on every update, so the first state
     // after a server/activate carries them all.
-    const ClientStateMessage state_msg =
+    ClientStateMessage state_msg =
         client_state_for_roles(snapshot, entry->owned_roles & conn->get_active_role_mask());
+    if (!this->offers_paired_only_commands(*conn)) {
+        withhold_paired_only_commands(state_msg);
+    }
     JsonDocument json = make_json_document(*this->json_arena_);
     build_client_state_message(&state_msg, json);
     conn->send_json(json);
@@ -1738,6 +1741,11 @@ void SendspinClient::adopt_client_state(const ClientStateMessage& snapshot) {
 bool SendspinClient::adopted_state_available() const {
     const std::optional<ClientStateMessage>& client_state = this->task_state_->client_state;
     return client_state.has_value() && client_state->available;
+}
+
+bool SendspinClient::offers_paired_only_commands(const SendspinConnection& conn) const {
+    return conn.get_psk_category() == PskCategory::LONG_TERM ||
+           !this->record_store_->holds_records();
 }
 
 void SendspinClient::merge_group_update(const GroupUpdatePayload& delta) {

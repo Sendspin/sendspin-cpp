@@ -755,6 +755,13 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
             });
 #ifdef SENDSPIN_ENABLE_PLAYER
             if (player_valid) {
+                // roles/player/v1.md "Output delay": checked as it arrives, so a set_output_delay
+                // this session listed before the client stored a pairing record is ignored too.
+                if (cmd_msg.player.has_value() && cmd_msg.player->output_delay_ms.has_value() &&
+                    !this->offers_paired_only_commands(*conn)) {
+                    SS_LOGD(TAG, "Ignoring set_output_delay: offered only on paired sessions");
+                    cmd_msg.player->output_delay_ms.reset();
+                }
                 this->player_->impl_->handle_server_command(cmd_msg);
             }
 #endif

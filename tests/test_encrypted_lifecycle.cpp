@@ -83,9 +83,10 @@ using namespace sendspin;  // NOLINT(google-build-using-namespace): test-local c
 // connection_manager_. A stand-in connection, with no handshake to promote it, is admitted
 // through install_admitted(), or pushed onto nursery_ for a real tick to promote, with a fresh
 // SendspinConnection::last_receive_time_us_ (protected), the liveness stamp a transport's receive
-// sets. Whether a record still resolves for this boot is asked through record_store_, and a
-// record write is owed and run apart from the RAM change through request_persist() and
-// flush_pending_persistence(). Metadata tests reach MetadataRole::impl_ to run the protocol
+// sets, and the SendspinConnection::psk_category_ its Noise handshake would set. Whether a record
+// still resolves for this boot is asked through record_store_, which also takes a record held
+// from an earlier pairing straight in, and a record write is owed and run apart from the RAM
+// change through request_persist() and flush_pending_persistence(). Metadata tests reach MetadataRole::impl_ to run the protocol
 // task's half of a teardown (cleanup()) on the test thread, or to read the role's slot.
 
 namespace {
@@ -3153,6 +3154,92 @@ TEST(EncryptedLifecycle, ClientStateCarriesOnlyTheOwnedRoles) {
         ASSERT_FALSE(deserializeJson(doc, conn->states.back()));
         EXPECT_FALSE(doc["payload"]["available"].as<bool>());
         EXPECT_EQ(!doc["payload"]["player"].isNull(), row.expect_player);
+    }
+}
+
+namespace {
+
+/// Admits a state-capturing stand-in owning every role, on a session whose handshake matched a PSK
+/// of `category`, with a clock measurement so a player's state does not wait for one.
+std::shared_ptr<StateCapturingConnection> admit_capturing_session(DispatchTestClient& bundle,
+                                                                  PskCategory category) {
+    auto conn = std::make_shared<StateCapturingConnection>();
+    conn->set_client_hello_sent(true);
+    conn->set_server_hello_received(true);
+    conn->psk_category_ = category;
+    conn->last_receive_time_us_.store(static_cast<uint32_t>(platform_time_us()),
+                                      std::memory_order_relaxed);
+    bundle.client_ref().connection_manager_->install_admitted(conn, ALL_ROLES_MASK);
+    conn->time_filter().update(0, 1000, platform_time_us());
+    return conn;
+}
+
+/// Whether the client/state `state` lists `command` in its player object's supported_commands.
+bool lists_player_command(const std::string& state, std::string_view command) {
+    JsonDocument doc;
+    if (deserializeJson(doc, state)) {
+        return false;
+    }
+    for (JsonVariantConst listed :
+         doc["payload"]["player"]["supported_commands"].as<JsonArrayConst>()) {
+        if (listed.as<std::string_view>() == command) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+// roles/player/v1.md "Output delay": a client that holds a pairing record does not list
+// set_output_delay on an unpaired session, and ignores the command there, also when it listed it
+// before the record was stored (the pairing's own server/pair-finalize ack stores it); a client
+// that holds none may offer it on any session.
+TEST(EncryptedLifecycle, AClientThatHoldsARecordOffersSetOutputDelayOnlyOnPairedSessions) {
+    struct Row {
+        const char* name;
+        PskCategory session;
+        bool holds_record;
+        bool pairs_after_listing;
+        bool listed;
+        bool applied;
+    };
+    const Row rows[] = {
+        {"Control: an unpaired session of a client that holds no record", PskCategory::SENTINEL,
+         false, false, true, true},
+        {"a Sentinel session of a client that holds a record", PskCategory::SENTINEL, true, false,
+         false, false},
+        {"a Pairing PSK session of a client that holds a record", PskCategory::PAIRING, true,
+         false, false, false},
+        {"a record stored by the session's own pairing after the list was sent",
+         PskCategory::PAIRING, false, true, true, false},
+        {"Control: a paired session", PskCategory::LONG_TERM, true, false, true, true},
+    };
+    const std::string set_output_delay =
+        R"({"type":"server/command","payload":{"player":{"command":"set_output_delay",)"
+        R"("output_delay_ms":250}}})";
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        DispatchTestClient bundle("Paired Only Output Delay Test Client");
+        SendspinClient& client = bundle.client_ref();
+        PlayerRole& player = *client.player();
+        if (row.holds_record) {
+            ASSERT_TRUE(client.record_store_->store_record_superseding(
+                PairingRecord(make_client_record("Earlier Server"))));
+        }
+        auto conn = admit_capturing_session(bundle, row.session);
+        player.set_output_delay_adjustable(true);
+        bundle.pump();
+        ASSERT_FALSE(conn->states.empty()) << "the snapshot never reached the admitted session";
+        EXPECT_EQ(lists_player_command(conn->states.back(), "set_output_delay"), row.listed);
+
+        if (row.pairs_after_listing) {
+            conn->set_pending_pairing_record(PairingRecord(make_client_record("Pairing Server")));
+            bundle.deliver(*conn, R"({"type":"server/pair-finalize","payload":{}})");
+        }
+        bundle.deliver(*conn, set_output_delay);
+        bundle.pump();
+        EXPECT_EQ(player.get_output_delay_ms(), row.applied ? 250 : 0);
     }
 }
 

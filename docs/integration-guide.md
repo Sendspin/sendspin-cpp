@@ -1033,6 +1033,11 @@ post-pairing rekey completes. Read it before `is_connected()`: between a re-hand
 `server/activate` that follows it, it already describes the new session while `is_connected()`
 reads `false`, and a `true` `is_connected()` read after it means that session is activated.
 
+A client that holds a pairing record offers the commands that change a setting it keeps only on
+paired sessions: `set_output_delay` (roles/player/v1.md "Output delay"). On an unpaired session
+its `client/state` leaves them out and the library ignores them, also when that session listed
+them before the record was stored. A client that holds no record offers them on every session.
+
 ### Unpaired Access
 
 Paired servers (long-term record) may declare playback and activate roles at any time. Unpaired
@@ -1139,7 +1144,8 @@ player.update_muted(false);
 player.update_output_delay(50);  // User-adjustable delay in ms
 
 // Enable/disable output delay adjustment by the server. When disabled, the stored delay
-// is not applied to sync timing and is reported as 0 in client state.
+// is not applied to sync timing and is reported as 0 in client state. While the client holds a
+// pairing record, the server's command is offered and taken only on paired sessions.
 player.set_output_delay_adjustable(true);
 
 // Volume and mute are server-adjustable by default. Disable either for a fixed-level output
@@ -1677,7 +1683,7 @@ format arrives as the `format` argument of `on_pairing_code`.
 | `MUTE` | Mute state change from the server |
 | `SET_OUTPUT_DELAY` | Output delay adjustment from the server |
 
-These represent commands the server can send to the player. The player advertises which commands it supports. `VOLUME` and `MUTE` are advertised unless disabled with `player.set_volume_adjustable(false)` / `player.set_mute_adjustable(false)`; enable `SET_OUTPUT_DELAY` with `player.set_output_delay_adjustable(true)`.
+These represent commands the server can send to the player. The player advertises which commands it supports. `VOLUME` and `MUTE` are advertised unless disabled with `player.set_volume_adjustable(false)` / `player.set_mute_adjustable(false)`; enable `SET_OUTPUT_DELAY` with `player.set_output_delay_adjustable(true)`. A client that holds a pairing record offers `SET_OUTPUT_DELAY` only on paired sessions (see [Paired Sessions](#paired-sessions)).
 
 ### SendspinGoodbyeReason
 
