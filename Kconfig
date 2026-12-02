@@ -10,6 +10,10 @@ menu "sendspin-cpp"
         # and this select is silently ignored, which is fine: those versions dispatch the upgrade
         # GET to the URI handler natively, so there is nothing to enable.
         select HTTPD_WS_POST_HANDSHAKE_CB_SUPPORT
+        # The Origin check before the upgrade (SendspinWsServer::check_upgrade_origin()). Present
+        # on every IDF the component supports, so the code uses it unguarded and a build without
+        # it fails to compile rather than accepting every Origin.
+        select HTTPD_WS_PRE_HANDSHAKE_CB_SUPPORT
         # esp_websocket_client's own symbol (default n; ESP_WS_CLIENT_TX_LOCK_TIMEOUT_MS, default
         # 2000, sits under it). Without it sends take the lock the client task holds while it runs
         # the receive handler, which can park waiting for inbound ring space, so the protocol

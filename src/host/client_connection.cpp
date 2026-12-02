@@ -64,6 +64,9 @@ void SendspinClientConnection::start() {
 
     this->ws_ = std::make_unique<ix::WebSocket>();
     this->ws_->setUrl(this->url_);
+    // IXWebSocket adds an Origin header by default, as a browser would. connection.md forbids it
+    // only on server-initiated upgrades, but this client is no browser and has no origin to send.
+    this->ws_->setDisabledDefaultHeaders({"Origin"});
     this->ws_->disableAutomaticReconnection();
     // Bounds the handshake, and with it the destructor's join for a connection whose upgrade is
     // in flight; see HANDSHAKE_TIMEOUT_SECS.
