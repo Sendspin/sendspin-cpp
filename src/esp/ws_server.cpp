@@ -110,7 +110,7 @@ bool SendspinWsServer::start(bool task_stack_in_psram, unsigned task_priority,
     // IDF >= 5.5.5 / 6.0.1 does not dispatch the upgrade GET to
     // the handler; registering the handler itself as the post-handshake callback
     // restores that dispatch, so httpd invokes it with the same GET request at the same lifecycle
-    // position and the handler's HTTP_GET branch is the single upgrade signal on every IDF version.
+    // position and the upgrade GET is the single upgrade signal on every IDF version.
     // There is no fallback path: no version fires both (skip-GET builds return before invoking the
     // handler), and delivery is idempotent regardless. The component's Kconfig selects the option
     // wherever it exists, and the version-gated error below trips if a future IDF breaks that.
@@ -376,10 +376,17 @@ SS_HOT esp_err_t SendspinWsServer::websocket_handler(httpd_req_t* req) {
     SendspinWsServer* server =
         static_cast<SendspinWsServer*>(httpd_get_global_user_ctx(req->handle));
 
-    // Upgrade GET: the sole upgrade signal on every IDF version (see start()). Frames are
+    // Upgrade GET: the sole upgrade signal on every IDF version (see start()), and one httpd has
+    // already answered and marked upgraded. httpd also dispatches a plain GET to /sendspin here,
+    // unanswered, so that one is refused; ESP_FAIL has httpd close the session. Frames are
     // processed strictly after this request cycle on the same httpd task, so delivery always
     // precedes the first frame.
     if (req->method == HTTP_GET) {
+        if (httpd_ws_get_fd_info(req->handle, sockfd) != HTTPD_WS_CLIENT_WEBSOCKET) {
+            SS_LOGW(TAG, "GET on socket %d is not a WebSocket upgrade, refusing it", sockfd);
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, nullptr);
+            return ESP_FAIL;
+        }
         if (server != nullptr) {
             server->deliver_upgraded(sockfd);
         }
