@@ -497,17 +497,19 @@ TEST(PlayerRoleAvailability, AudioIsDiscardedWhileUnavailableOrWithoutPlayback) 
     }
 }
 
-// roles/player/v1.md "Audio Chunks (Binary)" and roles/visualizer/v1.md "Visualization Data
-// (Binary)": an audio message shorter than 13 bytes, or a visualization message shorter than 9,
-// closes the connection, and so does one whose payload the role would discard, the client
+// roles/player/v1.md "Audio Chunks (Binary)", roles/visualizer/v1.md "Visualization Data
+// (Binary)" and roles/artwork/v1.md "Artwork (Binary)": an audio message shorter than 13 bytes, a
+// visualization message shorter than 9, or an artwork message shorter than 2 closes the connection, and so does one whose payload the role would discard, the client
 // unavailable or the connection without 'playback' (messaging.md "Communication": a discarded
 // payload still gets the role's required message checks). A message for a role inactive on the
 // connection is discarded unchecked (messaging.md "server/activate"), and so is one with a type
 // roles/visualizer/v1.md reserves (messaging.md "Communication": an ID the client does not
-// implement is ignored). The visualizer is never started, so it has no stream.
+// implement is ignored). The visualizer and artwork roles are never started, so they have no
+// stream.
 TEST(BinaryMessageLength, AShortMessageForAnActiveRoleClosesTheConnection) {
     constexpr uint8_t PLAYER = SENDSPIN_BINARY_PLAYER_AUDIO;
     constexpr uint8_t LOUDNESS = SENDSPIN_BINARY_VISUALIZER_LOUDNESS;
+    constexpr uint8_t ARTWORK = SENDSPIN_BINARY_ARTWORK_IMAGE;
     struct Row {
         const char* name;
         SendspinRole role;
@@ -543,6 +545,11 @@ TEST(BinaryMessageLength, AShortMessageForAnActiveRoleClosesTheConnection) {
          LOUDNESS, 9, true, true, true, true, false},
         {"reserved visualizer type with no timestamp", SendspinRole::VISUALIZER, 21, 1, true, true,
          true, true, false},
+        {"artwork one byte short", SendspinRole::ARTWORK, ARTWORK, 1, true, true, true, true, true},
+        {"artwork one byte short, role inactive", SendspinRole::ARTWORK, ARTWORK, 1, false, true,
+         true, true, false},
+        {"Control: artwork image part, no stream", SendspinRole::ARTWORK, ARTWORK, 2, true, true,
+         true, true, false},
     };
 
     for (const Row& row : rows) {
@@ -554,6 +561,10 @@ TEST(BinaryMessageLength, AShortMessageForAnActiveRoleClosesTheConnection) {
         VisualizerRoleConfig visualizer_config;
         visualizer_config.stream.types = {VisualizerDataType::LOUDNESS};
         client.add_visualizer(std::move(visualizer_config));
+        ArtworkRoleConfig artwork_config;
+        artwork_config.preferred_formats.push_back(
+            {SendspinImageSource::ALBUM, SendspinImageFormat::JPEG, 100, 100, false});
+        client.add_artwork(std::move(artwork_config));
         if (row.sync_task_running) {
             bind_items(impl, ring);
         }
