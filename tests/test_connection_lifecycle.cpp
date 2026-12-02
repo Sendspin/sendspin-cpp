@@ -130,18 +130,24 @@ int connect_loopback(uint16_t port, int family = AF_INET) {
     return fd;
 }
 
-/// Whether this host can bind the IPv6 loopback address (some CI containers have no IPv6).
-bool ipv6_loopback_available() {
+/// Whether this host can bind the IPv6 loopback address (some CI containers have no IPv6) and
+/// its IPv6 sockets default to dual-stack, read from a fresh socket's IPV6_V6ONLY rather than
+/// the setting the listener consults, so a wrong listener check still fails the test.
+bool ipv6_dual_stack_loopback_available() {
     const int fd = ::socket(AF_INET6, SOCK_STREAM, 0);
     if (fd < 0) {
         return false;
     }
+    int v6only = 1;
+    socklen_t size = sizeof(v6only);
+    const bool dual_stack =
+        ::getsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, &size) == 0 && v6only == 0;
     sockaddr_in6 addr{};
     addr.sin6_family = AF_INET6;
     addr.sin6_addr = in6addr_loopback;
     const bool bound = ::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0;
     ::close(fd);
-    return bound;
+    return dual_stack && bound;
 }
 
 /// A WebSocket upgrade request for /sendspin with @p extra_headers (each ending in CRLF).
@@ -419,7 +425,7 @@ TEST(ConnectionLifecycle, UpgradeWithOriginIsRefused) {
 }
 
 // The host listener accepts a WebSocket upgrade over IPv4 and, where the host has an IPv6
-// loopback, over IPv6 on the same port.
+// loopback and dual-stack IPv6 sockets, over IPv6 on the same port.
 TEST(ConnectionLifecycle, ListenerAcceptsIpv4AndIpv6) {
     SendspinWsServer server;
     server.set_port(DUAL_STACK_TEST_PORT);
@@ -431,7 +437,7 @@ TEST(ConnectionLifecycle, ListenerAcceptsIpv4AndIpv6) {
     ASSERT_TRUE(server.start(false, 0, 0));
 
     std::vector<std::pair<const char*, int>> families = {{"IPv4", AF_INET}};
-    if (ipv6_loopback_available()) {
+    if (ipv6_dual_stack_loopback_available()) {
         families.emplace_back("IPv6", AF_INET6);
     }
     for (const auto& [label, family] : families) {
