@@ -842,13 +842,14 @@ TEST(RoleDeactivation, TrafficForARemovedRoleIsIgnoredWithoutClosing) {
     EXPECT_FALSE(server->closed()) << "inactive-role traffic closed the connection";
     EXPECT_TRUE(client.is_connected());
 
-    // Recognized also means the message's own rules still apply (messaging.md "Communication"):
-    // an artwork message that is malformed as a message is the protocol error the role closes on
-    // whether or not its role is active. Last, because it ends the connection.
+    // messaging.md "server/activate": the client discards a binary message for an inactive role,
+    // so an artwork message too short to be one does not close the connection either
+    // (BinaryMessageLength.AShortMessageForAnActiveRoleClosesTheConnection has it close while the
+    // role is active).
     ASSERT_TRUE(server->send_binary_body({SENDSPIN_BINARY_ARTWORK_IMAGE}));
-    pump_until(client, [&] { return !client.is_connected(); });
-
-    pump_for(client, 100);
+    pump_for(client, SETTLE_MS);
+    EXPECT_FALSE(server->closed()) << "a malformed message for the removed artwork role closed";
+    EXPECT_TRUE(client.is_connected());
 }
 
 // A role that the server has not activated drives no traffic of its own: messaging.md

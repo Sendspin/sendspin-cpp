@@ -316,7 +316,7 @@ Protocol task: SendspinClient::protocol_tick()
 
 ### Dispatch (protocol task)
 
-Role-bound traffic reaches a role only from the admitted connection that owns it (`ConnectionManager::owns_role()`); ownership implies the role is active on that connection. Artwork binary messages are the exception: they reach the role from any admitted connection unless another one owns it, so the role's malformed-message checks run. The player and visualizer streams and the source's start also need the connection to declare `'playback'` (`carries_playback()` in `src/client_dispatch.cpp`); the artwork stream does not. Establishment and pairing traffic is handled for any managed connection (see [Handshake and Admission](#handshake-and-admission)).
+Role-bound traffic reaches a role only from the admitted connection that owns it (`ConnectionManager::owns_role()`); ownership implies the role is active on that connection. The player and visualizer streams and the source's start also need the connection to declare `'playback'` (`carries_playback()` in `src/client_dispatch.cpp`); the artwork stream does not. Establishment and pairing traffic is handled for any managed connection (see [Handshake and Admission](#handshake-and-admission)).
 
 | Message | Action on the protocol task |
 |---------|------------------------------|

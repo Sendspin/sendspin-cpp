@@ -982,19 +982,8 @@ SS_HOT void SendspinClient::process_binary_message(SendspinConnection& connectio
         }
         case SENDSPIN_ROLE_ARTWORK: {
 #ifdef SENDSPIN_ENABLE_ARTWORK
-            // Deliberately not gated on the role being active, unlike every other role dispatch
-            // here. messaging.md "Communication" keeps a message the client implements recognized
-            // while its role is inactive, and "the validation, direction, and sequencing rules for
-            // recognized messages still apply", so an artwork message that is malformed as a
-            // message is still the protocol error the role closes on. The role already drops the
-            // payload of a message that arrives outside an active stream, below those shape
-            // checks, and a removed role has no active stream (cleanup() clears it and a
-            // stream/start for an inactive role is refused above). It is gated on ownership
-            // conflicts alone: the artwork stream belongs to its owner, so a connection that does
-            // not own the role while another one does cannot feed it.
-            SendspinConnection* artwork_owner =
-                this->connection_manager_->role_owner(SendspinRole::ARTWORK);
-            if (this->artwork_ && (artwork_owner == nullptr || artwork_owner == conn)) {
+            if (this->artwork_ &&
+                role_accepts_traffic(*this->connection_manager_, conn, SendspinRole::ARTWORK)) {
                 uint8_t slot = get_binary_slot(binary_type);
                 if (!this->artwork_->impl_->handle_binary(slot, message)) {
                     // roles/artwork/v1.md "Artwork (Binary)": a malformed artwork message, and a
