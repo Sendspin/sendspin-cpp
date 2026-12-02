@@ -50,8 +50,11 @@ struct SourceMetadataProgress {
 /// call returns; each field longer than the spec's cap (255 bytes, 2048 for artwork_url) is cut
 /// at a UTF-8 boundary.
 struct SourceMetadata {
-    /// @brief Local-clock time (SendspinClient::now_us()) at which `progress` was measured, or 0
-    /// for the time of the call. Converted to the server clock when each client/state is sent.
+    /// @brief Local-clock time (SendspinClient::now_us()) at which this metadata takes effect,
+    /// on the timeline of the capture_time_us passed to write_audio(), and at which `progress`
+    /// is measured, or 0 for the time of the call. It may lie in the past, such as when the
+    /// track is recognized only after it started. Converted to the server clock when each
+    /// client/state is sent.
     int64_t timestamp_us{0};
     std::optional<std::string_view> title{};
     std::optional<std::string_view> artist{};

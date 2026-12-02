@@ -223,18 +223,18 @@ source.set_signal(SourceSignal::PRESENT);  // or ABSENT
 
 Detecting the signal is up to the application (a jack-detect pin, a link state, or a level meter on the input); call `set_signal()` on each change. The server decides what to do with it (roles/source/v1.md "Default streaming behavior").
 
-A role configured with `metadata` also reports what the input audio is, for a source that learns it from the device feeding it (a Bluetooth sender's track information, a cast receiver's media status). Main loop only; the text is copied before the call returns:
+A role configured with `metadata` also reports what the input audio is, for a source that learns it from the device feeding it (a Bluetooth sender's track information, a cast receiver's media status) or from recognizing the audio (such as audio fingerprinting). Main loop only; the text is copied before the call returns:
 
 ```cpp
 SourceMetadata now_playing;
 now_playing.title = "Blue in Green";
 now_playing.artist = "Miles Davis";
 now_playing.progress = SourceMetadataProgress{.track_progress_ms = 1000, .track_duration_ms = 337000};
-source.set_metadata(now_playing);  // timestamp_us 0: measured now
+source.set_metadata(now_playing);  // timestamp_us 0: takes effect now
 source.clear_metadata();           // nothing known any more
 ```
 
-Call it when the track or the playback state changes, not to move the position on: the server extrapolates that from `progress` (roles/source/v1.md "Source metadata"). A text field over the spec's cap is cut at a UTF-8 boundary; a field that is not valid UTF-8, or a `track` of 0, refuses the whole report. The text block (about 3 KB) is reserved when the role is added, from `buffer_location`.
+`timestamp_us` is on the clock of the `capture_time_us` given to `write_audio()`: the capture time of the audio the report describes, so the server can switch titles when it plays that audio. A report that comes late, such as a recognition result, passes the earlier capture time. Call it when the track or the playback state changes, not to move the position on: the server extrapolates that from `progress` (roles/source/v1.md "Source metadata"). A text field over the spec's cap is cut at a UTF-8 boundary; a field that is not valid UTF-8, or a `track` of 0, refuses the whole report. The text block (about 3 KB) is reserved when the role is added, from `buffer_location`.
 
 `examples/source_client/` is a working reference: it captures the default PortAudio input device and feeds `write_audio()` from the capture callback with each buffer's capture time on the client's clock. With `-s` it also reports the signal from the input's level.
 
