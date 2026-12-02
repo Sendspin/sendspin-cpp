@@ -136,7 +136,7 @@ Measured on xtensa-esp32 with ESP-IDF 5.5 and GCC 14.2, at `-Os` (ESPHome's defa
 | --- | --- | --- | --- | --- | --- | --- |
 | httpd | `httpd_thread` | esp_http_server's own WebSocket upgrade response (544 to 576 bytes) | 4,032 | 3,968 | 4,608 (`DEFAULT_HTTPD_STACK_SIZE`) | shared ESP-IDF tail |
 | websocket client | `esp_websocket_client_task` | library event handler (3,520 / 3,616) closing on a stalled protocol task via `fail_inbound()` through the inbound transport's close | 3,904 | 3,984 | 4,608 (`DEFAULT_WEBSOCKET_STACK_SIZE`) | shared ESP-IDF tail |
-| protocol task | task entry | as bounded: an esp_websocket_client send error into the event handler, `handle_data()`, `fail_inbound()` and `httpd_sess_trigger_close` (unreachable); reachable: a pairing confirm dropping an outbound connection whose goodbye send fails (5,936 at -Os, 6,160 at -Og) | 6,560 | 6,720 | 7,168 (`DEFAULT_PROTOCOL_TASK_STACK_SIZE`) | shared ESP-IDF tail |
+| protocol task | task entry | as bounded: an esp_websocket_client send error into the event handler, `handle_data()`, `fail_inbound()` and `httpd_sess_trigger_close` (unreachable); reachable: a pairing confirm dropping an outbound connection whose goodbye send fails (6,032 at -Os, 6,240 at -Og) | 6,656 | 6,800 | 7,680 (`DEFAULT_PROTOCOL_TASK_STACK_SIZE`) | shared ESP-IDF tail |
 | sync task | `thread_entry()` | the Opus decode, `quant_partition()` charged one pass | 4,224 | 4,304 | 6,192 (`SYNC_TASK_STACK_SIZE` in `src/sync_task.cpp`) | shared ESP-IDF tail |
 | source, PCM | `thread_entry()` | `begin_chunk()`'s outbound acquire | 1,104 | 1,168 | 2,048 (`DEFAULT_SOURCE_TASK_STACK_SIZE`) | FreeRTOS critical-section assert |
 | source, Opus | `thread_entry()` | the FLAC encode it falls back to at -Os, the Opus warm-up encode in floating point at -Og | 4,464 | 4,448 | 5,632 (`DEFAULT_OPUS_SOURCE_TASK_STACK_SIZE`) | libgcc `__divdi3` / shared ESP-IDF tail |
@@ -151,8 +151,8 @@ Notes per task:
   connection takes. 3,984 + 384 = 4,368, rounded up.
 - protocol task: noise-c and libsodium included. The bounded chain's tail cannot execute (an
   outbound connection never reaches the server connection's close override), but the default
-  covers it anyway: 6,720 + 384 = 7,104, rounded up to 7,168. The reachable chain alone needs
-  6,160 + 384 = 6,544.
+  covers it anyway: 6,800 + 384 = 7,184, rounded up to 7,680. The reachable chain alone needs
+  6,240 + 384 = 6,624.
 - sync task: the larger of micro-opus's fixed- and floating-point builds. With `quant_partition()`'s
   other four levels, 4,304 + 576 + 384 = 5,264. The listener's `on_audio_output()` runs on this
   task and is not counted; the rest of the stack, 928 bytes, is for it.

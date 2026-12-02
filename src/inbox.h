@@ -55,6 +55,7 @@ static constexpr uint32_t INBOX_TOPIC_HIGH_PERFORMANCE = 1U << 12;     // High-p
 static constexpr uint32_t INBOX_TOPIC_PLAYER_SYNC_IDLE = 1U << 13;     // Sync task left a stream
 static constexpr uint32_t INBOX_TOPIC_SERVER = 1U << 14;               // Server information slot
 static constexpr uint32_t INBOX_TOPIC_VISUALIZER_START = 1U << 15;     // Visualizer start notice
+static constexpr uint32_t INBOX_TOPIC_CLIENT_NAME = 1U << 16;          // A server's set_name
 
 // ============================================================================
 // Event ring types
