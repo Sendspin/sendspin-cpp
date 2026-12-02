@@ -955,6 +955,7 @@ TEST(EncryptedLifecycle, BinaryFrameBeforeNoiseHandshakeClosesConnection) {
     std::atomic<bool> closed{false};
     ix::WebSocket ws;
     ws.setUrl(server_url(PREHANDSHAKE_BINARY_TEST_PORT));
+    ws.setDisabledDefaultHeaders({"Origin"});  // as FakeEncryptedServer
     ws.disableAutomaticReconnection();
     ws.setOnMessageCallback([&](const ix::WebSocketMessagePtr& msg) {
         if (msg->type == ix::WebSocketMessageType::Open) {

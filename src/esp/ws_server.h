@@ -58,10 +58,12 @@ struct PendingUpgrade {
  * httpd has not upgraded, so the rest of the library never sees a socket that might not speak
  * WebSocket; until then it waits in the pending table. IDF >= 5.5.5 / 6.0.1 reaches that branch
  * for the upgrade GET through ws_post_handshake_cb instead of native GET dispatch; the
- * component's Kconfig selects CONFIG_HTTPD_WS_POST_HANDSHAKE_CB_SUPPORT wherever it exists. tick(),
- * on the protocol task, reaps sessions still undelivered after WS_UPGRADE_TIMEOUT_US, since httpd
- * has no handshake timeout of its own and max_open_sockets is small; a new pending session wakes
- * the task (set_wake_callback()) so the deadline tick() reports covers it.
+ * component's Kconfig selects CONFIG_HTTPD_WS_POST_HANDSHAKE_CB_SUPPORT wherever it exists. An
+ * upgrade request carrying an Origin header is refused before the handshake
+ * (check_upgrade_origin()). tick(), on the protocol task, reaps sessions still undelivered after
+ * WS_UPGRADE_TIMEOUT_US, since httpd has no handshake timeout of its own and max_open_sockets is
+ * small; a new pending session wakes the task (set_wake_callback()) so the deadline tick()
+ * reports covers it.
  */
 class SendspinWsServer {
 public:
@@ -183,6 +185,11 @@ protected:
     /// @brief Callback invoked when a client closes a connection: marks the connection closed and
     /// tells it its transport closed (SendspinConnection::notify_transport_closed())
     static void close_callback(httpd_handle_t handle, int sockfd);
+
+    /// @brief httpd's ws_pre_handshake_cb: refuses an upgrade request that carries an Origin
+    /// header with a 403, so its session closes without upgrading and is never delivered
+    /// (connection.md "Server Initiated Connections").
+    static esp_err_t check_upgrade_origin(httpd_req_t* req);
 
     /// @brief WebSocket message handler registered with httpd. Doubles as the
     /// ws_post_handshake_cb on IDF versions that provide it: httpd then invokes it with the
