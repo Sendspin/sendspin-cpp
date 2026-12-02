@@ -62,6 +62,7 @@
 #include <algorithm>
 #include <array>
 #include <cinttypes>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -311,6 +312,8 @@ struct SendspinClient::EventState {
     /// The persistence provider the name was last loaded from (load_name()); nullopt before the
     /// first start(). Main loop only.
     std::optional<SendspinPersistenceProvider*> name_loaded_from;
+    /// The client/state snapshot build_client_state() last built. Main loop only.
+    ClientStateMessage state_snapshot;
 
     /// @brief Appends `note` to the pairing slot. Every SendspinClient::note_*() method funnels
     /// through this so the append lives once. PairingNote is anonymous-namespace-private to this
@@ -392,9 +395,14 @@ SendspinClient::~SendspinClient() {
     // listeners must outlive the client.
     if (this->lifecycle_.load(std::memory_order_relaxed) != LifecycleState::STOPPED) {
         this->close_transports();
-        // A rename that arrived after the last loop() tick is still stored, though no listener
-        // hears of it.
+        // A name or group a server set after the last loop() tick is still stored, though no
+        // listener hears of it.
         (void)this->take_pending_name();
+#ifdef SENDSPIN_ENABLE_PLAYER
+        if (this->player_) {
+            this->player_->impl_->store_pending_multichannel_group();
+        }
+#endif
         // The role threads next, as stop() does: each returns the items it holds and unbinds its
         // list from the ring, so the ring's reset below never reaches a list the role resets
         // destroy (a LOCAL item its holder returned but the protocol task never took is counted
@@ -1432,8 +1440,10 @@ void SendspinClient::publish_state() {
     this->protocol_task_->publish_state(this->build_client_state());
 }
 
-ClientStateMessage SendspinClient::build_client_state() const {
-    ClientStateMessage state_msg;
+const ClientStateMessage& SendspinClient::build_client_state() {
+    // Rebuilt in place: a snapshot on the main loop's stack would cost the whole message, the
+    // player's multichannel group included.
+    ClientStateMessage& state_msg = *std::construct_at(&this->event_state_->state_snapshot);
     state_msg.available = this->available_;
     // messaging.md "client/state": a client that offers a client-level command reports the client
     // object, from its initial client/state on.
@@ -1648,25 +1658,42 @@ void SendspinClient::publish_client_state(SendspinConnection* conn) {
     const bool lists_set_name =
         state_msg.client.has_value() &&
         state_msg.client->supported_commands.contains(ClientCommand::SET_NAME);
+#ifdef SENDSPIN_ENABLE_PLAYER
+    // roles/player/v1.md "client/state player object": likewise set_multichannel_group
+    // (takes_multichannel_group())
+    if (state_msg.player.has_value() && !this->offers_multichannel_group(*conn)) {
+        state_msg.player->supported_commands.erase(SendspinPlayerCommand::SET_MULTICHANNEL_GROUP);
+    }
+    const bool lists_multichannel_group =
+        state_msg.player.has_value() && state_msg.player->supported_commands.contains(
+                                            SendspinPlayerCommand::SET_MULTICHANNEL_GROUP);
+#endif
     JsonDocument json = make_json_document(*this->json_arena_);
     build_client_state_message(&state_msg, json);
     // A state that was not sent, which send_json() can refuse without closing the connection,
     // leaves the listing the server last received.
     if (conn->send_json(json) == SsErr::OK) {
         entry->set_name_listed = lists_set_name;
+#ifdef SENDSPIN_ENABLE_PLAYER
+        entry->multichannel_group_listed = lists_multichannel_group;
+#endif
     }
 }
 
-void SendspinClient::adopt_client_state(const ClientStateMessage& snapshot) {
+void SendspinClient::adopt_client_state() {
+    // Taken straight into the adopted snapshot: a copy on this task's stack would cost the whole
+    // snapshot, the player's multichannel group included.
+    if (!this->protocol_task_->take_state(this->task_state_->client_state)) {
+        return;
+    }
 #ifdef SENDSPIN_ENABLE_SOURCE
     // roles/source/v1.md "Source command semantics": a source that becomes unavailable clears its
     // authorization and ends its input stream before it reports available: false.
-    if (this->source_ && !snapshot.available) {
+    if (this->source_ && !this->adopted_state_available()) {
         this->source_->impl_->end_stream(
             this->connection_manager_->role_owner(SendspinRole::SOURCE));
     }
 #endif
-    this->task_state_->client_state = snapshot;
     this->connection_manager_->for_each_admitted(
         [this](AdmittedEntry& entry) { this->publish_client_state(entry.conn.get()); });
 }
@@ -1685,9 +1712,10 @@ void SendspinClient::note_records_changed(bool had_records) {
     if (this->record_store_->has_records() == had_records) {
         return;
     }
-    // Only the paired-only commands an unpaired session is sent change: set_output_delay where it
-    // owns the active player (roles/player/v1.md "Output delay"), and a command whose listing no
-    // longer matches its offer. A paired session, or one with neither, is left alone.
+    // Only the paired-only commands an unpaired session is sent change: the player's where it owns
+    // the active player (roles/player/v1.md "Output delay" and "client/state player object"), and a
+    // command whose listing no longer matches its offer. A paired session, or one with neither, is
+    // left alone.
     this->connection_manager_->for_each_admitted([this](AdmittedEntry& entry) {
         SendspinConnection* conn = entry.conn.get();
         if (conn->get_psk_category() != PskCategory::LONG_TERM &&
@@ -1727,7 +1755,14 @@ bool SendspinClient::takes_set_name(const SendspinConnection& conn) const {
 
 bool SendspinClient::listing_stale(const SendspinConnection& conn) const {
     const AdmittedEntry* entry = this->connection_manager_->find_admitted(&conn);
-    return entry != nullptr && entry->set_name_listed != this->offers_set_name(conn);
+    if (entry == nullptr) {
+        return false;
+    }
+    bool stale = entry->set_name_listed != this->offers_set_name(conn);
+#ifdef SENDSPIN_ENABLE_PLAYER
+    stale = stale || entry->multichannel_group_listed != this->offers_multichannel_group(conn);
+#endif
+    return stale;
 }
 
 bool SendspinClient::has_supported_role_active(const SendspinConnection& conn) const {
@@ -1738,6 +1773,22 @@ bool SendspinClient::has_supported_role_active(const SendspinConnection& conn) c
     return (conn.get_active_role_mask() & supported) != 0 ||
            conn.get_active_roles().names_application_role();
 }
+
+#ifdef SENDSPIN_ENABLE_PLAYER
+bool SendspinClient::offers_multichannel_group(const SendspinConnection& conn) const {
+    // The player MUST keep the group across reboots (roles/player/v1.md "Multichannel Groups")
+    return this->player_ && this->player_->impl_->config.multichannel_group_adjustable &&
+           this->persistence_provider_ != nullptr &&
+           this->connection_manager_->owns_role(&conn, SendspinRole::PLAYER) &&
+           !this->withholds_paired_only_commands(conn);
+}
+
+bool SendspinClient::takes_multichannel_group(const SendspinConnection& conn) const {
+    const AdmittedEntry* entry = this->connection_manager_->find_admitted(&conn);
+    return entry != nullptr && entry->multichannel_group_listed &&
+           this->offers_multichannel_group(conn);
+}
+#endif
 
 void SendspinClient::handle_set_name(std::string_view name) {
     // A name of at most MAX_FRIENDLY_NAME_BYTES (process_server_command_client()), so it fits

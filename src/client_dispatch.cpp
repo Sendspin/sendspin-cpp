@@ -156,12 +156,7 @@ uint32_t SendspinClient::protocol_tick() {
     }
 
     // 3. The newest client/state snapshot, sent to every admitted connection that can take it.
-    {
-        ClientStateMessage snapshot;
-        if (this->protocol_task_->take_state(snapshot)) {
-            this->adopt_client_state(snapshot);
-        }
-    }
+    this->adopt_client_state();
 
     // 4. client/init on the outbound connections whose upgrade completed: the server says
     //    nothing before it, so it goes ahead of the receive pass.
@@ -738,8 +733,12 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
             const bool take_player =
                 this->player_ &&
                 role_accepts_traffic(*this->connection_manager_, conn, SendspinRole::PLAYER);
+            // roles/player/v1.md "client/state player object": a set_multichannel_group this
+            // connection does not take is ignored, its group unvalidated.
+            const bool takes_multichannel_group = this->takes_multichannel_group(*conn);
             ServerCommandMessage cmd_msg;
             bool player_valid = false;
+            std::optional<MultichannelGroupOutcome> group_outcome;
 #endif
 #ifdef SENDSPIN_ENABLE_SOURCE
             const bool take_source =
@@ -761,15 +760,40 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
                 }
 #ifdef SENDSPIN_ENABLE_PLAYER
                 player_valid = take_player && process_server_command_message(root, &cmd_msg);
+                const bool sets_group =
+                    player_valid && cmd_msg.player.has_value() &&
+                    cmd_msg.player->command == SendspinPlayerCommand::SET_MULTICHANNEL_GROUP;
+                // roles/player/v1.md "server/command player object": the group command carries no
+                // volume, mute or output delay, so its object goes to the group path alone and
+                // never to the generic player handler.
+                player_valid = player_valid && !sets_group;
+                if (sets_group && !takes_multichannel_group) {
+                    SS_LOGD(TAG, "Ignoring set_multichannel_group: not taken on this connection");
+                } else if (sets_group) {
+                    JsonVariantConst group = root["payload"]["player"]["multichannel_group"];
+                    group_outcome = check_multichannel_group(group);
+                    const bool valid = group_outcome == MultichannelGroupOutcome::SET ||
+                                       group_outcome == MultichannelGroupOutcome::REMOVE;
+                    if (valid && client_command != ClientCommandOutcome::REJECTED) {
+                        // Taken here: the group is read from the document, alive only inside
+                        // extract()
+                        this->player_->impl_->handle_set_multichannel_group(group);
+                    }
+                }
 #endif
 #ifdef SENDSPIN_ENABLE_SOURCE
                 source_valid = take_source && process_server_command_source(root, &source_cmd);
 #endif
             });
-            if (client_command == ClientCommandOutcome::REJECTED) {
-                // messaging.md "Out-of-range values": a protocol error the client MUST close the
-                // connection on, so nothing else in the message is applied. Closed silently, like
-                // every other protocol error the receive path finds (see close_silently()).
+            bool rejected = client_command == ClientCommandOutcome::REJECTED;
+#ifdef SENDSPIN_ENABLE_PLAYER
+            rejected = rejected || group_outcome == MultichannelGroupOutcome::REJECTED;
+#endif
+            if (rejected) {
+                // messaging.md "Out-of-range values" and roles/player/v1.md "client/state player
+                // object": a protocol error the client MUST close the connection on, so nothing
+                // else in the message is applied. Closed silently, like every other protocol error
+                // the receive path finds (see close_silently()).
                 conn->close_silently();
                 break;
             }

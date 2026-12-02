@@ -25,6 +25,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <type_traits>
 
 namespace sendspin {
@@ -37,9 +38,10 @@ class SendspinClient;
 
 /// @brief Command types the server can send to the player role
 enum class SendspinPlayerCommand : uint8_t {
-    VOLUME,            // Set playback volume
-    MUTE,              // Set mute state
-    SET_OUTPUT_DELAY,  // Set the output delay
+    VOLUME,                  // Set playback volume
+    MUTE,                    // Set mute state
+    SET_OUTPUT_DELAY,        // Set the output delay
+    SET_MULTICHANNEL_GROUP,  // Set or remove the multichannel group
 };
 
 /// @brief The format of the decoded PCM one PlayerRoleListener::on_audio_output() call carries
@@ -68,6 +70,25 @@ struct PlayerStreamInfo {
 
 static_assert(std::is_trivially_copyable_v<PlayerStreamInfo>, "returned by value");
 
+/// @brief One speaker the player drives in its multichannel group (roles/player/v1.md
+/// "Multichannel Groups")
+struct MultichannelSpeaker {
+    /// @brief The channel the speaker plays, such as "front_left", at most 32 bytes; one this
+    /// library does not know is kept and reported as it is
+    std::string_view channel;
+};
+
+/// @brief The multichannel group the player is a member of (roles/player/v1.md "Multichannel
+/// Groups"), viewing text and speakers its holder keeps
+struct MultichannelGroup {
+    /// @brief 43 base64url characters
+    std::string_view id;
+    /// @brief At most 64 bytes of UTF-8; nullopt when the group has no name
+    std::optional<std::string_view> name;
+    /// @brief 1 to 8 speakers, in the order of the channels in the player's stream
+    std::span<const MultichannelSpeaker> speakers;
+};
+
 /// @brief A single player command sent by the server, with optional parameter fields
 struct ServerPlayerCommandObject {
     SendspinPlayerCommand command{};
@@ -85,8 +106,9 @@ struct ServerCommandMessage {
 ///
 /// THREAD SAFETY: on_audio_output() fires on the sync task's background thread.
 /// Implementations must be thread-safe for this method. on_stream_start(), on_stream_end(),
-/// on_volume_changed(), on_mute_changed(), and on_output_delay_changed()
-/// fire on the main loop thread via drain_events(). The listener must outlive the role.
+/// on_volume_changed(), on_mute_changed(), on_output_delay_changed() and
+/// on_multichannel_group_changed() fire on the main loop thread via drain_events(). The listener
+/// must outlive the role.
 class PlayerRoleListener {
 public:
     virtual ~PlayerRoleListener() = default;
@@ -118,6 +140,13 @@ public:
 
     /// @brief Called when the output delay is changed by the server
     virtual void on_output_delay_changed(uint16_t /*delay_ms*/) {}
+
+    /// @brief Called on the main loop when a server set the multichannel group, or removed it
+    /// (nullopt) (PlayerRoleConfig::multichannel_group_adjustable), only for an actual change: the
+    /// group the player already holds sets nothing. It comes after the persistence attempt and,
+    /// while the client runs, with the client/state update queued. The views are valid for the
+    /// duration of the call.
+    virtual void on_multichannel_group_changed(std::optional<MultichannelGroup> /*group*/) {}
 };
 
 /**
@@ -203,6 +232,21 @@ public:
     /// @param adjustable true if the delay can be adjusted at runtime
     void set_output_delay_adjustable(bool adjustable);
 
+    /// @brief Sets the multichannel group the player reports, or removes it (nullopt), and
+    /// publishes client state. Main loop only.
+    ///
+    /// For a group the device holds itself, such as one set up in firmware. Persisted while
+    /// PlayerRoleConfig::multichannel_group_adjustable is on. The role keeps a copy, so the views
+    /// need to last only for the call. A group set while the client is stopped is written
+    /// nowhere then and wins over the stored one: the next SendspinClient::start() keeps it and
+    /// stores it through the persistence provider set at that point.
+    /// @return false, leaving the group unchanged, when `group` breaks roles/player/v1.md
+    /// "client/state player object": an id that is not 43 base64url characters, a name over 64
+    /// bytes, other than 1 to 8 speakers, or a channel over 32 bytes; or when its name or a
+    /// channel is not UTF-8 or holds a control character other than backspace, form feed, newline,
+    /// carriage return and tab.
+    bool update_multichannel_group(std::optional<MultichannelGroup> group);
+
     /// @brief Enables or disables the server's volume command. Main loop only.
     ///
     /// Enabled by default. While disabled, volume is omitted from client state and a server
@@ -233,6 +277,12 @@ public:
 
     /// @brief Returns the current volume level (0-100)
     uint8_t get_volume() const;
+
+    /// @brief Returns the multichannel group the player reports, or nullopt. Main loop only; the
+    /// views are valid until the group next changes (update_multichannel_group(), loop(), or a
+    /// SendspinClient::start() whose persistence provider differs from the previous start()'s,
+    /// which loads the group stored there) or until stop().
+    std::optional<MultichannelGroup> multichannel_group() const;
 
 private:
     std::unique_ptr<Impl> impl_;

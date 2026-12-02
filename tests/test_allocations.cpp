@@ -1287,6 +1287,94 @@ std::vector<uint8_t> pake_sid(const std::array<uint8_t, 32>& handshake_hash,
     return sid;
 }
 
+constexpr uint16_t MULTICHANNEL_GROUP_TEST_PORT = 19307;
+
+constexpr size_t MULTICHANNEL_GROUP_ALLOCATIONS = 0;
+
+/// Counts on_multichannel_group_changed() on the main loop (the test thread).
+class GroupCountingPlayerListener : public CountingPlayerListener {
+public:
+    void on_multichannel_group_changed(std::optional<MultichannelGroup> /*group*/) override {
+        ++this->changes;
+    }
+
+    int changes{0};
+};
+
+// The longest set_multichannel_group a server may send, from its arrival through the protocol
+// task's parse, the main loop's write and callback, to the client/state that reports it: the group
+// is held inline all the way.
+TEST(Allocations, SetMultichannelGroupThroughTheStateThatReportsIt) {
+    PairedPeer peer = make_paired_peer();
+    TestOwnedPersistence persistence;
+    seed_records(persistence, {peer.record});
+
+    SendspinClientConfig config;
+    config.name = "Allocation Test Multichannel Group Client";
+    config.mac_address = "aa:bb:cc:dd:ee:ff";
+    config.server_port = MULTICHANNEL_GROUP_TEST_PORT;
+    config.time_burst_interval_ms = 100;  // Sync promptly: the player's state waits for it
+    TestNetworkProvider network;
+    GroupCountingPlayerListener listener;  // Outlives the client
+    SendspinClient client(config);
+    PlayerRoleConfig player_config = make_pcm_player_config();
+    player_config.multichannel_group_adjustable = true;
+    client.add_player(std::move(player_config)).set_listener(&listener);
+    client.set_network_provider(&network);
+    client.set_persistence_provider(&persistence);
+    ASSERT_TRUE(client.start());
+
+    FakeEncryptedServerOptions options;
+    options.answer_time = true;
+    options.first_roles_json = R"(["player@v1"])";
+    std::unique_ptr<FakeEncryptedServer> server =
+        connect_paired_server(peer, MULTICHANNEL_GROUP_TEST_PORT, options);
+    pump_while_not(client, [&] { return server->client_state_count() > 0; });
+
+    std::string message;
+    {
+        TestOwned test_owned;
+        message = R"({"type":"server/command","payload":{"player":{"command":)"
+                  R"("set_multichannel_group","multichannel_group":{)"
+                  R"("id":"dkq0o1sWbDR216UH6JWUM70eQpyjPgJqPaGo-PGWC88","name":")" +
+                  std::string(64, 'n') + R"(","speakers":[)";
+        for (size_t i = 0; i < MAX_MULTICHANNEL_SPEAKERS; ++i) {
+            message += (i == 0 ? "" : ",") + std::string(R"({"channel":")") +
+                       std::string(MAX_CHANNEL_BYTES, 'c') + R"("})";
+        }
+        message += "]}}}}";
+    }
+    const int states_before = server->client_state_count();
+    open_window();
+    {
+        TestOwned test_owned;
+        ASSERT_TRUE(server->send_app_json(message));
+    }
+    pump_while_not(client, [&] {
+        return listener.changes > 0 && server->client_state_count() > states_before;
+    });
+    expect_library_allocations(close_window(), "a set_multichannel_group through its client/state",
+                               MULTICHANNEL_GROUP_ALLOCATIONS);
+    EXPECT_EQ(persistence.writes(persistence_keys::MULTICHANNEL_GROUP), 1);
+    {
+        // The client/state that closed the window reports the group as the server set it
+        TestOwned test_owned;
+        JsonDocument doc;
+        ASSERT_FALSE(deserializeJson(doc, server->client_states().back()));
+        JsonVariantConst group = doc["payload"]["player"]["multichannel_group"];
+        EXPECT_EQ(group["id"].as<std::string>(), "dkq0o1sWbDR216UH6JWUM70eQpyjPgJqPaGo-PGWC88");
+        EXPECT_EQ(group["name"].as<std::string>(), std::string(64, 'n'));
+        JsonArrayConst speakers = group["speakers"].as<JsonArrayConst>();
+        ASSERT_EQ(speakers.size(), MAX_MULTICHANNEL_SPEAKERS);
+        for (JsonVariantConst speaker : speakers) {
+            EXPECT_EQ(speaker["channel"].as<std::string>(), std::string(MAX_CHANNEL_BYTES, 'c'));
+        }
+    }
+
+    client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
+    pump_for(client, 100);
+}
+
 constexpr uint16_t CODE_PAIRING_DIGITS_TEST_PORT = 19303;
 constexpr uint16_t CODE_PAIRING_QR_TEST_PORT = 19304;
 

@@ -81,6 +81,7 @@ constexpr uint16_t INACTIVE_ROLE_SEND_TEST_PORT = 19085;
 constexpr uint16_t WITHOUT_PLAYBACK_TEST_PORT = 19047;
 constexpr uint16_t PLAYBACK_DROPPED_TEST_PORT = 19048;
 constexpr uint16_t PLAYBACK_DROPPED_AFTER_END_TEST_PORT = 19049;
+constexpr uint16_t INACTIVE_GROUP_TEST_PORT = 19143;
 
 /// A group/update the protocol task processes after whatever the server sent before it, so its
 /// inbox bit marks those messages as applied.
@@ -1068,4 +1069,38 @@ TEST(RoleDeactivation, DroppingPlaybackEndsThePlaybackStreams) {
         client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
         pump_for(client, 100);
     }
+}
+
+// messaging.md "Communication": the client leaves an inactive role's server/command object
+// unvalidated, so a set_multichannel_group whose id would close the connection does not while the
+// player is not active. Control: the same command once the player is active is the protocol error
+// roles/player/v1.md "client/state player object" makes it.
+TEST(RoleDeactivation, AnInactivePlayersMultichannelGroupIsNotValidated) {
+    PairedClientBundle bundle(make_config(INACTIVE_GROUP_TEST_PORT));
+    SendspinClient& client = bundle.client();
+    PlayerRoleConfig player_config = make_pcm_player_config();
+    player_config.multichannel_group_adjustable = true;
+    client.add_player(std::move(player_config));
+    client.add_controller();
+    ASSERT_TRUE(bundle.start());
+
+    FakeEncryptedServerOptions options;
+    options.answer_time = true;
+    options.first_roles_json = R"(["controller@v1"])";
+    auto server =
+        connect_paired_server(bundle.peer, INACTIVE_GROUP_TEST_PORT, std::move(options));
+    pump_until(client, [&] { return client.is_connected(); });
+
+    const std::string bad_id_group =
+        R"({"type":"server/command","payload":{"player":{"command":"set_multichannel_group",)"
+        R"("multichannel_group":{"id":"too-short","speakers":[{"channel":"lfe"}]}}}})";
+    ASSERT_TRUE(server->send_app_json(bad_id_group));
+    pump_for(client, SETTLE_MS);
+    EXPECT_FALSE(server->closed()) << "an inactive role's object was validated";
+
+    ASSERT_TRUE(server->send_app_json(activate_json(R"(["controller@v1","player@v1"])")));
+    pump_until(client, [&] { return server->client_state_count() > 1; });
+    ASSERT_TRUE(server->send_app_json(bad_id_group));
+    pump_until(client, [&] { return server->closed(); });
+    pump_for(client, 100);
 }

@@ -25,6 +25,7 @@
 #include <atomic>
 #include <cstdint>
 #include <future>
+#include <optional>
 #include <thread>
 
 namespace sendspin {
@@ -85,11 +86,12 @@ TEST(ProtocolTaskCommands, ConsumerBurstIsBoundedAndAcceptsKeepTheirReservedSlot
     EXPECT_EQ(taken, ProtocolTask::CONSUMER_COMMAND_BURST + ACCEPT_SLOTS);
 }
 
-// The state slot keeps only the newest snapshot and is emptied by a take. Control: a take with
-// nothing published finds nothing.
+// The state slot keeps only the newest snapshot and is emptied by a take. A take that finds nothing
+// leaves the snapshot the caller holds as it was, which SendspinClient::adopt_client_state() keeps
+// as its adopted one. Control: a take with nothing published finds nothing.
 TEST(ProtocolTaskState, SlotKeepsOnlyTheNewestSnapshot) {
     ProtocolTask task(MAX_CONNECTIONS);
-    ClientStateMessage out;
+    std::optional<ClientStateMessage> out;
     EXPECT_FALSE(task.take_state(out)) << "Control";
 
     ClientStateMessage older;
@@ -101,9 +103,12 @@ TEST(ProtocolTaskState, SlotKeepsOnlyTheNewestSnapshot) {
     task.publish_state(newer);
 
     ASSERT_TRUE(task.take_state(out));
-    EXPECT_TRUE(out.available);
-    EXPECT_TRUE(out.player.has_value());
+    EXPECT_TRUE(out->available);
+    EXPECT_TRUE(out->player.has_value());
     EXPECT_FALSE(task.take_state(out));
+    ASSERT_TRUE(out.has_value()) << "an empty take dropped the snapshot taken before";
+    EXPECT_TRUE(out->available);
+    EXPECT_TRUE(out->player.has_value());
 }
 
 // stop() leaves the commands and the lifecycle requests the final tick did not take for the
@@ -121,7 +126,7 @@ TEST(ProtocolTaskCommands, StopLeavesQueuedCommandsForTheJoiningThread) {
     task.publish_state(ClientStateMessage{});
     task.stop();
     EXPECT_FALSE(task.is_running());
-    ClientStateMessage state;
+    std::optional<ClientStateMessage> state;
     EXPECT_FALSE(task.take_state(state)) << "the snapshot outlived the run";
 
     // The joining thread takes one command and the request, then drops the rest of the commands
@@ -200,10 +205,10 @@ TEST(ProtocolTaskState, PublishedStateWakesAParkedTask) {
             if (++ticks == 1) {
                 first_tick.set_value();
             }
-            ClientStateMessage state;
+            std::optional<ClientStateMessage> state;
             if (!fulfilled && task.take_state(state)) {
                 fulfilled = true;
-                applied.set_value(state.available);
+                applied.set_value(state->available);
             }
             return ProtocolTask::NO_DEADLINE;
         },
