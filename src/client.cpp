@@ -95,7 +95,7 @@ enum class PairingPrompt : uint8_t {
 struct PairingNote {
     PairingNoteType type{};
     /// server_id for PAIRING_STARTED/SUCCEEDED/FAILED; the emitted code for
-    /// DISPLAY_PAIRING_CODE; empty otherwise. The listener's view form views it.
+    /// DISPLAY_PAIRING_CODE; empty otherwise. The listener's callback views it.
     IdText text{};
     SendspinPairAbortReason reason{};  ///< Valid only for PAIRING_FAILED.
     /// Emission format of `text`; valid only for DISPLAY_PAIRING_CODE.

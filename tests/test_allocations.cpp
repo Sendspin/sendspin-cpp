@@ -599,8 +599,8 @@ constexpr size_t UNTAKEN_STREAM_START_ALLOCATIONS = 0;
 // codec header, then a FLAC stream/start the player takes, then one that changes the running
 // stream's sample rate through to the sync task's first write at the new rate, then a
 // stream/start whose player section the connection, no longer owning the player, does not take.
-// The roles' public command and type lists are reserved when they are built, so even the first
-// fill on the main loop allocates nothing.
+// The controller's public command list is reserved when it is built, so even the first fill on the
+// main loop allocates nothing.
 TEST(Allocations, AcceptToAdmissionAndPerMessagePaths) {
     // Each string but the MAC address is longer than libc++'s 22-character inline capacity, so the
     // host counts every copy libstdc++ (15 characters) makes of a realistic one.

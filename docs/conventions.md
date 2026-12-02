@@ -53,10 +53,9 @@ checklists in `.claude/skills/` apply these standards to a diff.
   `ShadowSlot` (`src/platform/shadow_slot.h`), whichever side (if either) the
   main loop is on. State the main loop *reads* goes through the Inbox instead.
   The values read by several threads without being consumed, the admitted
-  connections' clocks and the primary's server information, sit in
-  `ConnectionManager`'s own slot behind a leaf mutex (`clock()`,
-  `server_information()`), written by the protocol task; a flag read the same
-  way is a plain atomic.
+  connections' clocks, sit in `ConnectionManager`'s own slot behind a leaf
+  mutex (`clock()`), written by the protocol task; a flag read the same way is
+  a plain atomic.
 - Event producers push through `push_event_or_log()` rather than hand-rolling
   the build, push, and log-on-drop sequence.
 - A bounded queue or ring that drops an item never drops it silently: log at

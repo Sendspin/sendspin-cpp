@@ -2820,6 +2820,69 @@ TEST(EncryptedLifecycle, GroupUpdateReachesTheListenerAsDeltaAndMergedState) {
     }
 }
 
+namespace {
+
+// Logs each metadata title as "new <title>" and each clear as "clear". When `interrupt` is set, the
+// first on_track_metadata() runs it and then logs "read <title>", its argument read again after
+// it. Main loop only.
+class TornDownMetadataLog : public MetadataRoleListener {
+public:
+    void on_track_metadata(const TrackMetadata& m) override {
+        const auto title = [&m] { return std::string(m.title.value_or("")); };
+        this->calls.push_back("new " + title());
+        if (std::function<void()> run = std::exchange(this->interrupt, nullptr)) {
+            run();
+            this->calls.push_back("read " + title());
+        }
+    }
+    void on_metadata_clear() override {
+        this->calls.emplace_back("clear");
+    }
+    std::vector<std::string> calls;
+    std::function<void()> interrupt;
+};
+
+}  // namespace
+
+// A teardown the protocol task runs during on_track_metadata() (the test thread playing it) leaves
+// the state the callback views readable, since the slot's reset does not reach the current
+// state's block (METADATA_TEXT_BLOCKS), and its clear comes on the next drain.
+TEST(EncryptedLifecycle, ATeardownDuringOnTrackMetadataKeepsTheViewAndClearsNext) {
+    struct Row {
+        const char* what;
+        bool teardown;
+        std::vector<std::string> calls;       // After the loop() that applies the state
+        std::vector<std::string> next_calls;  // Added by the loop() after it
+    };
+    const Row rows[] = {
+        {"Control: no teardown", false, {"new Song"}, {}},
+        {"the protocol task's teardown during the callback",
+         true,
+         {"new Song", "read Song"},
+         {"clear"}},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.what);
+        TornDownMetadataLog listener;  // Outlives the client's stop()
+        DispatchTestClient bundle("Metadata Teardown Test Client");
+        SendspinClient& client = bundle.client_ref();
+        client.metadata()->set_listener(&listener);
+        if (row.teardown) {
+            listener.interrupt = [&client] { client.metadata()->impl_->cleanup(); };
+        }
+        DispatchTestConnection& conn = bundle.connection();
+        bundle.admit(conn);
+        bundle.deliver(conn, metadata_state_json(1, "Song"));
+        // One drain at a time: a teardown's clear waits for the drain after the one that queued it.
+        client.loop();
+        EXPECT_EQ(listener.calls, row.calls);
+        std::vector<std::string> after = row.calls;
+        after.insert(after.end(), row.next_calls.begin(), row.next_calls.end());
+        client.loop();
+        EXPECT_EQ(listener.calls, after);
+    }
+}
+
 // Role traffic reaches a role only from the admitted connection that owns it, not from any
 // connection that merely has the role active: with more than one admitted connection, each role
 // has one owner, and the others' traffic for it is ignored. Every row's connection has the

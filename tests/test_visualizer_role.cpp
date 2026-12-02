@@ -585,9 +585,10 @@ TEST(VisualizerStreamEvents, AHeldEventATeardownOvertookFiresNothing) {
 }
 
 // roles/visualizer/v1.md "Server -> Client: stream/start visualizer object" makes the types a
-// subset of the requested ones and the spectrum the requested one, n_disp_bins aside. Each start
-// reports the stream it admitted, whether it starts the stream or updates it: the types kept,
-// tracks_downbeats with beat, and rate_max, and a later stream replaces every field.
+// subset of the requested ones. Each start reports the stream it admitted, whether it starts the
+// stream or updates it: the types kept, tracks_downbeats with beat, and rate_max, and a later
+// stream replaces every field. OnlyRequestedTypesAndAMatchingSpectrumAreAdmitted covers the served
+// bin count.
 TEST(VisualizerStreamEvents, EachStartReportsTheStreamItAdmitted) {
     const VisualizerSpectrumConfig requested{
         .n_disp_bins = 16, .scale = VisualizerSpectrumScale::LOG, .f_min = 30, .f_max = 12000};

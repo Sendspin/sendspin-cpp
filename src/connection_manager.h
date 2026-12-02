@@ -954,6 +954,9 @@ private:
     // for finish_stop() to release: at most the admitted and nursery ones. Written by the
     // protocol task's shutdown pass, read on the main loop once the task is joined.
     InlineVector<std::shared_ptr<SendspinConnection>, MAX_OPEN_CONNECTIONS> closing_;
+    // The primary connection's server identity, refilled when the primary changes
+    // (refresh_published_state()) and handed to the main loop from there. Protocol task only.
+    std::optional<PublishedServer> published_server_;
 
     // Pointer fields
     SendspinClient* client_;
@@ -1022,8 +1025,6 @@ private:
         ClockSlots clocks{};
         /// The slot in clocks of the primary connection (primary()), MAX_ADMITTED for none.
         size_t primary_slot{MAX_ADMITTED};
-        /// The primary connection's server identity.
-        std::optional<PublishedServer> server;
     };
     /// Guards published_. A leaf (docs/conventions.md): held only to copy a member.
     mutable std::mutex published_mutex_;
