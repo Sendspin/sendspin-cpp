@@ -322,11 +322,6 @@ std::optional<TimeTransform> ConnectionManager::clock() const {
     return this->published_.clocks[this->published_.primary_slot];
 }
 
-std::optional<PublishedServer> ConnectionManager::server_information() const {
-    std::lock_guard<std::mutex> lock(this->published_mutex_);
-    return this->published_.server;
-}
-
 // ============================================================================
 // Transport threads
 // ============================================================================
@@ -1024,22 +1019,22 @@ void ConnectionManager::refresh_published_state() {
     if (primary_changed || clocks != this->published_.clocks ||
         primary_slot != this->published_.primary_slot) {
         std::lock_guard<std::mutex> lock(this->published_mutex_);
-        if (primary_changed && primary_conn == nullptr) {
-            this->published_.server.reset();
-        } else if (primary_changed) {
-            // Written in place: the slot is the only copy.
-            PublishedServer& server = this->published_.server.emplace();
-            server.server_id = primary_conn->get_server_id();
-            server.name = primary_conn->get_server_name();
-        }
         this->published_.clocks = clocks;
         this->published_.primary_slot = primary_slot;
     }
-    // After published_mutex_ is released, since both locks are leaves, and ahead of the connected
-    // flag below, so a loop() after a caller reads that flag finds its server.
+    // Ahead of the connected flag below, so a loop() after a caller reads that flag finds its
+    // server.
     if (primary_changed) {
+        if (primary_conn == nullptr) {
+            this->published_server_.reset();
+        } else {
+            // Written in place: the member is the only copy.
+            PublishedServer& server = this->published_server_.emplace();
+            server.server_id = primary_conn->get_server_id();
+            server.name = primary_conn->get_server_name();
+        }
         this->client_->note_server_information(
-            this->published_.server.has_value() ? &*this->published_.server : nullptr);
+            this->published_server_.has_value() ? &*this->published_server_ : nullptr);
     }
 
     // Only ever lowered here: a loss is reported as soon as the slots stop naming the connection,

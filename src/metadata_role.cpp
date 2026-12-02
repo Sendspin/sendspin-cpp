@@ -46,39 +46,6 @@ EnumSet<MetadataField> kept_fields(const MetadataRoleConfig& config) {
     return kept;
 }
 
-/// @brief Text storage for each text field of the deprecated public state, reserved for the field's
-/// cap when `layout` keeps it, and for nothing when it does not
-std::array<ReservedText, METADATA_FIELD_COUNT> reserve_metadata_text(
-    const MetadataTextLayout& layout) {
-    const auto room = [&layout](MetadataField field) {
-        return layout.kept.contains(field) ? metadata_field_cap(field) : 0;
-    };
-    return {ReservedText(room(MetadataField::TITLE)), ReservedText(room(MetadataField::ARTIST)),
-            ReservedText(room(MetadataField::ALBUM_ARTIST)),
-            ReservedText(room(MetadataField::ALBUM)),
-            ReservedText(room(MetadataField::ARTWORK_URL))};
-}
-
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-/// @brief The deprecated public state's member for `field`
-std::optional<std::string>& text_field(ServerMetadataStateObject& state, MetadataField field) {
-    switch (field) {
-        case MetadataField::TITLE:
-            return state.title;
-        case MetadataField::ARTIST:
-            return state.artist;
-        case MetadataField::ALBUM_ARTIST:
-            return state.album_artist;
-        case MetadataField::ALBUM:
-            return state.album;
-        case MetadataField::ARTWORK_URL:
-            return state.artwork_url;
-    }
-    return state.title;
-}
-#pragma GCC diagnostic pop
-
 }  // namespace
 
 // ============================================================================
@@ -88,7 +55,6 @@ std::optional<std::string>& text_field(ServerMetadataStateObject& state, Metadat
 MetadataRole::Impl::Impl(MetadataRoleConfig config, SendspinClient* client)
     : config(config),
       layout(metadata_text_layout(kept_fields(config))),
-      metadata_text(reserve_metadata_text(this->layout)),
       client(client),
       event_state(std::make_unique<EventState>()) {}
 
@@ -243,29 +209,11 @@ TrackMetadata MetadataRole::Impl::track_metadata() const {
             .progress = payload.progress};
 }
 
-void MetadataRole::Impl::fill_deprecated_state() {
-    const MetadataStatePayload& payload = this->current.payload;
-    this->metadata.timestamp = payload.timestamp;
-    this->metadata.year = payload.year;
-    this->metadata.track = payload.track;
-    this->metadata.progress = payload.progress;
-    for (size_t i = 0; i < METADATA_FIELD_COUNT; ++i) {
-        const auto field = static_cast<MetadataField>(i);
-        this->metadata_text[i].fill(text_field(this->metadata, field),
-                                    this->text_of(this->current, field));
-    }
-}
-
-void MetadataRole::Impl::apply_current_state() {
+void MetadataRole::Impl::apply_current_state() const {
     if (this->listener == nullptr) {
         return;
     }
     this->listener->on_track_metadata(this->track_metadata());
-    this->fill_deprecated_state();
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    this->listener->on_metadata(this->metadata);
-#pragma GCC diagnostic pop
 }
 
 void MetadataRole::Impl::drain_events() {
@@ -290,7 +238,6 @@ void MetadataRole::Impl::cleanup() {
 
 void MetadataRole::Impl::complete_teardown() {
     this->current.payload = {};
-    this->fill_deprecated_state();
     this->event_state->slot.forget_pending();
     if (this->listener) {
         this->listener->on_metadata_clear();

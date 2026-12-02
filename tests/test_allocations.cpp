@@ -423,8 +423,8 @@ void pump_while_not(SendspinClient& client, Pred pred) {
 
 /// Counts the completed time bursts the main loop reports. on_time_sync_updated() comes only after
 /// a burst's last reply and its completion have run on the protocol task, so the count bounds a
-/// burst on the client's side. Also records, without allocating, the size of the group name each
-/// group listener form was last handed, and counts the updates. Main loop (the test thread) only.
+/// burst on the client's side. Also records, without allocating, the size of the group name
+/// on_group_state() was last handed, and counts the updates. Main loop (the test thread) only.
 class BurstCountingListener : public SendspinClientListener {
 public:
     void on_time_sync_updated(float /*error*/) override {
@@ -434,21 +434,14 @@ public:
         this->view_name_size = changes.group_name.has_value() ? changes.group_name->size() : 0;
         ++this->group_updates;
     }
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    void on_group_update(const GroupUpdateObject& group) override {
-        this->string_name_size = group.group_name.has_value() ? group.group_name->size() : 0;
-    }
-#pragma GCC diagnostic pop
 
     int bursts{0};
     int group_updates{0};
     size_t view_name_size{0};
-    size_t string_name_size{0};
 };
 
-/// Records what each metadata state carried without allocating, in both listener forms: its text
-/// fields' sizes and whether it carried an artist. Main loop (the test thread) only.
+/// Records what each metadata state carried without allocating: its text fields' sizes and whether
+/// it carried an artist. Main loop (the test thread) only.
 class TextSizeMetadataListener : public MetadataRoleListener {
 public:
     struct Sizes {
@@ -465,19 +458,9 @@ public:
             .has_artist = metadata.artist.has_value()};
         ++this->updates;
     }
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    void on_metadata(const ServerMetadataStateObject& metadata) override {
-        this->deprecated_sizes = {
-            .title_size = metadata.title.has_value() ? metadata.title->size() : 0,
-            .artwork_url_size = metadata.artwork_url.has_value() ? metadata.artwork_url->size() : 0,
-            .has_artist = metadata.artist.has_value()};
-    }
-#pragma GCC diagnostic pop
 
     int updates{0};
     Sizes sizes;
-    Sizes deprecated_sizes;
 };
 
 /// Closes the open window in on_stream_start() when asked to. The main loop calls it before it
@@ -616,10 +599,8 @@ constexpr size_t UNTAKEN_STREAM_START_ALLOCATIONS = 0;
 // codec header, then a FLAC stream/start the player takes, then one that changes the running
 // stream's sample rate through to the sync task's first write at the new rate, then a
 // stream/start whose player section the connection, no longer owning the player, does not take.
-// The roles' public command and type lists and the strings of the deprecated metadata and group
-// objects are reserved when they are built, so even the first fill on the main loop allocates
-// nothing; the metadata and group listeners override both forms, so each window counts the views
-// and the strings.
+// The controller's public command list is reserved when it is built, so even the first fill on the
+// main loop allocates nothing.
 TEST(Allocations, AcceptToAdmissionAndPerMessagePaths) {
     // Each string but the MAC address is longer than libc++'s 22-character inline capacity, so the
     // host counts every copy libstdc++ (15 characters) makes of a realistic one.
@@ -753,7 +734,6 @@ TEST(Allocations, AcceptToAdmissionAndPerMessagePaths) {
     expect_library_allocations(close_window(), "group/update", GROUP_UPDATE_ALLOCATIONS);
     EXPECT_EQ(burst_listener.group_updates - group_updates_before, 3);
     EXPECT_EQ(burst_listener.view_name_size, last_name.size());
-    EXPECT_EQ(burst_listener.string_name_size, last_name.size());
 
     // A first state carrying every text field, its title over the cap, then a second without an
     // artist, then one scheduled a little ahead, which normally waits in the role's slot as its
@@ -781,7 +761,6 @@ TEST(Allocations, AcceptToAdmissionAndPerMessagePaths) {
         EXPECT_EQ(metadata_listener.sizes.title_size, MAX_METADATA_TEXT_BYTES);
         EXPECT_EQ(metadata_listener.sizes.artwork_url_size, url.size());
         EXPECT_TRUE(metadata_listener.sizes.has_artist);
-        EXPECT_TRUE(metadata_listener.deprecated_sizes == metadata_listener.sizes);
         ASSERT_TRUE(server->send_app_json(
             metadata_state(2, R"(,"title":"Allocation Test Second Track Title")" + artwork_url)));
     }
@@ -789,7 +768,6 @@ TEST(Allocations, AcceptToAdmissionAndPerMessagePaths) {
     {
         TestOwned test_owned;
         EXPECT_FALSE(metadata_listener.sizes.has_artist) << "the second state carried no artist";
-        EXPECT_TRUE(metadata_listener.deprecated_sizes == metadata_listener.sizes);
         ASSERT_TRUE(server->send_app_json(
             metadata_state(platform_time_us() + 50 * static_cast<int64_t>(US_PER_MS),
                            R"(,"title":"Allocation Test Scheduled Track Title")")));
@@ -803,7 +781,6 @@ TEST(Allocations, AcceptToAdmissionAndPerMessagePaths) {
     expect_library_allocations(close_window(), "metadata server/state",
                                METADATA_STATE_ALLOCATIONS);
     EXPECT_EQ(metadata_listener.sizes.title_size, 0U) << "the last state cleared the title";
-    EXPECT_TRUE(metadata_listener.deprecated_sizes == metadata_listener.sizes);
 
 #ifdef SENDSPIN_ENABLE_VISUALIZER
     const int starts_before_streams = visualizer_listener.stream_starts;
@@ -982,8 +959,8 @@ public:
     }
 };
 
-/// Counts on_paired() on the main loop (the test thread), and overrides both forms of every
-/// pairing callback that carries text, so a window counts the views and the deprecated strings.
+/// Counts on_paired() on the main loop (the test thread), and overrides every pairing callback
+/// that carries text, so a window counts what each is handed.
 class PairingCountingListener : public SendspinClientListener {
 public:
     void on_pairing_attempt(std::string_view /*server_id*/) override {}
@@ -994,23 +971,8 @@ public:
                             SendspinPairAbortReason /*reason*/) override {}
     void on_pairing_code(std::string_view /*code*/,
                          SendspinPairingCodeFormat /*format*/) override {}
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    void on_pairing_started(const std::string& /*server_id*/) override {}
-    void on_pairing_succeeded(const std::string& /*server_id*/) override {
-        ++this->deprecated_succeeded;
-    }
-    void on_pairing_failed(const std::string& /*server_id*/,
-                           SendspinPairAbortReason /*reason*/) override {}
-    void on_display_pairing_code(const std::string& code,
-                                 SendspinPairingCodeFormat /*format*/) override {
-        this->deprecated_code_size = code.size();
-    }
-#pragma GCC diagnostic pop
 
     int succeeded{0};
-    int deprecated_succeeded{0};
-    size_t deprecated_code_size{0};
 };
 
 constexpr uint16_t OUTBOUND_TEST_PORT = 19305;
@@ -1052,18 +1014,11 @@ constexpr uint16_t SPECTRUM_TEST_PORT = 19306;
 
 constexpr size_t FIRST_SPECTRUM_FRAME_ALLOCATIONS = 0;
 
-/// Overrides both spectrum forms and closes the open window in the first on_spectrum(), which the
-/// drain thread calls after on_spectrum_bins() with the same frame, and keeps how many bins each
-/// form was handed.
+/// Closes the open window in the first on_spectrum_bins() and keeps how many bins it was handed.
 class WindowClosingSpectrumListener : public VisualizerRoleListener {
 public:
     void on_spectrum_bins(int64_t /*client_timestamp*/, std::span<const uint16_t> bins,
                           const VisualizerSpectrumConfig& /*config*/) override {
-        if (!this->window_closed.load()) {
-            this->view_bins = bins.size();
-        }
-    }
-    void on_spectrum(int64_t /*client_timestamp*/, const std::vector<uint16_t>& bins) override {
         if (!this->window_closed.load()) {
             this->window = close_window();
             this->delivered_bins = bins.size();
@@ -1076,14 +1031,13 @@ public:
 
     /// Written on the drain thread, then published by window_closed.
     Window window;
-    size_t view_bins{0};
     size_t delivered_bins{0};
     std::atomic<bool> window_closed{false};
     /// Main loop (the test thread) only.
     int stream_starts{0};
 };
 
-// A four-bin spectrum stream's first frame, from the server's send through both spectrum forms on
+// A four-bin spectrum stream's first frame, from the server's send through on_spectrum_bins() on
 // the drain thread, which delivers it in the bins the role reserved at start(). Frames are sent
 // until one is delivered, each stamped ahead of now so a slow host only takes longer.
 TEST(Allocations, FirstSpectrumFrame) {
@@ -1129,7 +1083,6 @@ TEST(Allocations, FirstSpectrumFrame) {
     expect_library_allocations(listener.window, "the first spectrum frame",
                                FIRST_SPECTRUM_FRAME_ALLOCATIONS);
     EXPECT_EQ(listener.delivered_bins, 4U);
-    EXPECT_EQ(listener.view_bins, 4U) << "the window missed the view form";
 
     client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
     pump_for(client, 100);
@@ -1211,7 +1164,7 @@ TEST(Allocations, RecordFlushesAfterAPlaybackHandoffAndAnUnpair) {
 
 // A pairing_psk pairing (pairing.md "Pairing PSK Flow") on a connection made on the configured
 // Pairing PSK, from the pairing activate through the main loop's flush of the new record and the
-// on_paired() that follows it, in both forms.
+// on_paired() that follows it.
 TEST(Allocations, PairingThroughItsRecordFlush) {
     std::array<uint8_t, NOISE_PSK_SIZE> pairing_psk{};
     platform_random_bytes(pairing_psk.data(), pairing_psk.size());
@@ -1252,7 +1205,6 @@ TEST(Allocations, PairingThroughItsRecordFlush) {
     pump_while_not(client, [&] { return listener.succeeded > 0; });
     expect_library_allocations(close_window(), "pairing through its record flush",
                                PAIRING_ALLOCATIONS);
-    EXPECT_EQ(listener.deprecated_succeeded, 1) << "the window missed the deprecated form";
     EXPECT_EQ(persisted_psk_ids(persistence),
               std::vector<std::string>{server.learned_psk_id().value_or("")})
         << "the flush must store the record the pairing minted";
@@ -1338,8 +1290,6 @@ std::vector<uint8_t> pake_sid(const std::array<uint8_t, 32>& handshake_hash,
 constexpr uint16_t CODE_PAIRING_DIGITS_TEST_PORT = 19303;
 constexpr uint16_t CODE_PAIRING_QR_TEST_PORT = 19304;
 
-// The listener overrides both forms, so the deprecated forms' strings are counted: the server_id
-// is past both standard libraries' inline capacity, and so is a qr_code's 43-character token.
 constexpr size_t CODE_PAIRING_DIGITS_ALLOCATIONS = 0;
 constexpr size_t CODE_PAIRING_QR_ALLOCATIONS = 0;
 
@@ -1447,9 +1397,6 @@ void run_code_pairing(const CodePairingRow& row) {
     }
     pump_while_not(client, [&] { return listener.succeeded > 0 || server.closed(); });
     expect_library_allocations(close_window(), row.format, row.expected);
-    EXPECT_EQ(listener.deprecated_succeeded, 1) << "the window missed the deprecated form";
-    EXPECT_EQ(listener.deprecated_code_size, listener.code.size())
-        << "the window missed the deprecated form of the code";
 
     // The server can open the PSK the client wrapped (pairing.md "Wrapping"), and it is the one
     // the flush stored.

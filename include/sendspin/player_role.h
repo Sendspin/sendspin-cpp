@@ -68,22 +68,6 @@ struct PlayerStreamInfo {
 
 static_assert(std::is_trivially_copyable_v<PlayerStreamInfo>, "returned by value");
 
-/// @brief Stream parameters sent by the server in stream/start messages
-/// @deprecated Returned only by the deprecated PlayerRole::get_current_stream_params(); removed in
-/// v0.11.0.
-struct [[deprecated(
-    "use PlayerRole::stream_info(); removed in v0.11.0")]] ServerPlayerStreamObject {
-    std::optional<SendspinCodecFormat> codec{};
-    std::optional<uint32_t> sample_rate;
-    std::optional<uint8_t> channels;
-    std::optional<uint8_t> bit_depth;
-
-    bool is_complete() const {
-        return codec.has_value() && sample_rate.has_value() && channels.has_value() &&
-               bit_depth.has_value();
-    }
-};
-
 /// @brief A single player command sent by the server, with optional parameter fields
 struct ServerPlayerCommandObject {
     SendspinPlayerCommand command{};
@@ -114,14 +98,7 @@ public:
     /// @param timeout_ms Maximum time to wait for the write to complete
     /// @return Bytes written, a whole number of frames
     virtual size_t on_audio_output(std::span<const uint8_t> pcm, const AudioFormat& format,
-                                   uint32_t timeout_ms);
-
-    /// @brief Writes decoded PCM audio; called only by the default on_audio_output()
-    /// @deprecated Override on_audio_output(); removed in v0.11.0.
-    [[deprecated("override on_audio_output(); removed in v0.11.0")]] virtual size_t on_audio_write(
-        uint8_t* /*data*/, size_t /*length*/, uint32_t /*timeout_ms*/) {
-        return 0;
-    }
+                                   uint32_t timeout_ms) = 0;
 
     /// @brief Called when a new audio stream starts
     virtual void on_stream_start() {}
@@ -245,12 +222,6 @@ public:
     /// @brief Returns the stream the latest stream/start announced, or nullopt while no stream is
     /// active. For display: each write's own format comes with on_audio_output(). Main loop only.
     [[nodiscard]] std::optional<PlayerStreamInfo> stream_info() const;
-
-    /// @brief Returns a reference to the current stream parameters. Main loop only.
-    /// @deprecated Use stream_info(), and each write's format from on_audio_output(); removed in
-    /// v0.11.0.
-    [[deprecated("use stream_info(); removed in v0.11.0")]] const ServerPlayerStreamObject&
-    get_current_stream_params() const;
 
     /// @brief Returns true if currently muted
     bool get_muted() const;

@@ -30,7 +30,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <vector>
 
 namespace sendspin {
 
@@ -66,15 +65,7 @@ public:
 
     /// @brief Called when the server's group/update messages are applied, with the fields changed
     /// by those since the last call; SendspinClient::group_state() returns the merged state
-    ///
-    /// The library calls this and then the deprecated on_group_update() with the same changes:
-    /// override one of them. A listener overriding both gets both, this one first.
     virtual void on_group_state(const GroupState& /*changes*/) {}
-
-    /// @brief Called after on_group_state() with the same changes
-    /// @deprecated Override on_group_state(); removed in v0.11.0.
-    [[deprecated("override on_group_state(); removed in v0.11.0")]] virtual void on_group_update(
-        const GroupUpdateObject& /*group*/) {}
 
     /// @brief Called after a time sync burst completes, once the Kalman filter has a measurement,
     /// with the filter's error
@@ -99,10 +90,8 @@ public:
     // Encryption / pairing callbacks
     // ========================================
 
-    // Each callback below that carries text is followed by its deprecated std::string form with
-    // the same content: override one of the two. A listener overriding both gets both, the view
-    // form first. The text views the pairing notification being delivered and is valid for the
-    // duration of the callback.
+    // The text each callback below carries views the pairing notification being delivered and is
+    // valid for the duration of the callback.
 
     /// @brief Called when a server begins a pairing exchange
     ///
@@ -112,21 +101,11 @@ public:
     /// pairing").
     virtual void on_pairing_attempt(std::string_view /*server_id*/) {}
 
-    /// @brief Called after on_pairing_attempt() with the same server_id
-    /// @deprecated Override on_pairing_attempt(); removed in v0.11.0.
-    [[deprecated("override on_pairing_attempt(); removed in v0.11.0")]] virtual void
-    on_pairing_started(const std::string& /*server_id*/) {}
-
     /// @brief Called when a pairing exchange completes and a long-term record is stored
     ///
     /// server_id is the base64url public key of the newly paired server. The server then
     /// re-handshakes on the new long-term PSK, after which is_paired() reads true.
     virtual void on_paired(std::string_view /*server_id*/) {}
-
-    /// @brief Called after on_paired() with the same server_id
-    /// @deprecated Override on_paired(); removed in v0.11.0.
-    [[deprecated("override on_paired(); removed in v0.11.0")]] virtual void on_pairing_succeeded(
-        const std::string& /*server_id*/) {}
 
     /// @brief Called when a pairing exchange is aborted (by the server or by the protocol)
     ///
@@ -137,11 +116,6 @@ public:
     /// sequence).
     virtual void on_pairing_aborted(std::string_view /*server_id*/,
                                     SendspinPairAbortReason /*reason*/) {}
-
-    /// @brief Called after on_pairing_aborted() with the same server_id and reason
-    /// @deprecated Override on_pairing_aborted(); removed in v0.11.0.
-    [[deprecated("override on_pairing_aborted(); removed in v0.11.0")]] virtual void
-    on_pairing_failed(const std::string& /*server_id*/, SendspinPairAbortReason /*reason*/) {}
 
     /// @brief Called when a dynamic pairing code should be emitted to the operator.
     ///
@@ -156,11 +130,6 @@ public:
     /// Only called when SendspinClientConfig::pairing_code_out_channels and
     /// ::pairing_code_formats are both non-empty.
     virtual void on_pairing_code(std::string_view /*code*/, SendspinPairingCodeFormat /*format*/) {}
-
-    /// @brief Called after on_pairing_code() with the same code and format
-    /// @deprecated Override on_pairing_code(); removed in v0.11.0.
-    [[deprecated("override on_pairing_code(); removed in v0.11.0")]] virtual void
-    on_display_pairing_code(const std::string& /*code*/, SendspinPairingCodeFormat /*format*/) {}
 
     /// @brief Called to withdraw the emitted dynamic pairing code.
     ///
@@ -225,7 +194,9 @@ public:
 
     /// @brief Read the blob stored under key into out.
     /// @return The stored length, or nullopt when absent or longer than out.
-    virtual std::optional<size_t> read_blob(std::string_view key, std::span<uint8_t> out);
+    virtual std::optional<size_t> read_blob(std::string_view /*key*/, std::span<uint8_t> /*out*/) {
+        return std::nullopt;
+    }
 
     /// @brief Persist data under key. Returning true means the write was accepted: stored, or
     /// queued until the next commit(). Every blob the library writes has the fixed size its key's
@@ -240,20 +211,7 @@ public:
     /// it back at the next boot, silently making the revoked PSK valid again (the record is dropped
     /// from RAM either way).
     /// @return true on success, false on failure.
-    virtual bool write_blob(std::string_view key, std::span<const uint8_t> data);
-
-    /// @brief Loads the blob stored under key; called only by the default read_blob()
-    /// @deprecated Override read_blob(); removed in v0.11.0.
-    [[deprecated(
-        "override read_blob(); removed in v0.11.0")]] virtual std::optional<std::vector<uint8_t>>
-    load_blob(const std::string& /*key*/) {
-        return std::nullopt;
-    }
-
-    /// @brief Persists bytes under key; called only by the default write_blob()
-    /// @deprecated Override write_blob(); removed in v0.11.0.
-    [[deprecated("override write_blob(); removed in v0.11.0")]] virtual bool save_blob(
-        const std::string& /*key*/, const uint8_t* /*data*/, size_t /*len*/) {
+    virtual bool write_blob(std::string_view /*key*/, std::span<const uint8_t> /*data*/) {
         return false;
     }
 
@@ -618,18 +576,6 @@ public:
     [[nodiscard]] std::optional<std::array<char, PAIRING_TOKEN_LENGTH>> pairing_token_for(
         const std::array<uint8_t, 32>& pairing_psk) const;
 
-    /// @brief Returns pairing_token_for(`pairing_psk`) copied into a std::string. Main loop only.
-    /// @deprecated Use pairing_token_for(); removed in v0.11.0.
-    [[deprecated("use pairing_token_for(); removed in v0.11.0"),
-      nodiscard]] std::optional<std::string>
-    format_pairing_token(const std::array<uint8_t, 32>& pairing_psk) const;
-
-    /// @brief Returns client_pairing_token() copied into a std::string. Main loop only.
-    /// @deprecated Use client_pairing_token(); removed in v0.11.0.
-    [[deprecated("use client_pairing_token(); removed in v0.11.0"),
-      nodiscard]] std::optional<std::string>
-    pairing_token() const;
-
     /// @brief Returns true if there is an active connection whose handshake completed and whose
     /// latest server/activate has arrived. Any thread; reflects the protocol task's last tick.
     /// server_information() can lag it by one loop() (see there).
@@ -642,17 +588,6 @@ public:
     /// copy as it starts, so it can read nullopt, or the previous server, for one loop() after
     /// is_connected() turns true: read it on each loop() rather than only on that rising edge.
     std::optional<ServerInformation> server_information() const;
-
-    /// @brief Returns the server information the protocol task last published, each field copied
-    /// into a std::string, or nullopt when no connection is active. Any thread.
-    /// @deprecated Use server_information() on the main loop; removed in v0.11.0. Code off the
-    /// main loop has no replacement and keeps calling this until then.
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    [[deprecated(
-        "use server_information(); removed in v0.11.0")]] std::optional<ServerInformationObject>
-    get_server_information() const;
-#pragma GCC diagnostic pop
 
     /// @brief Returns true if the active connection is a paired session: one keyed by the
     /// long-term PSK of a pairing record, not the Pairing or Sentinel PSK. Any thread; reflects
@@ -674,11 +609,6 @@ public:
     /// control next returns to loop() (from inside a callback: until the callback returns) or
     /// until stop().
     GroupState group_state() const;
-
-    /// @brief Returns group_state() with each text field copied into a std::string. Main loop only.
-    /// @deprecated Use group_state(); removed in v0.11.0.
-    [[deprecated("use group_state(); removed in v0.11.0")]] const GroupUpdateObject&
-    get_group_state() const;
 
     // ========================================
     // State updates

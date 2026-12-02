@@ -20,7 +20,6 @@
 #include "inbox.h"
 #include "platform/memory.h"
 #include "protocol_messages.h"
-#include "reserved_text.h"
 #include "scheduled_state_slot.h"
 #include "sendspin/metadata_role.h"
 #include "teardown_tracker.h"
@@ -110,14 +109,10 @@ struct MetadataRole::Impl : RoleTeardown {
     void drain_events();
     /// Whether a state's server-clock deadline has passed on the synchronized client clock.
     bool state_is_due(int64_t timestamp) const;
-    /// @brief Hands the current state to on_track_metadata(), then to the deprecated
-    /// on_metadata(). Main loop, with no lock held.
-    void apply_current_state();
+    /// @brief Hands the current state to on_track_metadata(). Main loop, with no lock held.
+    void apply_current_state() const;
     /// @brief The public view of the current state, its text viewing the current block. Main loop.
     TrackMetadata track_metadata() const;
-    /// @brief Fills the deprecated public state from the current state, keeping the text storage.
-    /// Main loop.
-    void fill_deprecated_state();
     /// @brief The text `state` carries for `field`, viewing its block; nullopt when it carries
     /// none
     std::optional<std::string_view> text_of(const MetadataStateBuffer& state,
@@ -133,9 +128,8 @@ struct MetadataRole::Impl : RoleTeardown {
     /// (catch_up_teardown()).
     void cleanup();
 
-    /// @brief The main-loop teardown half: empties the current state, keeping its block, and the
-    /// deprecated public state, and fires on_metadata_clear(). Main loop only, through
-    /// catch_up_teardown().
+    /// @brief The main-loop teardown half: empties the current state, keeping its block, and fires
+    /// on_metadata_clear(). Main loop only, through catch_up_teardown().
     void complete_teardown();
 
     // ========================================
@@ -160,15 +154,6 @@ struct MetadataRole::Impl : RoleTeardown {
     /// Main loop only; the slot's commit swaps it, under the Inbox mutex, for the state it
     /// delivers.
     MetadataStateBuffer current{.block = CURRENT_FIRST_BLOCK};
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    /// The deprecated public state on_metadata() is handed, filled from the current state. Main
-    /// loop only.
-    ServerMetadataStateObject metadata{};
-#pragma GCC diagnostic pop
-    /// Storage for the deprecated public state's text fields, reserved for each kept field's cap.
-    /// Main loop only.
-    std::array<ReservedText, METADATA_FIELD_COUNT> metadata_text;
 
     // Pointer fields
     SendspinClient* client;

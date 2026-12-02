@@ -150,7 +150,6 @@ VisualizerRole::Impl::Impl(VisualizerRoleConfig config, SendspinClient* client)
       client(client),
       event_state(std::make_unique<EventState>()) {
     this->drain_task = std::make_unique<DrainTask>();
-    this->stream_object.types.reserve(VISUALIZER_DATA_TYPE_COUNT);
 }
 
 VisualizerRole::Impl::~Impl() {
@@ -450,8 +449,7 @@ void VisualizerRole::Impl::handle_stream_start(const VisualizerStreamPayload& st
     // The notice before the event, so the main loop that takes the event finds it, or a later
     // start's. The event carries `generation`, so a start queued before a teardown is never
     // reported.
-    this->event_state->start_slot.write(
-        StartNotice{.stream = admitted, .spectrum_bins = bin_count, .ordinal = ordinal});
+    this->event_state->start_slot.write(StartNotice{.stream = admitted, .ordinal = ordinal});
     this->enqueue_stream_event(VisualizerEventType::STREAM_START, generation, ordinal);
 }
 
@@ -633,41 +631,10 @@ bool VisualizerRole::Impl::take_start_notice(uint16_t ordinal, StartNotice& out)
     return taken;
 }
 
-void VisualizerRole::Impl::fire_stream_start(const StartNotice& notice) {
-    const VisualizerStream& stream = notice.stream;
-    if (this->listener == nullptr) {
-        return;
+void VisualizerRole::Impl::fire_stream_start(const StartNotice& notice) const {
+    if (this->listener != nullptr) {
+        this->listener->on_visualizer_stream_started(notice.stream);
     }
-    this->listener->on_visualizer_stream_started(stream);
-
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    ServerVisualizerStreamObject& out = this->stream_object;
-    out.types.clear();
-    // In enumerator order, as the deprecated object lists them.
-    const std::pair<bool, VisualizerDataType> types[] = {
-        {stream.beat, VisualizerDataType::BEAT},
-        {stream.loudness, VisualizerDataType::LOUDNESS},
-        {stream.f_peak, VisualizerDataType::F_PEAK},
-        {stream.spectrum, VisualizerDataType::SPECTRUM},
-        {stream.peak, VisualizerDataType::PEAK},
-    };
-    for (const auto& [admitted, type] : types) {
-        if (admitted) {
-            out.types.push_back(type);
-        }
-    }
-    out.rate_max = stream.rate_max;
-    out.tracks_downbeats = stream.tracks_downbeats;
-    // The admitted spectrum matches the request but for a bin count it may lower
-    // (handle_stream_start()).
-    out.spectrum.reset();
-    if (stream.spectrum && this->config.stream.spectrum.has_value()) {
-        out.spectrum = this->config.stream.spectrum;
-        out.spectrum->n_disp_bins = notice.spectrum_bins;
-    }
-    this->listener->on_visualizer_stream_start(out);
-#pragma GCC diagnostic pop
 }
 
 void VisualizerRole::Impl::acknowledge(uint16_t ordinal) {
@@ -1002,10 +969,6 @@ void VisualizerRole::Impl::drain_thread_func(VisualizerRole::Impl* self) {
                 spectrum_config.n_disp_bins = static_cast<uint8_t>(spectrum_bins.size());
                 self->listener->on_spectrum_bins(
                     client_ts, std::span<const uint16_t>(spectrum_bins), spectrum_config);
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-                self->listener->on_spectrum(client_ts, spectrum_bins);
-#pragma GCC diagnostic pop
                 break;
             case VisualizerDelivery::Kind::PEAK:
                 self->listener->on_peak(client_ts, out.strength);

@@ -185,20 +185,6 @@ PlayerRole::Impl::~Impl() {
 }
 
 // ============================================================================
-// PlayerRoleListener
-// ============================================================================
-
-size_t PlayerRoleListener::on_audio_output(std::span<const uint8_t> pcm,
-                                           const AudioFormat& /*format*/, uint32_t timeout_ms) {
-    // The sync task writes from its decode buffer and its silence scratch, both mutable storage,
-    // so handing the deprecated form a pointer with const cast away is defined.
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    return this->on_audio_write(const_cast<uint8_t*>(pcm.data()), pcm.size(), timeout_ms);
-#pragma GCC diagnostic pop
-}
-
-// ============================================================================
 // PlayerRole forwarding (public API → Impl)
 // ============================================================================
 
@@ -250,13 +236,6 @@ std::optional<PlayerStreamInfo> PlayerRole::stream_info() const {
     }
     return this->impl_->stream_info;
 }
-
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-const ServerPlayerStreamObject& PlayerRole::get_current_stream_params() const {
-    return this->impl_->current_stream_params;
-}
-#pragma GCC diagnostic pop
 
 bool PlayerRole::get_muted() const {
     return this->impl_->muted;
@@ -468,9 +447,9 @@ void PlayerRole::Impl::handle_stream_start(const PlayerStreamPayload& player) {
     } else {
         auto codec = player_obj.codec.value();
         if (codec == SendspinCodecFormat::OPUS) {
-            // The codec header below, which sets the format of every write, and the deprecated
-            // stream params both carry the depth the decoder writes, not stream/start's bit_depth,
-            // which is ignored for opus (roles/player/v1.md "stream/start player object").
+            // The codec header below, which sets the format of every write, and the stream params
+            // both carry the depth the decoder writes, not stream/start's bit_depth, which is
+            // ignored for opus (roles/player/v1.md "stream/start player object").
             player_obj.bit_depth = OPUS_DECODED_BITS_PER_SAMPLE;
         }
 
@@ -714,10 +693,6 @@ void PlayerRole::Impl::drain_events() {
                     PlayerStreamParams stream_params;
                     if (this->event_state->stream_params_slot.take_stamped(stream_params,
                                                                            event.epoch)) {
-                        this->current_stream_params.codec = stream_params.codec;
-                        this->current_stream_params.sample_rate = stream_params.sample_rate;
-                        this->current_stream_params.channels = stream_params.channels;
-                        this->current_stream_params.bit_depth = stream_params.bit_depth;
                         // Complete: handle_stream_start() writes only params it handed on
                         this->stream_info = {
                             .codec = stream_params.codec.value_or(SendspinCodecFormat{}),

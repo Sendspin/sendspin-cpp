@@ -907,14 +907,10 @@ TEST(ConnectionLifecycle, TwoPeersAtOnceSettleOnThePreferredOne) {
     const std::string reason = server_a.goodbye_reason().value_or("");
     EXPECT_TRUE(reason == "another_server" || reason == "concurrent_attempt")
         << "the other server must be told why it was released, not '" << reason << "'";
-    // Server information names the winner as soon as it is installed; the connected flag rises
-    // only at the end of that tick, so both are waited on. Nothing pumps loop() here, so the
-    // getter that reads the protocol task's published state is the one that shows it.
-    wait_until([&] {
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-        auto info = client.get_server_information();
-#pragma GCC diagnostic pop
+    // Server information names the winner once loop() takes it; the connected flag rises only at
+    // the end of the tick that installs it, so both are waited on.
+    pump_until(client, [&] {
+        const std::optional<ServerInformation> info = client.server_information();
         return client.is_connected() && info.has_value() &&
                info->server_id == peer_b.server_identity.peer_id();
     });

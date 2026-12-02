@@ -239,7 +239,7 @@ already ended; the artwork, metadata, controller and color roles carry on.
 
 ### PlayerRoleListener (Required if Using Player Role)
 
-Override `on_audio_output()`. It becomes pure virtual in v0.11.0, beside
+Override `on_audio_output()`. It is pure virtual, like
 `SendspinNetworkProvider::is_network_ready()`, the library's other required method.
 
 ```cpp
@@ -1226,36 +1226,11 @@ int64_t client_ts = client.get_client_time(server_timestamp);
 
 ## Deprecated API
 
-The view forms hand the metadata, group, pairing and server text over as `std::string_view` into storage the library keeps, and the pairing token as a `std::array`; the deprecated forms copy it into `std::string`. The visualizer's spectrum bins come as a `std::span` rather than a `std::vector`, and its stream start as a `VisualizerStream` rather than the stream object. The player's PCM comes as a `std::span` beside the `AudioFormat` of exactly those bytes, rather than with the format of the latest `stream/start` the main loop reported. The persistence provider takes its key as a `std::string_view` and its bytes as a `std::span`, reading into a buffer the library sizes for the key. The deprecated forms are deprecated in v0.10.0 and removed in v0.11.0, except `SourceRoleConfig::line_sense`, deprecated in v0.11.0 and removed in v0.12.0. Using a deprecated type or calling a deprecated getter draws a `-Wdeprecated-declarations` warning, but overriding a deprecated callback does not: the metadata and group callbacks and `on_visualizer_stream_start()` warn only because their parameter types are deprecated, while the four pairing callbacks (`on_pairing_started()`, `on_pairing_succeeded()`, `on_pairing_failed()`, `on_display_pairing_code()`), `on_spectrum()`, `on_audio_write()`, `load_blob()` and `save_blob()` take none, so search for those names. Mark every override `override`, so that a callback removed in v0.11.0 fails to compile rather than silently going uncalled.
+Using a deprecated member draws a `-Wdeprecated-declarations` warning.
 
 | Deprecated | Replacement |
 |---|---|
-| `ServerMetadataStateObject` | `TrackMetadata` |
-| `MetadataRoleListener::on_metadata()` | `MetadataRoleListener::on_track_metadata()` |
-| `GroupUpdateObject` | `GroupState` |
-| `SendspinClientListener::on_group_update()` | `SendspinClientListener::on_group_state()` |
-| `SendspinClient::get_group_state()` | `SendspinClient::group_state()`, which returns by value |
-| `SendspinClientListener::on_pairing_started()` | `SendspinClientListener::on_pairing_attempt()` |
-| `SendspinClientListener::on_pairing_succeeded()` | `SendspinClientListener::on_paired()` |
-| `SendspinClientListener::on_pairing_failed()` | `SendspinClientListener::on_pairing_aborted()` |
-| `SendspinClientListener::on_display_pairing_code()` | `SendspinClientListener::on_pairing_code()` |
-| `SendspinClient::pairing_token()` | `SendspinClient::client_pairing_token()`, a `std::array<char, PAIRING_TOKEN_LENGTH>` |
-| `SendspinClient::format_pairing_token()` | `SendspinClient::pairing_token_for()`, likewise |
-| `ServerInformationObject` | `ServerInformation` |
-| `SendspinClient::get_server_information()` | `SendspinClient::server_information()`, main loop only |
-| `VisualizerRoleListener::on_spectrum()` | `VisualizerRoleListener::on_spectrum_bins()`, the bins as a `std::span<const uint16_t>` beside the frame's spectrum configuration |
-| `VisualizerRoleListener::on_visualizer_stream_start()` | `VisualizerRoleListener::on_visualizer_stream_started()`, ordered against the data callbacks (see [VisualizerRoleListener](#visualizerrolelistener)) |
-| `ServerVisualizerStreamObject` | `VisualizerStream`, with each spectrum frame's configuration handed to `on_spectrum_bins()` |
-| `PlayerRoleListener::on_audio_write()` | `PlayerRoleListener::on_audio_output()`, the PCM as a `std::span<const uint8_t>` beside its `AudioFormat` (see [PlayerRoleListener](#playerrolelistener-required-if-using-player-role)) |
-| `PlayerRole::get_current_stream_params()` | `PlayerRole::stream_info()`, main loop only, for what the stream announced (codec included); the `AudioFormat` each `on_audio_output()` write carries for the PCM itself |
-| `ServerPlayerStreamObject` | `PlayerStreamInfo` |
-| `SendspinPersistenceProvider::load_blob()` | `SendspinPersistenceProvider::read_blob()` |
-| `SendspinPersistenceProvider::save_blob()` | `SendspinPersistenceProvider::write_blob()` |
-| `persistence_keys::record_slot_key()` | `persistence_keys::RecordSlotKey(slot).view()` |
-| `SendspinClientConfig::time_burst_response_timeout_ms`, `SendspinClientConfig::DEFAULT_BURST_TIMEOUT_MS` | None: delete the assignment; each message's wait follows from `time_burst_interval_ms` |
-| `SourceRoleConfig::line_sense` | None: delete the assignment; every source reports its signal through `SourceRole::set_signal()` |
-
-The text fields and arguments keep their meaning; only the text type changes. A view handed to a callback is valid for the duration of the callback, and the views `group_state()` and `server_information()` return until control next returns to `loop()` (from inside a callback: until the callback returns) or until `stop()`: copy what is needed beyond that. A view, like a pairing token's array, is not guaranteed to be NUL-terminated: print it with `%.*s` (its size, then its data) or copy it into a `std::string` before passing it to an API that expects a C string. `server_information()` reads a copy `loop()` refreshes as the server changes, so it is main loop only and can read the previous server, or `nullopt`, for one `loop()` after `is_connected()` turns true: read it on each `loop()` rather than only when `is_connected()` rises; `get_server_information()` reads from any thread, and code off the main loop has no replacement and keeps calling it until the removal. Until the removal the library calls the new callback and then the deprecated one with the same content, so a listener overrides one of the two; one that overrides both gets both, the new one first. The deprecated `on_visualizer_stream_start()` follows each `on_visualizer_stream_started()`, before the frames received after it. The player's write and the persistence provider are the exception, since their return values carry the result: the library calls only `on_audio_output()`, `read_blob()` and `write_blob()`, whose defaults forward to `on_audio_write()`, `load_blob()` and `save_blob()`, so an implementation that overrides both forms gets only the new one. A player listener that overrides neither plays nothing: the deprecated default takes no bytes, and the sync task treats that as an output with no room, retrying the write after a short back-off rather than spinning.
+| `SourceRoleConfig::line_sense` | None: delete the assignment; every source reports its signal through `SourceRole::set_signal()`. Removed in v0.12.0. |
 
 ## Thread Safety Summary
 
@@ -1267,10 +1242,10 @@ Most listener callbacks fire on the main loop thread (the thread calling `client
 
 | Callback | Thread |
 |---|---|
-| `PlayerRoleListener::on_audio_output()` (and the deprecated `on_audio_write()` its default calls) | Sync task background thread |
+| `PlayerRoleListener::on_audio_output()` | Sync task background thread |
 | `ArtworkRoleListener::on_image_decode()` | Dedicated artwork decode thread |
 | `ArtworkRoleListener::on_image_display()` | Main loop thread |
-| `VisualizerRoleListener` data callbacks (`on_loudness()`, `on_beat()`, `on_f_peak()`, `on_spectrum_bins()` and the deprecated `on_spectrum()`, `on_peak()`) | Dedicated visualizer drain thread, ordered against the stream callbacks on the main loop (see [VisualizerRoleListener](#visualizerrolelistener)) |
+| `VisualizerRoleListener` data callbacks (`on_loudness()`, `on_beat()`, `on_f_peak()`, `on_spectrum_bins()`, `on_peak()`) | Dedicated visualizer drain thread, ordered against the stream callbacks on the main loop (see [VisualizerRoleListener](#visualizerrolelistener)) |
 | `SendspinClientConfig::message_trace` (built with `SENDSPIN_ENABLE_MESSAGE_TRACE`) | Protocol task |
 | All other listener methods | Main loop thread |
 
@@ -1292,7 +1267,7 @@ non-blocking.
 Callable from any thread: `connect_to()`, `disconnect()`, `leave()`,
 `confirm_pairing_window()`, `cancel_pairing_window()`, `set_unpaired_access_enabled()` and the
 getters `is_started()`, `is_connected()`, `is_time_synced()`, `get_client_time()`,
-`get_server_information()` (deprecated), `is_paired()` and `is_unpaired_access_enabled()`. The
+`is_paired()` and `is_unpaired_access_enabled()`. The
 requests take effect on the protocol task's next tick; the getters read what that task last
 published. Controller commands are queued, so a burst of them can fill the
 queue (see [Sending Commands](#sending-commands)); `connect_to()`, `disconnect()`, `leave()`,
@@ -1467,7 +1442,6 @@ X25519 keypair and read back via `client.client_id()` after `start()`.
 | `httpd_ctrl_port` | `uint16_t` | `0` | ESP-IDF httpd control port; `0` uses `ESP_HTTPD_DEF_CTRL_PORT + 1` to avoid conflict with the web_server component |
 | `time_burst_size` | `uint8_t` | `8` | Number of messages per time sync burst. Below `SendspinClientConfig::MIN_BURST_SIZE` (8) makes `start()` fail. |
 | `time_burst_interval_ms` | `int64_t` | `9000` | Milliseconds from the start of one time sync burst to the start of the next. Each message waits for its reply at most `time_burst_interval_ms / (time_burst_size + 1)` (1000 by default), less once late ticks have eaten into the time left before the next burst, before the next is sent, so a burst that gets no reply still sends every message and ends before the next starts; a burst still running then ends there. At most `time_burst_size` or above `SendspinClientConfig::MAX_BURST_INTERVAL_MS` (9000) makes `start()` fail: a burst's first message waits for the main loop's high-performance grant, so a burst starts up to one `loop()` period late, and the cap leaves that a second under messaging.md "Clock Synchronization"'s 10-second spacing (`MAX_BURST_SPACING_MS`). |
-| `time_burst_response_timeout_ms` | `int64_t` | `0` | Deprecated and ignored; see `time_burst_interval_ms`. Removed in v0.11.0. |
 | `liveness_timeout_ms` | `std::optional<int64_t>` | unset (`30000`) | Milliseconds of inbound silence before the established connection is dropped as dead, with a `restart` goodbye so a server that was only slow reconnects. Unset is three times `MAX_BURST_SPACING_MS`, tolerating two consecutive time bursts with no reply at any interval `start()` accepts. An explicit value below `time_burst_interval_ms` drops healthy connections. Set or derived, it is capped at `SendspinClientConfig::MAX_LIVENESS_TIMEOUT_MS` (30 minutes). `0` disables the check. |
 | `inbound_ring_location` | `MemoryLocation` | `PREFER_EXTERNAL` | Memory placement for the shared inbound ring every admitted connection receives into (sized from the player's `audio_buffer_capacity`, the visualizer's `buffer_capacity`, one image per artwork channel in flight plus the artwork images that arrive behind a held audio chunk, and a baseline every configuration pays, which is also its floor, of two of the longest messages the enabled roles need in one piece: 131,152 bytes with the artwork role or a player whose advertised buffer reaches a Noise frame, 32,880 with neither and no larger visualizer message, two of the player's longest chunks in between; audio is decoded straight out of it) and each connection's fallback buffer, which holds a pre-admission message or a message longer than the ring takes. The sizing budgets the control messages and time replies that arrive while the oldest held audio chunk or visualizer frame, or an artwork part waiting for the decode thread to copy it, is out; an exhausted ring closes the connection ([The Inbound Ring](internals.md#the-inbound-ring)). `PREFER_EXTERNAL` tries SPIRAM first and falls back to internal RAM; `PREFER_INTERNAL` does the reverse. Use `PREFER_INTERNAL` on devices with slow PSRAM (e.g., plain ESP32) to avoid stuttering. ESP-IDF only; ignored on host. |
 | `noise_buffer_location` | `MemoryLocation` | `PREFER_EXTERNAL` | Memory placement for the Noise transport's fragment reassembly buffer and the outbound send buffer every JSON message is serialized into. The reassembly buffer grows with the largest fragmented message received (a player audio chunk) and retains its capacity for the life of the connection, so keeping it in SPIRAM protects internal RAM. Independent of `inbound_ring_location` (which covers the inbound ring). ESP-IDF only; ignored on host. |
@@ -1515,7 +1489,7 @@ Configuration passed to `client.add_metadata()`, which defaults it.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `title`, `artist`, `album_artist`, `album`, `artwork_url` | `bool` | `true` | Whether to keep that text field of `TrackMetadata`. A field set `false` is dropped as each state is parsed and reaches the listener as `nullopt`; `year`, `track` and `progress` are always kept. Each kept field costs its cap (255 bytes, 2048 for `artwork_url`) in the string of the deprecated `ServerMetadataStateObject`, reserved by `add_metadata()` through `operator new` (internal RAM on ESPHome), and in each of the three text blocks that carry states from the protocol task to the main loop, allocated by `start()`. With every field kept that is 3,068 bytes of string capacity and 9,204 bytes of blocks; with `{.artwork_url = false}`, 1,020 and 3,060. `start()` fails, logged, when the blocks cannot be allocated. |
+| `title`, `artist`, `album_artist`, `album`, `artwork_url` | `bool` | `true` | Whether to keep that text field of `TrackMetadata`. A field set `false` is dropped as each state is parsed and reaches the listener as `nullopt`; `year`, `track` and `progress` are always kept. Each kept field costs its cap (255 bytes, 2048 for `artwork_url`) in each of the three text blocks that carry states from the protocol task to the main loop, allocated by `start()`. With every field kept that is 9,204 bytes of blocks; with `{.artwork_url = false}`, 3,060. `start()` fails, logged, when the blocks cannot be allocated. |
 | `buffer_location` | `MemoryLocation` | `PREFER_EXTERNAL` | Memory placement preference for the text blocks. `PREFER_EXTERNAL` tries SPIRAM first and falls back to internal RAM; `PREFER_INTERNAL` does the reverse. ESP-IDF only; ignored on host. |
 
 ---

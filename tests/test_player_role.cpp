@@ -1522,15 +1522,6 @@ TEST(PlayerHardSync, AfterAnUnderrunTheGapIsMeasuredFromNow) {
 
 namespace {
 
-// A listener still on the deprecated on_audio_write(), recording the bytes it receives.
-struct DeprecatedFormListener : PlayerRoleListener {
-    size_t on_audio_write(uint8_t* data, size_t length, uint32_t /*timeout_ms*/) override {
-        written.insert(written.end(), data, data + length);
-        return length;
-    }
-    std::vector<uint8_t> written;
-};
-
 // An audio chunk message as handle_binary() receives it, due at server time 0, its frame `bytes`
 // bytes of `fill`.
 std::vector<uint8_t> filled_audio_chunk(uint8_t fill, size_t bytes, int64_t server_timestamp = 0) {
@@ -1578,33 +1569,6 @@ void transfer_pending(SyncTask& task, SyncContext& context) {
 }
 
 }  // namespace
-
-// A listener still on the deprecated on_audio_write() (the ESPHome hub until it moves) gets the
-// audio through on_audio_output()'s default.
-TEST(PlayerAudioOutput, TheDeprecatedWriteStillReceivesTheAudio) {
-    constexpr uint8_t CHUNK_SAMPLE = 0x5A;
-    constexpr uint32_t CHUNK_FRAMES = 4;
-    constexpr uint32_t SILENCE_FRAMES = 2;
-    auto impl = make_impl();
-    DeprecatedFormListener listener;
-    impl->listener = &listener;
-    SyncContext context;
-    context.current_stream_info = AudioStreamInfo(16, 2, 44100);
-    context.bytes_per_frame = context.current_stream_info.frames_to_bytes(1);
-    const size_t chunk_bytes = context.current_stream_info.frames_to_bytes(CHUNK_FRAMES);
-    ASSERT_TRUE(context.decode_buffer.allocate(chunk_bytes + context.bytes_per_frame,
-                                               MemoryLocation::PREFER_INTERNAL));
-    std::memset(context.decode_buffer.get_buffer_end(), CHUNK_SAMPLE, chunk_bytes);
-    context.decode_buffer.increase_buffer_length(chunk_bytes);
-    context.silence_remaining = context.current_stream_info.frames_to_bytes(SILENCE_FRAMES);
-
-    transfer_pending(*impl->sync_task, context);
-
-    std::vector<uint8_t> expected(context.current_stream_info.frames_to_bytes(SILENCE_FRAMES),
-                                  0x00);
-    expected.insert(expected.end(), chunk_bytes, CHUNK_SAMPLE);
-    EXPECT_EQ(listener.written, expected);
-}
 
 // roles/player/v1.md "stream/start": a stream/start that updates the running stream changes the
 // format from the chunks after it; those before it are in the old one. Each write carries the
