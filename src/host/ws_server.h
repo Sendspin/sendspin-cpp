@@ -35,7 +35,8 @@ class SendspinServerConnection;
 /**
  * @brief WebSocket server that listens for incoming Sendspin client connections (host build)
  *
- * Wraps an IXWebSocket server listening on the configured port. A SendspinServerConnection is
+ * Wraps an IXWebSocket server listening on the configured port at the first of LISTEN_ADDRESSES
+ * (ws_server.cpp) that binds. A SendspinServerConnection is
  * created and delivered via the NewConnectionCallback only once the peer completes the WebSocket
  * upgrade (the Open event). A socket whose upgrade request is not complete within
  * WS_HANDSHAKE_TIMEOUT_SECS (3 s, pinned so an IXWebSocket upgrade cannot silently rescope it), or
