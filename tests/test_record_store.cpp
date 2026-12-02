@@ -58,7 +58,6 @@
 #include <filesystem>
 #include <future>
 #include <limits>
-#include <map>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -190,31 +189,6 @@ TEST(RecordStore, FirstBootProvisioningSurvivesPersistenceFailureForThisBoot) {
     auto resolved = store.resolve_by_psk_id(store.pairing_psk()->psk_id, PskCategory::PAIRING);
     ASSERT_TRUE(resolved.has_value());
     EXPECT_EQ(resolved->category, PskCategory::PAIRING);
-}
-
-// A provider still on the deprecated load_blob()/save_blob() gets its blobs saved and loaded
-// through the read_blob()/write_blob() defaults: the Pairing PSK the first store provisions is the
-// one a second store over the same provider loads.
-TEST(RecordStore, DeprecatedProviderFormsStillPersist) {
-    struct DeprecatedFormProvider : SendspinPersistenceProvider {
-        std::optional<std::vector<uint8_t>> load_blob(const std::string& key) override {
-            auto it = this->blobs.find(key);
-            return it == this->blobs.end() ? std::nullopt : std::optional(it->second);
-        }
-        bool save_blob(const std::string& key, const uint8_t* data, size_t len) override {
-            this->blobs[key] = std::vector<uint8_t>(data, data + len);
-            return true;
-        }
-        std::map<std::string, std::vector<uint8_t>> blobs;
-    } provider;
-
-    RecordStore first(&provider);
-    ASSERT_TRUE(first.pairing_psk().has_value());
-    ASSERT_EQ(provider.blobs.count(persistence_keys::PAIRING_PSK), 1u);
-
-    RecordStore second(&provider);
-    ASSERT_TRUE(second.pairing_psk().has_value());
-    EXPECT_EQ(second.pairing_psk()->psk, first.pairing_psk()->psk);
 }
 
 // Devices already hold records under these keys, so their format must not change: one digit, two
@@ -1938,8 +1912,7 @@ std::optional<std::string> token_text(
 // start() hands SendspinClientConfig::pairing_psk to the store, so the pairing token the operator
 // is shown carries the configured key rather than the one the provider holds. Each getter returns
 // the token the library's builder makes from the client's public key and the PSK the getter
-// names, and the deprecated std::string getters the same characters; before start() every one is
-// nullopt.
+// names; before start() every one is nullopt.
 TEST(SendspinClientIdentity, PairingTokenCarriesTheConfiguredPairingPsk) {
     const SendspinPairingPsk stored = make_pairing_psk();
     const std::array<uint8_t, NOISE_PSK_SIZE> configured = make_random_psk();
@@ -1956,12 +1929,8 @@ TEST(SendspinClientIdentity, PairingTokenCarriesTheConfiguredPairingPsk) {
         }
         SendspinClient client(std::move(config));
         client.set_persistence_provider(&provider);
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
         EXPECT_FALSE(client.client_pairing_token().has_value());
         EXPECT_FALSE(client.pairing_token_for(configured).has_value());
-        EXPECT_FALSE(client.pairing_token().has_value());
-        EXPECT_FALSE(client.format_pairing_token(configured).has_value());
         ASSERT_TRUE(client.start());
 
         const std::optional<std::array<uint8_t, X25519_KEY_SIZE>> client_key =
@@ -1971,12 +1940,8 @@ TEST(SendspinClientIdentity, PairingTokenCarriesTheConfiguredPairingPsk) {
         const std::string configured_token(format_pairing_token(*client_key, configured).view());
         const std::string& in_use = configure ? configured_token : stored_token;
         EXPECT_EQ(token_text(client.client_pairing_token()), in_use);
-        EXPECT_EQ(client.pairing_token(), in_use);
         EXPECT_EQ(token_text(client.pairing_token_for(stored.psk)), stored_token);
-        EXPECT_EQ(client.format_pairing_token(stored.psk), stored_token);
         EXPECT_EQ(token_text(client.pairing_token_for(configured)), configured_token);
-        EXPECT_EQ(client.format_pairing_token(configured), configured_token);
-#pragma GCC diagnostic pop
         client.stop();
     }
 }

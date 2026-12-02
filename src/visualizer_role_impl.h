@@ -107,7 +107,7 @@ struct VisualizerRole::Impl : RoleTeardown {
         /// Its item list's flags also carry the drain thread's command bits.
         InboundConsumer inbound;
         std::thread drain_thread;
-        /// The bins on_spectrum_bins() views and on_spectrum() receives, reserved by start() for
+        /// The bins on_spectrum_bins() views, reserved by start() for
         /// configured_spectrum_bins(), beyond which no spectrum is admitted, so the drain thread
         /// never grows it. Main loop in start() before the thread is spawned, then the drain
         /// thread.
@@ -117,9 +117,6 @@ struct VisualizerRole::Impl : RoleTeardown {
     /// @brief A stream/start as admitted, for the main loop to report (fire_stream_start())
     struct StartNotice {
         VisualizerStream stream{};
-        /// The admitted spectrum n_disp_bins, 0 unless stream.spectrum, for the deprecated
-        /// ServerVisualizerStreamObject.
-        uint8_t spectrum_bins{0};
         /// The lifecycle ordinal of the STREAM_START this notice belongs to.
         uint16_t ordinal{0};
     };
@@ -191,8 +188,7 @@ struct VisualizerRole::Impl : RoleTeardown {
     void drain_events();
     /// @brief The main-loop teardown half: replaces the events the teardown overtook with the
     /// stream end it owes the listener (on_visualizer_stream_end()), which drain_events() fires
-    /// once the drain thread has passed the teardown's boundary. It leaves the other main-loop
-    /// state: stream_object, refilled by each STREAM_START, and start_owed (see
+    /// once the drain thread has passed the teardown's boundary. It leaves start_owed (see
     /// acknowledged_through()). Main loop only, through catch_up_teardown().
     void complete_teardown();
 
@@ -242,8 +238,8 @@ struct VisualizerRole::Impl : RoleTeardown {
     /// @return false when a later stream/start's notice has replaced it, which stays for its own
     ///         STREAM_START and is copied to `out`.
     bool take_start_notice(uint16_t ordinal, StartNotice& out) const;
-    /// @brief Fires on_visualizer_stream_started() and then the deprecated
-    /// on_visualizer_stream_start() with a STREAM_START's admitted stream. Main loop.
+    /// @brief Fires on_visualizer_stream_started() with a STREAM_START's admitted stream. Main
+    /// loop.
     void fire_stream_start(const StartNotice& notice);
     /// @brief The spectrum bins the configuration requests: n_disp_bins when its types include
     /// SPECTRUM, otherwise none.
@@ -264,13 +260,6 @@ struct VisualizerRole::Impl : RoleTeardown {
     /// (ClientVisualizerStateObject::types).
     VisualizerRoleConfig config;
     VisualizerSupportObject visualizer_support;
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    /// The stream the deprecated on_visualizer_stream_start() reports, filled in place from each
-    /// STREAM_START into the types capacity the constructor reserves for every type, so a fill
-    /// never allocates. Main loop.
-    ServerVisualizerStreamObject stream_object{};
-#pragma GCC diagnostic pop
     /// The stream events taken from the inbox ring, oldest first, while a STREAM_END or
     /// STREAM_CLEAR at their head waits for the drain thread. As many as the inbox event ring
     /// holds, a policy rather than a bound: each drain can add a full ring's worth while the head

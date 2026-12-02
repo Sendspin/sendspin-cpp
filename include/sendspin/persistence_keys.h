@@ -22,7 +22,6 @@
 #include <array>
 #include <charconv>
 #include <cstddef>
-#include <string>
 #include <string_view>
 
 namespace sendspin {
@@ -94,13 +93,6 @@ private:
     std::array<char, std::string_view(RECORD_SLOT_PREFIX).size() + MAX_SLOT_DIGITS> text_{};
     size_t length_{0};
 };
-
-/// @brief Key of one long-term record slot.
-/// @deprecated Use RecordSlotKey; removed in v0.11.0.
-[[deprecated("use RecordSlotKey; removed in v0.11.0")]] inline std::string record_slot_key(
-    size_t slot) {
-    return std::string(RecordSlotKey(slot).view());
-}
 
 /// Codec blob: the accepted `SendspinPairingPsk` (`encode_pairing_psk()` / `decode_pairing_psk()`).
 /// `SendspinClientConfig::pairing_psk` outranks it.

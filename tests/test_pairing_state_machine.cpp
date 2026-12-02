@@ -389,7 +389,7 @@ struct ServerStandIn {
 };
 
 /// Result of PairingStateMachineTest::drive_to_code_emitted(): the emitted code (matches
-/// on_display_pairing_code's argument) and the PRS bytes behind it, plus the handshake hash and
+/// on_pairing_code's argument) and the PRS bytes behind it, plus the handshake hash and
 /// nonce_A a later ServerStandIn needs to start CPace over the same PRS and sid.
 struct CodeEmissionResult {
     std::string emitted;
@@ -1015,7 +1015,7 @@ protected:
 TEST_F(PairingStateMachineTest, DynamicCodeHappyPath) {
     FakeConnection* conn = this->enter_dynamic_code_pairing("server-dyn-1");
 
-    // client/pair-init(commit_B) was emitted, and on_pairing_started + on_display_pairing_code
+    // client/pair-init(commit_B) was emitted, and on_pairing_attempt + on_pairing_code
     // have NOT fired yet (the code is only derived once server/pair-init supplies nonce_A).
     ASSERT_EQ(conn->sent_text_.size(), 1u);
     EXPECT_EQ(last_frame_type(conn->sent_text_), "client/pair-init");
@@ -2505,7 +2505,7 @@ TEST_F(PairingStateMachineTest, ConnectionLossWhileEmittingCodeWithdrawsIt) {
 
 TEST_F(PairingStateMachineTest, CurrentConnectionAbortOrderingSurvivesCleanup) {
     // A current-connection abort (pair/abort from the server) must still deliver
-    // on_pairing_failed AND on_clear_pairing_code even though cleanup_connection_state() wipes
+    // on_pairing_aborted AND on_clear_pairing_code even though cleanup_connection_state() wipes
     // the EventState pending-notification vectors: the note_* calls in
     // ConnectionManager::handle_pair_abort() must run strictly AFTER that wipe.
     FakeConnection* conn = this->enter_dynamic_code_pairing("server-dyn-8");
@@ -2520,7 +2520,7 @@ TEST_F(PairingStateMachineTest, CurrentConnectionAbortOrderingSurvivesCleanup) {
     this->pump();
 
     ASSERT_TRUE(this->listener_.fired(PairingEventKind::FAILED))
-        << "on_pairing_failed must survive cleanup_connection_state()";
+        << "on_pairing_aborted must survive cleanup_connection_state()";
     EXPECT_EQ(this->listener_.last_failed_reason(), SendspinPairAbortReason::USER_CANCELLED);
     EXPECT_TRUE(this->listener_.fired(PairingEventKind::CLEAR_CODE))
         << "on_clear_pairing_code must survive cleanup_connection_state()";
@@ -2531,7 +2531,7 @@ TEST_F(PairingStateMachineTest, CurrentConnectionAbortOrderingSurvivesCleanup) {
 
 TEST_F(PairingStateMachineTest, CurrentConnectionAbortOrderingSurvivesCleanupStaticWindow) {
     // Static flavor: abort while AWAIT_PAIRING_WINDOW (before any PAKE exchange even starts)
-    // must still fire on_pairing_failed + on_close_pairing_window.
+    // must still fire on_pairing_aborted + on_close_pairing_window.
     this->configure_static_pairing_code("13572468");
     FakeConnection* conn =
         this->inject_current_connection("server-static-6", SendspinPairMethod::STATIC_PAIRING_CODE);
@@ -2587,7 +2587,7 @@ TEST_F(PairingStateMachineTest, LeftoverActivateDiscardsPendingRecordAndPairingS
 }
 
 // A cancelling server/activate (pairing.md "Entering and leaving pairing") dismisses the code or
-// window prompt its attempt left showing, exactly once, and fires no on_pairing_failed. An open
+// window prompt its attempt left showing, exactly once, and fires no on_pairing_aborted. An open
 // pairing window stays open and bound (pairing.md "Pairing Window"). The control row cancels before
 // anything was shown. A pairing activate after an in-band re-handshake, which clears only the
 // in-progress flag, still dismisses the earlier attempt's prompt before the new one starts. That
@@ -2876,7 +2876,7 @@ TEST_F(PairingStateMachineTest, PairAbortConcurrentAttemptStillClosesConnection)
 }
 
 // A pair/abort that arrives after the receiver has already ended the attempt (here: a local
-// attempt-timeout abort) has no effect: it must not fire a second on_pairing_failed, and must
+// attempt-timeout abort) has no effect: it must not fire a second on_pairing_aborted, and must
 // not touch the connection.
 TEST_F(PairingStateMachineTest, StalePairAbortAfterLocalAbortHasNoEffect) {
     FakeConnection* conn =

@@ -154,22 +154,12 @@ inline void pump_for(SendspinClient& client, int duration_ms) {
 
 /// The server_id server_information() reports, nullopt for none, after one loop(): the protocol
 /// task hands the main loop a changed server before it moves the connected flag a test waited
-/// on, so that loop() takes it. Expects get_server_information() to carry the same id and name,
-/// so it is for a test whose connections have settled.
+/// on, so that loop() takes it.
 inline std::optional<std::string> refreshed_server_id(SendspinClient& client) {
     client.loop();
     const std::optional<ServerInformation> info = client.server_information();
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    const std::optional<ServerInformationObject> deprecated = client.get_server_information();
-#pragma GCC diagnostic pop
-    EXPECT_EQ(info.has_value(), deprecated.has_value());
     if (!info.has_value()) {
         return std::nullopt;
-    }
-    if (deprecated.has_value()) {
-        EXPECT_EQ(info->server_id, deprecated->server_id);
-        EXPECT_EQ(info->name, deprecated->name);
     }
     return std::string(info->server_id);
 }

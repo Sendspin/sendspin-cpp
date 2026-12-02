@@ -2337,50 +2337,20 @@ MetadataCopy copy_of(const TrackMetadata& m) {
             .progress = copy_progress(m.progress)};
 }
 
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-MetadataCopy copy_of(const ServerMetadataStateObject& m) {
-    return {.timestamp = m.timestamp,
-            .title = m.title,
-            .artist = m.artist,
-            .album_artist = m.album_artist,
-            .album = m.album,
-            .artwork_url = m.artwork_url,
-            .year = m.year,
-            .track = m.track,
-            .progress = copy_progress(m.progress)};
-}
-#pragma GCC diagnostic pop
-
 }  // namespace
 
 // MetadataRoleConfig: the listener is handed the text fields the role keeps and no value
 // for the others, and a kept field over its cap (roles/metadata/v1.md "server/state metadata
 // object") is cut to it at a character boundary, on every state that carries one: the warning the
-// connection logs once does not stand in for the value. A state without text has none. Both
-// listener forms are handed the same content, and on_track_metadata()'s text views storage of its
-// own rather than the strings the deprecated on_metadata() is handed, which carry the same text.
+// connection logs once does not stand in for the value. A state without text has none.
 TEST(EncryptedLifecycle, MetadataKeepsTheConfiguredFieldsCutToTheirCaps) {
-    struct BothFormsListener : MetadataRoleListener {
+    struct CopyingListener : MetadataRoleListener {
         std::vector<MetadataCopy> views;
-        std::vector<MetadataCopy> strings;
-        std::vector<const char*> view_titles;    // Where each view's title points
-        std::vector<const char*> string_titles;  // Where each deprecated title points
         void on_track_metadata(const TrackMetadata& metadata) override {
             this->views.push_back(copy_of(metadata));
-            this->view_titles.push_back(metadata.title.has_value() ? metadata.title->data()
-                                                                   : nullptr);
         }
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-        void on_metadata(const ServerMetadataStateObject& metadata) override {
-            this->strings.push_back(copy_of(metadata));
-            this->string_titles.push_back(metadata.title.has_value() ? metadata.title->data()
-                                                                     : nullptr);
-        }
-#pragma GCC diagnostic pop
     };
-    BothFormsListener listener;  // Outlives the client
+    CopyingListener listener;  // Outlives the client
     DispatchTestClient bundle(
         "Metadata Fields Test Client", SendspinClientConfig::DEFAULT_JSON_ARENA_SIZE, nullptr,
         MetadataRoleConfig{.artist = false, .album_artist = false, .album = false});
@@ -2423,7 +2393,6 @@ TEST(EncryptedLifecycle, MetadataKeepsTheConfiguredFieldsCutToTheirCaps) {
         {std::nullopt, std::nullopt, std::nullopt},
     };
     ASSERT_EQ(listener.views.size(), std::size(expected));
-    ASSERT_EQ(listener.strings.size(), std::size(expected));
     for (size_t i = 0; i < std::size(expected); ++i) {
         SCOPED_TRACE(i);
         const MetadataCopy& got = listener.views[i];
@@ -2436,11 +2405,6 @@ TEST(EncryptedLifecycle, MetadataKeepsTheConfiguredFieldsCutToTheirCaps) {
         EXPECT_EQ(got.year, expected[i].year) << "a field that is not text is always kept";
         EXPECT_EQ(got.track.has_value(), expected[i].year.has_value());
         EXPECT_EQ(got.progress.has_value(), expected[i].year.has_value());
-        EXPECT_TRUE(listener.strings[i] == got) << "the deprecated form carried other content";
-        if (expected[i].title.has_value()) {
-            EXPECT_NE(listener.view_titles[i], listener.string_titles[i])
-                << "the view reads the deprecated string";
-        }
     }
 }
 
@@ -2781,8 +2745,7 @@ TEST(EncryptedLifecycle, EveryRoleMessageTypeRunsThroughItsHandler) {
 
 namespace {
 
-// A group state or delta as a listener form or getter handed it, its text copied, so the forms
-// compare
+// A group state or delta as the listener or getter handed it, its text copied, so rows compare
 struct GroupCopy {
     std::optional<SendspinPlaybackState> playback_state;
     std::optional<std::string> group_id;
@@ -2794,18 +2757,6 @@ GroupCopy copy_of(const GroupState& group) {
     return {group.playback_state, copy_text(group.group_id), copy_text(group.group_name)};
 }
 
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-GroupCopy copy_of(const GroupUpdateObject& group) {
-    return {group.playback_state, group.group_id, group.group_name};
-}
-
-/// The client's group state as the deprecated getter returns it
-GroupCopy deprecated_group_state(const SendspinClient& client) {
-    return copy_of(client.get_group_state());
-}
-#pragma GCC diagnostic pop
-
 }  // namespace
 
 // messaging.md "group/update": the delta the listener is handed and the client's group state carry
@@ -2813,32 +2764,15 @@ GroupCopy deprecated_group_state(const SendspinClient& client) {
 // sends, as base64url of its SHA-256 (the value GroupIdIsKeptNormalizedOrRejected derives). The
 // delta carries only the fields its message did, while the group state keeps the others; an empty
 // group_id and a null group_name clear their fields to empty, and a group_name over its cap is
-// cut. Both listener forms are handed the same delta and both getters return the same state, and
-// on_group_state() and group_state() view storage of their own rather than the strings of the
-// deprecated forms, which carry the same text.
-TEST(EncryptedLifecycle, GroupUpdateReachesBothFormsAsDeltaAndMergedState) {
-    struct BothFormsListener : SendspinClientListener {
+// cut.
+TEST(EncryptedLifecycle, GroupUpdateReachesTheListenerAsDeltaAndMergedState) {
+    struct DeltaListener : SendspinClientListener {
         std::optional<GroupCopy> view_delta;
-        std::optional<GroupCopy> string_delta;
-        const char* view_id{nullptr};    // Where the view's group_id points
-        const char* string_id{nullptr};  // Where the deprecated group_id points
-        void reset() {
-            this->view_delta.reset();
-            this->string_delta.reset();
-        }
         void on_group_state(const GroupState& changes) override {
             this->view_delta = copy_of(changes);
-            this->view_id = changes.group_id.has_value() ? changes.group_id->data() : nullptr;
         }
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-        void on_group_update(const GroupUpdateObject& group) override {
-            this->string_delta = copy_of(group);
-            this->string_id = group.group_id.has_value() ? group.group_id->data() : nullptr;
-        }
-#pragma GCC diagnostic pop
     };
-    BothFormsListener group_listener;  // Outlives the client
+    DeltaListener group_listener;  // Outlives the client
     DispatchTestClient bundle("Group Id Test Client");
     SendspinClient& client = bundle.client_ref();
     client.set_listener(&group_listener);
@@ -2877,192 +2811,12 @@ TEST(EncryptedLifecycle, GroupUpdateReachesBothFormsAsDeltaAndMergedState) {
     };
     for (const Row& row : rows) {
         SCOPED_TRACE(row.what);
-        group_listener.reset();
+        group_listener.view_delta.reset();
         bundle.deliver(conn, R"({"type":"group/update","payload":{)" + row.payload + "}}");
         bundle.pump();
         ASSERT_TRUE(group_listener.view_delta.has_value());
         EXPECT_TRUE(*group_listener.view_delta == row.delta);
-        EXPECT_TRUE(group_listener.string_delta == group_listener.view_delta)
-            << "the deprecated delta carried other content";
-        const GroupState state = client.group_state();
-        EXPECT_TRUE(copy_of(state) == row.state);
-        EXPECT_TRUE(deprecated_group_state(client) == row.state);
-        if (!row.delta.group_id.value_or("").empty()) {
-            EXPECT_NE(group_listener.view_id, group_listener.string_id)
-                << "the delta's view reads the deprecated string";
-        }
-        if (!row.state.group_id.value_or("").empty()) {
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-            EXPECT_NE(state.group_id->data(), client.get_group_state().group_id->data())
-                << "group_state() reads the deprecated string";
-#pragma GCC diagnostic pop
-        }
-    }
-}
-
-namespace {
-
-// Records the state callbacks a listener form overrides, in order: "<form> <text>", then, when
-// `interrupt` is set, runs it from that first callback and logs "read <text>", the callback's
-// argument read again after it. Main loop only.
-class FormLog {
-public:
-    std::vector<std::string> calls;
-    std::function<void()> interrupt;
-
-protected:
-    template <typename ReadFn>
-    void log_state(const char* form, ReadFn read) {
-        this->calls.push_back(std::string(form) + " " + read());
-        if (std::function<void()> run = std::exchange(this->interrupt, nullptr)) {
-            run();
-            this->calls.push_back("read " + read());
-        }
-    }
-};
-
-// The metadata title in each form; a clear logs "clear"
-class NewMetadataForm : public MetadataRoleListener, public FormLog {
-public:
-    void on_track_metadata(const TrackMetadata& m) override {
-        this->log_state("new", [&m] { return std::string(m.title.value_or("")); });
-    }
-    void on_metadata_clear() override {
-        this->calls.emplace_back("clear");
-    }
-};
-
-// The group name in each form
-class NewGroupForm : public SendspinClientListener, public FormLog {
-public:
-    void on_group_state(const GroupState& changes) override {
-        this->log_state("new", [&changes] { return std::string(changes.group_name.value_or("")); });
-    }
-};
-
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-class OldMetadataForm : public MetadataRoleListener, public FormLog {
-public:
-    void on_metadata(const ServerMetadataStateObject& m) override {
-        this->log_state("old", [&m] { return m.title.value_or(""); });
-    }
-    void on_metadata_clear() override {
-        this->calls.emplace_back("clear");
-    }
-};
-
-class BothMetadataForms : public NewMetadataForm {
-public:
-    void on_metadata(const ServerMetadataStateObject& m) override {
-        this->log_state("old", [&m] { return m.title.value_or(""); });
-    }
-};
-
-class OldGroupForm : public SendspinClientListener, public FormLog {
-public:
-    void on_group_update(const GroupUpdateObject& group) override {
-        this->log_state("old", [&group] { return group.group_name.value_or(""); });
-    }
-};
-
-class BothGroupForms : public NewGroupForm {
-public:
-    void on_group_update(const GroupUpdateObject& group) override {
-        this->log_state("old", [&group] { return group.group_name.value_or(""); });
-    }
-};
-#pragma GCC diagnostic pop
-
-}  // namespace
-
-// Each state reaches on_track_metadata() and then the deprecated on_metadata(), so a listener
-// overriding either gets it and one overriding both gets both, the new form first. A teardown
-// the protocol task runs during on_track_metadata() (the test thread playing it) does not stop
-// the deprecated form: its clear comes on the next drain.
-TEST(EncryptedLifecycle, EachMetadataListenerFormGetsTheStateNewFormFirst) {
-    NewMetadataForm new_form;
-    OldMetadataForm old_form;
-    BothMetadataForms both_forms;
-    BothMetadataForms both_forms_torn_down;
-    enum class Interrupt : uint8_t { NONE, TEARDOWN };
-    struct Row {
-        const char* what;
-        MetadataRoleListener* listener;
-        FormLog* log;
-        Interrupt interrupt;
-        std::vector<std::string> calls;       // After the loop() that applies the state
-        std::vector<std::string> next_calls;  // Added by the loop() after it
-    };
-    const Row rows[] = {
-        {"on_track_metadata() alone", &new_form, &new_form, Interrupt::NONE, {"new Song"}, {}},
-        {"on_metadata() alone", &old_form, &old_form, Interrupt::NONE, {"old Song"}, {}},
-        {"Control: both, the new form first",
-         &both_forms,
-         &both_forms,
-         Interrupt::NONE,
-         {"new Song", "old Song"},
-         {}},
-        {"the protocol task's teardown during on_track_metadata()",
-         &both_forms_torn_down,
-         &both_forms_torn_down,
-         Interrupt::TEARDOWN,
-         {"new Song", "read Song", "old Song"},
-         {"clear"}},
-    };
-    for (const Row& row : rows) {
-        SCOPED_TRACE(row.what);
-        DispatchTestClient bundle("Metadata Form Test Client");
-        SendspinClient& client = bundle.client_ref();
-        client.metadata()->set_listener(row.listener);
-        if (row.interrupt == Interrupt::TEARDOWN) {
-            row.log->interrupt = [&client] { client.metadata()->impl_->cleanup(); };
-        }
-        DispatchTestConnection& conn = bundle.connection();
-        bundle.admit(conn);
-        bundle.deliver(conn, metadata_state_json(1, "Song"));
-        // One drain at a time: a teardown's clear waits for the drain after the one that queued it.
-        client.loop();
-        EXPECT_EQ(row.log->calls, row.calls);
-        std::vector<std::string> after = row.calls;
-        after.insert(after.end(), row.next_calls.begin(), row.next_calls.end());
-        client.loop();
-        EXPECT_EQ(row.log->calls, after);
-    }
-}
-
-// The group twin of EachMetadataListenerFormGetsTheStateNewFormFirst: each group/update reaches
-// on_group_state() and then the deprecated on_group_update().
-TEST(EncryptedLifecycle, EachGroupListenerFormGetsTheUpdateNewFormFirst) {
-    NewGroupForm new_form;
-    OldGroupForm old_form;
-    BothGroupForms both_forms;
-    struct Row {
-        const char* what;
-        SendspinClientListener* listener;
-        FormLog* log;
-        std::vector<std::string> calls;
-    };
-    const Row rows[] = {
-        {"on_group_state() alone", &new_form, &new_form, {"new Kitchen"}},
-        {"on_group_update() alone", &old_form, &old_form, {"old Kitchen"}},
-        {"Control: both, the new form first",
-         &both_forms,
-         &both_forms,
-         {"new Kitchen", "old Kitchen"}},
-    };
-    for (const Row& row : rows) {
-        SCOPED_TRACE(row.what);
-        DispatchTestClient bundle("Group Form Test Client");
-        SendspinClient& client = bundle.client_ref();
-        client.set_listener(row.listener);
-        DispatchTestConnection& conn = bundle.connection();
-        bundle.admit(conn);
-        bundle.deliver(conn, R"({"type":"group/update","payload":{"group_name":"Kitchen"}})");
-        bundle.pump();
-        EXPECT_EQ(row.log->calls, row.calls);
-        EXPECT_EQ(client.group_state().group_name, std::optional<std::string_view>("Kitchen"));
+        EXPECT_TRUE(copy_of(client.group_state()) == row.state);
     }
 }
 
@@ -4173,9 +3927,9 @@ private:
 // The persistence provider is called only from the main loop (flush_pending_persistence()), and on
 // ESP its write is an NVS commit that stalls code running from flash for tens of milliseconds, so
 // connection work must not wait for it. The provider above parks the main loop inside the
-// persist_records() the flush after the first activate performs; while it is parked, the server
-// information the protocol task published reads back the admitted server, and a disconnect
-// requested from another thread still reaches the peer as a goodbye. Both waits have no timeout:
+// persist_records() the flush after the first activate performs; while it is parked, the protocol
+// task still publishes the admitted session as connected and paired, and a disconnect requested
+// from another thread still reaches the peer as a goodbye. Every wait has no timeout:
 // a regression hangs rather than turning a loaded runner into a failure, and the watchdog in
 // tests/main.cpp names the test.
 TEST(EncryptedLifecycle, ASlowRecordWriteDoesNotStallTheProtocolTask) {
@@ -4207,13 +3961,9 @@ TEST(EncryptedLifecycle, ASlowRecordWriteDoesNotStallTheProtocolTask) {
     persistence.wait_until_entered();
 
     // The provider stays parked until release() below. Read off the main loop, which only the
-    // any-thread getter supports.
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    const auto info = client.get_server_information();
-#pragma GCC diagnostic pop
-    ASSERT_TRUE(info.has_value());
-    EXPECT_EQ(info->server_id, peer.server_identity.peer_id());
+    // any-thread getters support.
+    wait_until([&] { return client.is_connected(); });
+    EXPECT_TRUE(client.is_paired());
     client.disconnect(SendspinGoodbyeReason::USER_REQUEST);
     wait_until([&] { return server.goodbye_reason().has_value(); });
     EXPECT_EQ(server.goodbye_reason().value_or(""), "user_request");

@@ -19,7 +19,6 @@
 
 #include <cstdint>
 #include <optional>
-#include <string>
 #include <string_view>
 
 namespace sendspin {
@@ -48,16 +47,6 @@ struct ServerInformation {
     std::string_view name{};
 };
 
-/// @brief ServerInformation with each field copied into a std::string
-/// @deprecated Use ServerInformation, returned by SendspinClient::server_information(); removed
-/// in v0.11.0.
-struct [[deprecated("use ServerInformation and server_information(); removed in "
-                    "v0.11.0")]] ServerInformationObject {
-    std::string server_id{};
-    /// At most 64 bytes in UTF-8, cut at a character boundary
-    std::string name{};
-};
-
 /// @brief Overall group playback state
 enum class SendspinPlaybackState : uint8_t {
     PLAYING,  // Group is actively playing
@@ -78,16 +67,6 @@ struct GroupState {
     std::optional<std::string_view> group_id{};
     /// At most 64 bytes in UTF-8, cut at a character boundary
     std::optional<std::string_view> group_name{};
-};
-
-/// @brief GroupState with each text field copied into a std::string
-/// @deprecated Use GroupState, handed to SendspinClientListener::on_group_state() and returned by
-/// SendspinClient::group_state(); removed in v0.11.0.
-struct [[deprecated("use GroupState, on_group_state() and group_state(); removed in "
-                    "v0.11.0")]] GroupUpdateObject {
-    std::optional<SendspinPlaybackState> playback_state{};
-    std::optional<std::string> group_id{};
-    std::optional<std::string> group_name{};
 };
 
 /// @brief Memory placement preference for platform allocations

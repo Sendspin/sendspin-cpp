@@ -322,11 +322,6 @@ std::optional<TimeTransform> ConnectionManager::clock() const {
     return this->published_.clocks[this->published_.primary_slot];
 }
 
-std::optional<PublishedServer> ConnectionManager::server_information() const {
-    std::lock_guard<std::mutex> lock(this->published_mutex_);
-    return this->published_.server;
-}
-
 // ============================================================================
 // Transport threads
 // ============================================================================

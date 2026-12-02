@@ -185,12 +185,6 @@ struct PlayerRole::Impl : RoleTeardown {
 
     // Struct fields
     PlayerRoleConfig config;
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    /// The deprecated get_current_stream_params() form of the latest STREAM_START's params. Main
-    /// loop only.
-    ServerPlayerStreamObject current_stream_params{};
-#pragma GCC diagnostic pop
     /// The stream the latest STREAM_START announced (stream_info()). Main loop only.
     PlayerStreamInfo stream_info{};
     std::vector<InboxEvent> awaiting_sync_idle_events;

@@ -980,12 +980,8 @@ inline std::optional<VisualizerSpectrumScale> visualizer_spectrum_scale_from_str
 static_assert(static_cast<uint8_t>(VisualizerDataType::PEAK) < 8,
               "EnumSet<VisualizerDataType> needs 8 bits");
 
-/// @brief How many visualizer types exist, the most a stream can list
-inline constexpr size_t VISUALIZER_DATA_TYPE_COUNT =
-    static_cast<size_t>(VisualizerDataType::PEAK) + 1;
-
-/// @brief A parsed stream/start visualizer object: ServerVisualizerStreamObject with its types
-/// held as a set, which the protocol task admits against the request
+/// @brief A parsed stream/start visualizer object, its types held as a set, which the protocol
+/// task admits against the request
 struct VisualizerStreamPayload {
     EnumSet<VisualizerDataType> types{};
     uint16_t rate_max{};

@@ -399,11 +399,6 @@ public:
     /// connection or its filter.
     std::optional<TimeTransform> clock() const;
 
-    /// @brief Returns the primary admitted connection's server information, or nullopt when none
-    /// is admitted. Any thread: copies the inline id and name out of a slot written at admission
-    /// and cleared on the drop, behind the leaf published_mutex_.
-    std::optional<PublishedServer> server_information() const;
-
     // ========================================
     // Transport threads
     // ========================================
@@ -1030,12 +1025,11 @@ private:
         /// The primary connection's server identity.
         std::optional<PublishedServer> server;
     };
-    /// Guards published_. A leaf (docs/conventions.md): held only to copy a member, so it
-    /// also serialises the role threads' clock() reads behind server_information() copies.
+    /// Guards published_. A leaf (docs/conventions.md): held only to copy a member.
     mutable std::mutex published_mutex_;
     /// Written by the protocol task (refresh_published_state()), which, as its only writer, also
-    /// reads it without the lock; read from any thread (clock(), server_information()): role
-    /// threads, the main loop, the consumer.
+    /// reads it without the lock; read from any thread (clock()): role threads, the main loop, the
+    /// consumer.
     PublishedState published_;
 };
 

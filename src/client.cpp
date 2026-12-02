@@ -31,7 +31,6 @@
 #include "platform/network_info.h"
 #include "platform/time.h"
 #include "record_store.h"
-#include "reserved_text.h"
 #include "teardown_tracker.h"
 #ifdef SENDSPIN_ENABLE_ARTWORK
 #include "artwork_role_impl.h"
@@ -117,21 +116,6 @@ std::vector<PairingNote> reserved_pairing_notes() {
     std::vector<PairingNote> notes;
     notes.reserve(PAIRING_NOTE_CAPACITY);
     return notes;
-}
-
-/// @brief Whether `type` carries text, and so has a deprecated std::string callback the drain
-/// calls after the view form
-constexpr bool carries_text(PairingNoteType type) {
-    return type == PairingNoteType::PAIRING_STARTED || type == PairingNoteType::PAIRING_SUCCEEDED ||
-           type == PairingNoteType::PAIRING_FAILED || type == PairingNoteType::DISPLAY_PAIRING_CODE;
-}
-
-/// @brief An empty string with room for `capacity` characters, so assigning up to that many never
-/// allocates
-std::string reserved_string(size_t capacity) {
-    std::string text;
-    text.reserve(capacity);
-    return text;
 }
 
 /// @brief Builds a note carrying `text`, a server_id or an emitted pairing code
@@ -290,18 +274,6 @@ struct SendspinClient::EventState {
     /// The client's group state, every group_slot payload the drain applied merged into it,
     /// which group_state() views. Main loop only.
     GroupUpdatePayload group_state;
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    /// The deprecated public forms of group_state and of each applied payload: the state
-    /// get_group_state() returns and the delta on_group_update() is handed, filled in place with
-    /// the text storage below. Main loop only.
-    GroupUpdateObject group_state_object;
-    GroupUpdateObject group_delta;
-#pragma GCC diagnostic pop
-    ReservedText delta_group_id{PEER_ID_SIZE};
-    ReservedText delta_group_name{MAX_FRIENDLY_NAME_BYTES};
-    ReservedText state_group_id{PEER_ID_SIZE};
-    ReservedText state_group_name{MAX_FRIENDLY_NAME_BYTES};
     /// The filter error of the primary connection's latest completed time burst, for
     /// on_time_sync_updated(). Written by the protocol task, latest-wins.
     InboxSlot<double> time_sync_slot{inbox, INBOX_TOPIC_TIME};
@@ -320,10 +292,6 @@ struct SendspinClient::EventState {
                                                      reserved_pairing_notes()};
     /// The drain's buffer for the pairing notes, empty between drains. Main loop only.
     std::vector<PairingNote> drained_pairing_notes{reserved_pairing_notes()};
-    /// The std::string the deprecated pairing callbacks are handed, assigned in place from each
-    /// note's text and reserved for the longest (PairingNote::text), so no delivery allocates.
-    /// Main loop only.
-    std::string deprecated_pairing_text{reserved_string(decltype(PairingNote::text)::capacity())};
     /// The primary connection's server information, written by the protocol task each time the
     /// primary changes (ConnectionManager::refresh_published_state()), latest-wins.
     InboxSlot<std::optional<PublishedServer>> server_slot{inbox, INBOX_TOPIC_SERVER};
@@ -339,67 +307,6 @@ struct SendspinClient::EventState {
     void push_pairing_note(const PairingNote& note) {
         this->pairing_slot.update(
             [&note](std::vector<PairingNote>& current) { current.push_back(note); });
-    }
-
-    /// @brief Merges `payload` into group_state and refills group_state_object from it. Main loop
-    /// only.
-    void apply_group_update(const GroupUpdatePayload& payload) {
-        apply_group_update_deltas(&this->group_state, payload);
-        this->group_state_object.playback_state = this->group_state.playback_state;
-        this->state_group_id.fill(this->group_state_object.group_id,
-                                  optional_view(this->group_state.group_id));
-        this->state_group_name.fill(this->group_state_object.group_name,
-                                    optional_view(this->group_state.group_name));
-    }
-
-    /// @brief Fills group_delta from `payload` and hands it to the deprecated on_group_update().
-    /// Main loop only.
-    void deliver_group_update(SendspinClientListener& listener, const GroupUpdatePayload& payload) {
-        this->group_delta.playback_state = payload.playback_state;
-        this->delta_group_id.fill(this->group_delta.group_id, optional_view(payload.group_id));
-        this->delta_group_name.fill(this->group_delta.group_name,
-                                    optional_view(payload.group_name));
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-        listener.on_group_update(this->group_delta);
-#pragma GCC diagnostic pop
-    }
-
-    /// @brief Assigns `note`'s text into deprecated_pairing_text and hands it to the note's
-    /// deprecated callback. Main loop only.
-    void deliver_deprecated_pairing_note(SendspinClientListener& listener,
-                                         const PairingNote& note) {
-        this->deprecated_pairing_text.assign(note.text.view());
-        const std::string& text = this->deprecated_pairing_text;
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-        switch (note.type) {
-            case PairingNoteType::PAIRING_STARTED:
-                listener.on_pairing_started(text);
-                break;
-            case PairingNoteType::PAIRING_SUCCEEDED:
-                listener.on_pairing_succeeded(text);
-                break;
-            case PairingNoteType::PAIRING_FAILED:
-                listener.on_pairing_failed(text, note.reason);
-                break;
-            case PairingNoteType::DISPLAY_PAIRING_CODE:
-                listener.on_display_pairing_code(text, note.format);
-                break;
-            case PairingNoteType::CLEAR_PAIRING_CODE:
-            case PairingNoteType::OPEN_PAIRING_WINDOW:
-            case PairingNoteType::CLOSE_PAIRING_WINDOW:
-                break;
-        }
-#pragma GCC diagnostic pop
-    }
-
-    /// @brief Clears the client's group state, keeping its text storage. Main loop only.
-    void clear_group_state() {
-        this->group_state = {};
-        this->group_state_object.playback_state.reset();
-        this->state_group_id.fill(this->group_state_object.group_id, std::nullopt);
-        this->state_group_name.fill(this->group_state_object.group_name, std::nullopt);
     }
 };
 
@@ -773,7 +680,7 @@ void SendspinClient::stop() {
     //    and the server slot with the copy server_information() views.
     this->cleanup_connection_state(ALL_ROLES_MASK);
     this->task_state_->client_state.reset();
-    this->event_state_->clear_group_state();
+    this->event_state_->group_state = {};
     this->event_state_->server_slot.reset();
     this->event_state_->server_information.reset();
 
@@ -1235,9 +1142,6 @@ void SendspinClient::drain_inbox() {
                         this->listener_->on_close_pairing_window();
                         break;
                 }
-                if (carries_text(note.type)) {
-                    es.deliver_deprecated_pairing_note(*this->listener_, note);
-                }
             }
         }
     }
@@ -1281,7 +1185,7 @@ void SendspinClient::drain_inbox() {
     if ((slot_bits & INBOX_TOPIC_GROUP) != 0) {
         GroupUpdatePayload payload;
         if (es.group_slot.take(payload)) {
-            es.apply_group_update(payload);
+            apply_group_update_deltas(&es.group_state, payload);
 
             // Both texts are bounded at parse (IdText, ServerName), so they print whole.
             const GroupState group = this->group_state();
@@ -1295,7 +1199,6 @@ void SendspinClient::drain_inbox() {
 
             if (this->listener_) {
                 this->listener_->on_group_state(group_state_of(payload));
-                es.deliver_group_update(*this->listener_, payload);
             }
         }
     }
@@ -1414,23 +1317,6 @@ SendspinClient::client_pairing_token() const {
     return this->pairing_token_for(pairing_psk->psk);
 }
 
-std::optional<std::string> SendspinClient::format_pairing_token(
-    const std::array<uint8_t, 32>& pairing_psk) const {
-    const auto token = this->pairing_token_for(pairing_psk);
-    if (!token.has_value()) {
-        return std::nullopt;
-    }
-    return std::string(token->data(), token->size());
-}
-
-std::optional<std::string> SendspinClient::pairing_token() const {
-    const auto token = this->client_pairing_token();
-    if (!token.has_value()) {
-        return std::nullopt;
-    }
-    return std::string(token->data(), token->size());
-}
-
 bool SendspinClient::is_connected() const {
     return this->connection_manager_->is_connected();
 }
@@ -1459,29 +1345,9 @@ std::optional<ServerInformation> SendspinClient::server_information() const {
     return ServerInformation{.server_id = server->server_id.view(), .name = server->name.view()};
 }
 
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-std::optional<ServerInformationObject> SendspinClient::get_server_information() const {
-    // See ConnectionManager::server_information().
-    const std::optional<PublishedServer> server = this->connection_manager_->server_information();
-    if (!server.has_value()) {
-        return std::nullopt;
-    }
-    return ServerInformationObject{.server_id = std::string(server->server_id.view()),
-                                   .name = std::string(server->name.view())};
-}
-#pragma GCC diagnostic pop
-
 GroupState SendspinClient::group_state() const {
     return group_state_of(this->event_state_->group_state);
 }
-
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-const GroupUpdateObject& SendspinClient::get_group_state() const {
-    return this->event_state_->group_state_object;
-}
-#pragma GCC diagnostic pop
 
 // ============================================================================
 // State updates
@@ -1743,36 +1609,6 @@ bool SendspinClient::adopted_state_available() const {
 void SendspinClient::merge_group_update(const GroupUpdatePayload& delta) {
     this->event_state_->group_slot.update(
         [&delta](GroupUpdatePayload& current) { apply_group_update_deltas(&current, delta); });
-}
-
-// ============================================================================
-// SendspinPersistenceProvider
-// ============================================================================
-
-std::optional<size_t> SendspinPersistenceProvider::read_blob(std::string_view key,
-                                                             std::span<uint8_t> out) {
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    auto blob = this->load_blob(std::string(key));
-#pragma GCC diagnostic pop
-    if (!blob.has_value()) {
-        return std::nullopt;
-    }
-    std::optional<size_t> length;
-    if (blob->size() <= out.size()) {
-        std::copy(blob->begin(), blob->end(), out.begin());
-        length = blob->size();
-    }
-    // The blob may be a private key or a PSK.
-    secure_zero_container(blob.value());
-    return length;
-}
-
-bool SendspinPersistenceProvider::write_blob(std::string_view key, std::span<const uint8_t> data) {
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    return this->save_blob(std::string(key), data.data(), data.size());
-#pragma GCC diagnostic pop
 }
 
 // ============================================================================

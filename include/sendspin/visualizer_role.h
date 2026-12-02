@@ -24,7 +24,6 @@
 #include <optional>
 #include <span>
 #include <type_traits>
-#include <vector>
 
 namespace sendspin {
 
@@ -52,22 +51,6 @@ struct VisualizerStream {
 
 static_assert(std::is_trivially_copyable_v<VisualizerStream>, "handed over by value");
 static_assert(sizeof(VisualizerStream) == 4, "the flags and rate_max pack into four bytes");
-
-/// @brief A visualizer stream/start as admitted: what the client will receive, which leaves out
-/// what the server sent beyond the request
-/// @deprecated Handed only to the deprecated on_visualizer_stream_start(); removed in v0.11.0.
-struct [[deprecated(
-    "override on_visualizer_stream_started(); removed in v0.11.0")]] ServerVisualizerStreamObject {
-    /// @brief Data types the client will receive, each once, in enumerator order
-    std::vector<VisualizerDataType> types{};
-    /// @brief Periodic frames per second the server will emit
-    uint16_t rate_max{};
-    /// @brief True if the server's beat tracker also identifies bar starts (downbeats).
-    /// Only meaningful when types includes BEAT
-    bool tracks_downbeats{false};
-    /// @brief Spectrum configuration, present when types includes SPECTRUM
-    std::optional<VisualizerSpectrumConfig> spectrum;
-};
 
 /// @brief Listener for visualizer role events
 ///
@@ -102,17 +85,9 @@ public:
 
     /// @brief Called with spectrum magnitudes per display bin, low to high frequency: one per
     /// n_disp_bins of the stream the frame arrived in, valid for the callback
-    ///
-    /// The library calls this and then the deprecated on_spectrum() with the same bins: override
-    /// one of them. A listener overriding both gets both, this one first.
     /// @param config The spectrum configuration the frame was received under
     virtual void on_spectrum_bins(int64_t /*client_timestamp*/, std::span<const uint16_t> /*bins*/,
                                   const VisualizerSpectrumConfig& /*config*/) {}
-
-    /// @brief Called after on_spectrum_bins() with the same bins
-    /// @deprecated Override on_spectrum_bins(); removed in v0.11.0.
-    [[deprecated("override on_spectrum_bins(); removed in v0.11.0")]] virtual void on_spectrum(
-        int64_t /*client_timestamp*/, const std::vector<uint16_t>& /*bins*/) {}
 
     /// @brief Called on energy onset (transient) events, independent of musical timing
     /// @param strength Onset strength 0-255 for scaling flash intensity
@@ -123,11 +98,6 @@ public:
     /// before it fired is folded into that later one (see docs/integration-guide.md
     /// "VisualizerRoleListener")
     virtual void on_visualizer_stream_started(const VisualizerStream& /*stream*/) {}
-
-    /// @brief Called after on_visualizer_stream_started() with the stream as admitted
-    /// @deprecated Override on_visualizer_stream_started(); removed in v0.11.0.
-    [[deprecated("override on_visualizer_stream_started(); removed in v0.11.0")]] virtual void
-    on_visualizer_stream_start(const ServerVisualizerStreamObject& /*stream*/) {}
 
     /// @brief Called when a visualizer stream ends
     ///

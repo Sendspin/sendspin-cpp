@@ -124,9 +124,6 @@ constexpr uint16_t NETWORK_PROVIDER_TEST_PORT = 19086;
 constexpr uint16_t INBOUND_OFF_TEST_PORT = 19106;
 constexpr uint16_t HELLO_CAP_ROLLBACK_TEST_PORT = 19107;
 constexpr uint16_t VISUALIZER_UPDATE_TEST_PORT = 19108;
-constexpr uint16_t SPECTRUM_VIEW_FORM_TEST_PORT = 19109;
-constexpr uint16_t SPECTRUM_DEPRECATED_FORM_TEST_PORT = 19111;
-constexpr uint16_t SPECTRUM_BOTH_FORMS_TEST_PORT = 19112;
 constexpr uint16_t VISUALIZER_NOTICE_TEST_PORT = 19113;
 constexpr uint16_t VISUALIZER_HELD_STOP_TEST_PORT = 19114;
 constexpr uint16_t VISUALIZER_ORDER_END_TEST_PORT = 19115;
@@ -242,12 +239,6 @@ public:
     void on_track_metadata(const TrackMetadata& /*metadata*/) override {
         ADD_FAILURE() << "on_track_metadata() fired on a listener the consumer already released";
     }
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    void on_metadata(const ServerMetadataStateObject& /*metadata*/) override {
-        ADD_FAILURE() << "on_metadata() fired on a listener the consumer already released";
-    }
-#pragma GCC diagnostic pop
     void on_metadata_clear() override {
         ADD_FAILURE() << "on_metadata_clear() fired on a listener the consumer already released";
     }
@@ -295,14 +286,6 @@ TEST(ClientLifecycle, RestartYieldsALiveClient) {
         EXPECT_FALSE(client.group_state().playback_state.has_value());
         EXPECT_FALSE(client.group_state().group_id.has_value());
         EXPECT_FALSE(client.group_state().group_name.has_value());
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-        EXPECT_FALSE(client.get_server_information().has_value());
-        const GroupUpdateObject& deprecated_group = client.get_group_state();
-        EXPECT_FALSE(deprecated_group.playback_state.has_value());
-        EXPECT_FALSE(deprecated_group.group_id.has_value());
-        EXPECT_FALSE(deprecated_group.group_name.has_value());
-#pragma GCC diagnostic pop
         // The peer received its goodbye and the close, in that order.
         wait_until([&] { return server->closed(); });
         EXPECT_EQ(server->goodbye_reason().value_or(""), "shutdown");
@@ -1073,100 +1056,6 @@ TEST_F(VisualizerDelivery, AnUpdatingStreamStartKeepsTheHeldAndListedFrames) {
     });
     EXPECT_EQ(this->listener.delivered(4), 0U);
     EXPECT_EQ(this->listener.delivered(5), 0U);
-}
-
-/// Logs each spectrum callback a frame reaches, as its form ("view" or "deprecated") and bins,
-/// in the order they fire. Written on the drain thread, read on the test thread.
-class SpectrumFormLog : public VisualizerRoleListener {
-public:
-    std::vector<std::pair<std::string, std::vector<uint16_t>>> calls() const {
-        std::lock_guard<std::mutex> lock(this->mutex_);
-        return this->calls_;
-    }
-
-protected:
-    void log(const char* form, const uint16_t* bins, size_t count) {
-        std::lock_guard<std::mutex> lock(this->mutex_);
-        this->calls_.emplace_back(form, std::vector<uint16_t>(bins, bins + count));
-    }
-
-private:
-    mutable std::mutex mutex_;
-    std::vector<std::pair<std::string, std::vector<uint16_t>>> calls_;
-};
-
-class ViewSpectrumForm : public SpectrumFormLog {
-public:
-    void on_spectrum_bins(int64_t /*client_timestamp*/, std::span<const uint16_t> bins,
-                          const VisualizerSpectrumConfig& /*config*/) override {
-        this->log("view", bins.data(), bins.size());
-    }
-};
-
-class DeprecatedSpectrumForm : public SpectrumFormLog {
-public:
-    void on_spectrum(int64_t /*client_timestamp*/, const std::vector<uint16_t>& bins) override {
-        this->log("deprecated", bins.data(), bins.size());
-    }
-};
-
-class BothSpectrumForms : public SpectrumFormLog {
-public:
-    void on_spectrum_bins(int64_t /*client_timestamp*/, std::span<const uint16_t> bins,
-                          const VisualizerSpectrumConfig& /*config*/) override {
-        this->log("view", bins.data(), bins.size());
-    }
-    void on_spectrum(int64_t /*client_timestamp*/, const std::vector<uint16_t>& bins) override {
-        this->log("deprecated", bins.data(), bins.size());
-    }
-};
-
-// Until the deprecated on_spectrum() is removed, each spectrum frame reaches on_spectrum_bins()
-// and then on_spectrum() with the same bins, so a listener overriding one form hears every frame
-// and one overriding both hears both, the view form first. The stream serves two of the four
-// bins requested, so the bins each form hears are the frame's own count, not the request's.
-TEST(ClientLifecycle, SpectrumFramesReachBothListenerForms) {
-    ViewSpectrumForm view_only;
-    DeprecatedSpectrumForm deprecated_only;
-    BothSpectrumForms both;
-    struct Row {
-        const char* name;
-        SpectrumFormLog& listener;
-        uint16_t port;
-        std::vector<std::string> forms;
-    };
-    const Row rows[] = {
-        {"only the view form", view_only, SPECTRUM_VIEW_FORM_TEST_PORT, {"view"}},
-        {"only the deprecated form", deprecated_only, SPECTRUM_DEPRECATED_FORM_TEST_PORT,
-         {"deprecated"}},
-        {"both, the view form first", both, SPECTRUM_BOTH_FORMS_TEST_PORT,
-         {"view", "deprecated"}},
-    };
-    for (const Row& row : rows) {
-        SCOPED_TRACE(row.name);
-        auto config = make_config(row.port);
-        config.time_burst_interval_ms = 100;  // Sync promptly: the drain thread needs client time
-        PairedClientBundle bundle(std::move(config));
-        SendspinClient& client = bundle.client();
-        client.add_visualizer(make_spectrum_visualizer_config()).set_listener(&row.listener);
-        FakeEncryptedServerOptions options;
-        options.answer_time = true;
-        ASSERT_TRUE(bundle.start());
-        auto server = connect_paired_server(bundle.peer, row.port, options);
-        pump_until_synced(client);
-        ASSERT_TRUE(server->send_app_json(stream_start_spectrum_json(2)));
-
-        send_spectrum_until(client, *server,
-                            [&] { return row.listener.calls().size() >= row.forms.size(); });
-        client.stop();
-
-        const auto calls = row.listener.calls();
-        ASSERT_GE(calls.size(), row.forms.size());
-        for (size_t i = 0; i < row.forms.size(); ++i) {
-            EXPECT_EQ(calls[i].first, row.forms[i]);
-            EXPECT_EQ(calls[i].second, (std::vector<uint16_t>{10, 20}));
-        }
-    }
 }
 
 /// Logs every visualizer callback in the order it fires, from the drain thread and the main loop
@@ -3311,7 +3200,7 @@ const StateRoleAccess STATE_ROLES[] = {
          if (!impl.stream_active) {
              return uint8_t{0};
          }
-         return static_cast<uint8_t>(impl.current_stream_params.sample_rate.value_or(0) / 1000);
+         return static_cast<uint8_t>(impl.stream_info.sample_rate / 1000);
      },
      true, false},
     {"player command",
@@ -3527,7 +3416,7 @@ public:
 // on_stream_start() reads B's sample rate. The test thread plays the protocol task
 // from inside on_volume_changed(), since no public call lands a teardown and a stream/start
 // inside one callback: it calls handle_stream_start(), handle_server_command() and cleanup(),
-// and the listener reads current_stream_params. Control: without the teardown A's START reads
+// and the test reads stream_info. Control: without the teardown A's START reads
 // A's rate.
 TEST(TeardownReorder, AStreamStartTakesOnlyItsOwnStreamParams) {
     struct Row {
@@ -3561,7 +3450,7 @@ TEST(TeardownReorder, AStreamStartTakesOnlyItsOwnStreamParams) {
         client.loop();
 
         EXPECT_EQ(log.calls, row.expected_calls);
-        EXPECT_EQ(impl.current_stream_params.sample_rate.value_or(0), row.expected_rate);
+        EXPECT_EQ(impl.stream_info.sample_rate, row.expected_rate);
     }
 }
 
@@ -3852,139 +3741,6 @@ TEST(ClientLifecycle, AFullTeardownKeepsTheDismissalsOfShownPrompts) {
         EXPECT_EQ(log.opens, row.expected_prompts);
         EXPECT_EQ(log.clears, row.expected_dismissals);
         EXPECT_EQ(log.closes, row.expected_dismissals);
-        client.stop();
-    }
-}
-
-/// Logs each pairing callback with text, in the form "<form> <callback> <content>". Overrides
-/// neither form itself: ViewPairingForms and WithDeprecatedPairingForms add them. Main loop only.
-class PairingFormsLog : public SendspinClientListener {
-public:
-    std::vector<std::string> calls;
-
-protected:
-    void log_view(const std::string& what, std::string_view text) {
-        this->calls.push_back("view " + what + " " + std::string(text));
-    }
-    void log_deprecated(const std::string& what, const std::string& text) {
-        this->calls.push_back("deprecated " + what + " " + text);
-    }
-};
-
-/// Overrides the view form of each pairing callback with text.
-class ViewPairingForms : public PairingFormsLog {
-public:
-    void on_pairing_attempt(std::string_view server_id) override {
-        this->log_view("attempt", server_id);
-    }
-    void on_paired(std::string_view server_id) override {
-        this->log_view("paired", server_id);
-    }
-    void on_pairing_aborted(std::string_view server_id, SendspinPairAbortReason reason) override {
-        this->log_view("aborted " + std::to_string(static_cast<int>(reason)), server_id);
-    }
-    void on_pairing_code(std::string_view code, SendspinPairingCodeFormat format) override {
-        this->log_view("code " + std::to_string(static_cast<int>(format)), code);
-    }
-};
-
-/// Adds the deprecated form of each pairing callback with text to `Base`.
-template <typename Base>
-class WithDeprecatedPairingForms : public Base {
-public:
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    void on_pairing_started(const std::string& server_id) override {
-        this->log_deprecated("attempt", server_id);
-    }
-    void on_pairing_succeeded(const std::string& server_id) override {
-        this->log_deprecated("paired", server_id);
-    }
-    void on_pairing_failed(const std::string& server_id, SendspinPairAbortReason reason) override {
-        this->log_deprecated("aborted " + std::to_string(static_cast<int>(reason)), server_id);
-    }
-    void on_display_pairing_code(const std::string& code,
-                                 SendspinPairingCodeFormat format) override {
-        this->log_deprecated("code " + std::to_string(static_cast<int>(format)), code);
-    }
-#pragma GCC diagnostic pop
-};
-
-using DeprecatedPairingForms = WithDeprecatedPairingForms<PairingFormsLog>;
-using BothPairingForms = WithDeprecatedPairingForms<ViewPairingForms>;
-
-// Each pairing callback with text, every abort reason and a code in each format, reaches a
-// listener in the forms it overrides: only the view form, only the deprecated std::string form,
-// or both, the view form first with the same content. The test thread plays the protocol task,
-// queueing the notes as its handlers do (note_pairing_started(), note_pairing_succeeded(),
-// note_pairing_failed(), note_display_pairing_code()).
-TEST(ClientLifecycle, PairingCallbacksReachBothForms) {
-    const std::string server_id = "c2VuZHNwaW4tcGFpcmluZy1jYWxsYmFjay1mb3Jtcw0";
-    const std::string token = "SP:14DQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-    ASSERT_EQ(server_id.size(), 43U);
-    ASSERT_EQ(token.size(), 43U);
-    const SendspinPairAbortReason reasons[] = {
-        SendspinPairAbortReason::ATTEMPT_TIMEOUT,
-        SendspinPairAbortReason::CONCURRENT_ATTEMPT,
-        SendspinPairAbortReason::METHOD_NOT_SUPPORTED,
-        SendspinPairAbortReason::PAIRING_CODE_MISMATCH,
-        SendspinPairAbortReason::USER_CANCELLED,
-        SendspinPairAbortReason::UNKNOWN,
-    };
-
-    // Each callback's description and content, in the order the notes are queued.
-    std::vector<std::string> delivered = {"attempt " + server_id, "paired " + server_id};
-    for (SendspinPairAbortReason reason : reasons) {
-        delivered.push_back("aborted " + std::to_string(static_cast<int>(reason)) + " " +
-                            server_id);
-    }
-    const auto code_call = [](SendspinPairingCodeFormat format, const std::string& code) {
-        return "code " + std::to_string(static_cast<int>(format)) + " " + code;
-    };
-    delivered.push_back(code_call(SendspinPairingCodeFormat::QR_CODE, token));
-    delivered.push_back(code_call(SendspinPairingCodeFormat::DIGITS, "042735"));
-    const auto in_form = [&delivered](std::initializer_list<const char*> forms) {
-        std::vector<std::string> calls;
-        for (const std::string& call : delivered) {
-            for (const char* form : forms) {
-                calls.push_back(std::string(form) + " " + call);
-            }
-        }
-        return calls;
-    };
-
-    ViewPairingForms view_only;
-    DeprecatedPairingForms deprecated_only;
-    BothPairingForms both;
-    struct Row {
-        const char* name;
-        PairingFormsLog& log;
-        std::vector<std::string> expected;
-    };
-    const Row rows[] = {
-        {"only the view forms", view_only, in_form({"view"})},
-        {"only the deprecated forms", deprecated_only, in_form({"deprecated"})},
-        {"both, the view form first", both, in_form({"view", "deprecated"})},
-    };
-    for (const Row& row : rows) {
-        SCOPED_TRACE(row.name);
-        TestNetworkProvider network;
-        SendspinClient client(make_config(0));
-        client.set_network_provider(&network);
-        client.set_listener(&row.log);
-        ASSERT_TRUE(client.start());
-        client.protocol_task_->stop();
-
-        client.note_pairing_started(server_id);
-        client.note_pairing_succeeded(server_id);
-        for (SendspinPairAbortReason reason : reasons) {
-            client.note_pairing_failed(server_id, reason);
-        }
-        client.note_display_pairing_code(token, SendspinPairingCodeFormat::QR_CODE);
-        client.note_display_pairing_code("042735", SendspinPairingCodeFormat::DIGITS);
-        client.loop();
-
-        EXPECT_EQ(row.log.calls, row.expected);
         client.stop();
     }
 }

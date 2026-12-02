@@ -22,7 +22,6 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <string>
 #include <string_view>
 
 namespace sendspin {
@@ -58,37 +57,13 @@ struct TrackMetadata {
     std::optional<MetadataProgressObject> progress{};
 };
 
-/// @brief TrackMetadata with each text field copied into a std::string
-/// @deprecated Use TrackMetadata, handed to MetadataRoleListener::on_track_metadata(); removed in
-/// v0.11.0.
-struct [[deprecated(
-    "use TrackMetadata and on_track_metadata(); removed in v0.11.0")]] ServerMetadataStateObject {
-    int64_t timestamp{};
-    std::optional<std::string> title;
-    std::optional<std::string> artist;
-    std::optional<std::string> album_artist;
-    std::optional<std::string> album;
-    std::optional<std::string> artwork_url;
-    std::optional<uint16_t> year;
-    std::optional<uint16_t> track;
-    std::optional<MetadataProgressObject> progress;
-};
-
 /// @brief Listener for metadata role events. All methods fire on the main loop thread.
 class MetadataRoleListener {
 public:
     virtual ~MetadataRoleListener() = default;
 
     /// @brief Called when the server's metadata state is applied
-    ///
-    /// The library calls this and then the deprecated on_metadata() for each state: override one
-    /// of them. A listener overriding both gets both, this one first.
     virtual void on_track_metadata(const TrackMetadata& /*metadata*/) {}
-
-    /// @brief Called after on_track_metadata() with the same state
-    /// @deprecated Override on_track_metadata(); removed in v0.11.0.
-    [[deprecated("override on_track_metadata(); removed in v0.11.0")]] virtual void on_metadata(
-        const ServerMetadataStateObject& /*metadata*/) {}
 
     /// @brief Called when the cached metadata is dropped: the connection to the server was lost,
     /// or a server/activate took the metadata role out of the session's active roles

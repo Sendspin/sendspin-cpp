@@ -447,20 +447,13 @@ TEST(VisualizerHandleBinary, FitsSpectrumAndBeatFramesToTheStreamTheyArriveIn) {
     }
 }
 
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-/// Logs the stream callbacks in the order they fire, each start with its rate_max and form
-/// ("started" for on_visualizer_stream_started(), "start" for the deprecated
-/// on_visualizer_stream_start()), and keeps the latest stream each form reported.
+/// Logs the stream callbacks in the order they fire, each start as "started <rate_max>", and
+/// keeps the latest stream reported.
 class StreamEventLog : public VisualizerRoleListener {
 public:
     void on_visualizer_stream_started(const VisualizerStream& stream) override {
         this->started = stream;
         this->calls.push_back("started " + std::to_string(stream.rate_max));
-    }
-    void on_visualizer_stream_start(const ServerVisualizerStreamObject& stream) override {
-        this->last = stream;
-        this->calls.push_back("start " + std::to_string(stream.rate_max));
     }
     void on_visualizer_stream_end() override {
         this->calls.push_back("end");
@@ -470,9 +463,7 @@ public:
     }
     std::vector<std::string> calls;
     VisualizerStream started;
-    ServerVisualizerStreamObject last;
 };
-#pragma GCC diagnostic pop
 
 /// Hands every visualizer stream event `impl` has queued to the main loop, as the ring drain in
 /// SendspinClient::drain_inbox() does once each event's stamp is current, without the role drain
@@ -512,10 +503,9 @@ VisualizerStreamPayload loudness_stream(uint16_t rate_max) {
 
 // roles/visualizer/v1.md "Server -> Client: stream/start visualizer object": a stream/start starts
 // a stream or updates the running one, and on_visualizer_stream_started() hears both, each with
-// its own stream, followed by the deprecated on_visualizer_stream_start(). A start whose notice a
-// later start overwrote before it fired is folded into that later one: it reports nothing, since
-// the later notice describes a newer configuration.
-TEST(VisualizerStreamEvents, AStartFiresStartedThenTheDeprecatedStartUnlessALaterOneSupersedesIt) {
+// its own stream. A start whose notice a later start overwrote before it fired is folded into that
+// later one: it reports nothing, since the later notice describes a newer configuration.
+TEST(VisualizerStreamEvents, AStartFiresStartedUnlessALaterOneSupersedesIt) {
     enum class Step : uint8_t { START_10, START_20, END, FIRE };
     struct Row {
         const char* name;
@@ -524,20 +514,17 @@ TEST(VisualizerStreamEvents, AStartFiresStartedThenTheDeprecatedStartUnlessALate
         std::vector<std::string> calls;
     };
     const Row rows[] = {
-        {"Control: a start with no stream running", false, {Step::START_10},
-         {"started 10", "start 10"}},
-        {"a start updating the running stream", true, {Step::START_20},
-         {"started 20", "start 20"}},
+        {"Control: a start with no stream running", false, {Step::START_10}, {"started 10"}},
+        {"a start updating the running stream", true, {Step::START_20}, {"started 20"}},
         {"a start, then one updating it, taken together", false, {Step::START_10, Step::START_20},
-         {"started 20", "start 20"}},
+         {"started 20"}},
         {"Control: a start fired before the one updating it",
          false,
          {Step::START_10, Step::FIRE, Step::START_20},
-         {"started 10", "start 10", "started 20", "start 20"}},
-        {"a start after an end", true, {Step::END, Step::START_20},
-         {"end", "started 20", "start 20"}},
+         {"started 10", "started 20"}},
+        {"a start after an end", true, {Step::END, Step::START_20}, {"end", "started 20"}},
         {"a start superseded across an end", false, {Step::START_10, Step::END, Step::START_20},
-         {"end", "started 20", "start 20"}},
+         {"end", "started 20"}},
     };
     for (const Row& row : rows) {
         SCOPED_TRACE(row.name);
@@ -572,7 +559,7 @@ TEST(VisualizerStreamEvents, AHeldEventATeardownOvertookFiresNothing) {
         std::vector<std::string> calls;
     };
     const Row rows[] = {
-        {"Control: a held start", false, false, {"started 10", "start 10"}},
+        {"Control: a held start", false, false, {"started 10"}},
         {"a held start a teardown overtook", false, true, {}},
         {"Control: a held clear", true, false, {"clear"}},
         {"a held clear a teardown overtook", true, true, {}},
@@ -600,9 +587,7 @@ TEST(VisualizerStreamEvents, AHeldEventATeardownOvertookFiresNothing) {
 // roles/visualizer/v1.md "Server -> Client: stream/start visualizer object" makes the types a
 // subset of the requested ones and the spectrum the requested one, n_disp_bins aside. Each start
 // reports the stream it admitted, whether it starts the stream or updates it: the types kept,
-// tracks_downbeats with beat, and rate_max; the deprecated form lists the types once each, in
-// enumerator order, with the spectrum as requested but for the served bin count, and a later
-// stream replaces every field.
+// tracks_downbeats with beat, and rate_max, and a later stream replaces every field.
 TEST(VisualizerStreamEvents, EachStartReportsTheStreamItAdmitted) {
     const VisualizerSpectrumConfig requested{
         .n_disp_bins = 16, .scale = VisualizerSpectrumScale::LOG, .f_min = 30, .f_max = 12000};
@@ -629,16 +614,6 @@ TEST(VisualizerStreamEvents, EachStartReportsTheStreamItAdmitted) {
     expected.tracks_downbeats = true;
     expected.rate_max = 24;
     EXPECT_EQ(listener.started, expected);
-    const auto& heard = listener.last;
-    EXPECT_EQ(heard.types, (std::vector{VisualizerDataType::BEAT, VisualizerDataType::SPECTRUM,
-                                        VisualizerDataType::PEAK}));
-    EXPECT_EQ(heard.rate_max, 24);
-    EXPECT_TRUE(heard.tracks_downbeats);
-    ASSERT_TRUE(heard.spectrum.has_value());
-    EXPECT_EQ(heard.spectrum->n_disp_bins, 12);
-    EXPECT_EQ(heard.spectrum->scale, VisualizerSpectrumScale::LOG);
-    EXPECT_EQ(heard.spectrum->f_min, 30);
-    EXPECT_EQ(heard.spectrum->f_max, 12000);
 
     // An update that keeps loudness alone, served with downbeats it has no beat for.
     impl->handle_stream_start({.types = {VisualizerDataType::LOUDNESS}, .tracks_downbeats = true});
@@ -646,12 +621,7 @@ TEST(VisualizerStreamEvents, EachStartReportsTheStreamItAdmitted) {
     expected = VisualizerStream{};
     expected.loudness = true;
     EXPECT_EQ(listener.started, expected);
-    EXPECT_EQ(heard.types, std::vector{VisualizerDataType::LOUDNESS});
-    EXPECT_EQ(heard.rate_max, 0);
-    EXPECT_FALSE(heard.tracks_downbeats);
-    EXPECT_FALSE(heard.spectrum.has_value());
-    EXPECT_EQ(listener.calls,
-              (std::vector<std::string>{"started 24", "start 24", "started 0", "start 0"}));
+    EXPECT_EQ(listener.calls, (std::vector<std::string>{"started 24", "started 0"}));
 }
 
 // The drain thread holds a frame until the main loop has fired every stream event queued before the
@@ -973,6 +943,16 @@ TEST(VisualizerSpectrumWiring, OnlyRequestedTypesAndAMatchingSpectrumAreAdmitted
                 return SENDSPIN_BINARY_VISUALIZER_LOUDNESS;
         }
     };
+    const auto reported = [](const VisualizerStream& stream, VisualizerDataType type) {
+        switch (type) {
+            case VisualizerDataType::SPECTRUM:
+                return static_cast<bool>(stream.spectrum);
+            case VisualizerDataType::BEAT:
+                return static_cast<bool>(stream.beat);
+            default:
+                return static_cast<bool>(stream.loudness);
+        }
+    };
 
     // A timestamp, then five bins, one more than requested.
     std::vector<uint8_t> data;
@@ -1005,13 +985,8 @@ TEST(VisualizerSpectrumWiring, OnlyRequestedTypesAndAMatchingSpectrumAreAdmitted
 
         // The stream the main loop reports is the admitted one.
         dispatch_stream_events(*impl);
-        ASSERT_EQ(listener.calls.size(), 2U);
-        const auto& heard = listener.last;
-        EXPECT_EQ(std::find(heard.types.begin(), heard.types.end(), row.handed) !=
-                      heard.types.end(),
-                  row.expected_admitted);
-        EXPECT_EQ(heard.spectrum.has_value(), row.expected_bins != 0);
-        EXPECT_EQ(heard.tracks_downbeats, row.expected_downbeats);
+        ASSERT_EQ(listener.calls.size(), 1U);
+        EXPECT_EQ(reported(listener.started, row.handed), row.expected_admitted);
         EXPECT_EQ(listener.started.spectrum, row.expected_bins != 0);
         EXPECT_EQ(listener.started.tracks_downbeats, row.expected_downbeats);
     }
