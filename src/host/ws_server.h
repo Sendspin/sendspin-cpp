@@ -72,8 +72,8 @@ public:
     void stop();
 
     /// @brief No-op on host builds. On ESP the protocol task drives the pending-upgrade reap
-    /// through this; here IXWebSocket delivers Open events and times out stalled handshakes on
-    /// its own threads (bounded by WS_HANDSHAKE_TIMEOUT_SECS, pinned in start()). Kept as an
+    /// through this; here each socket's own IXWebSocket thread reads its upgrade request under
+    /// WS_HANDSHAKE_TIMEOUT_SECS and closes a stalled one (OriginCheckingServer). Kept as an
     /// instance method for symmetry with the ESP build.
     /// @return UINT32_MAX: no deadline of the server's own.
     // cppcheck-suppress functionStatic

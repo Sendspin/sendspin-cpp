@@ -58,7 +58,7 @@ constexpr int64_t seconds_to_us(double s) {
 /// Reaps peers that connect and then stall before becoming operational, and outbound attempts that
 /// stall without failing (a listener that never answers the upgrade). Sockets that never upgrade
 /// are closed in the platform layer before the manager sees them (ESP ws_server tick() at
-/// WS_UPGRADE_TIMEOUT_US; host IXWebSocket's 3 s handshake timeout).
+/// WS_UPGRADE_TIMEOUT_US; host ws_server's 3 s upgrade-request deadline).
 static constexpr double NURSERY_ESTABLISH_TIMEOUT_S = 30.0;
 
 /// @brief Timeout in microseconds (derived from NURSERY_ESTABLISH_TIMEOUT_S).

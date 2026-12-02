@@ -844,7 +844,7 @@ Restarting is `start()` again; start, stop, and start again can be repeated inde
 
 `stop()` may block, but the wait is bounded. It includes:
 
-- The transports' own close. The host server joins every accepted connection thread; a WebSocket peer completes its close handshake within about 300 ms, but a raw socket that connected and never completed the upgrade holds the join for the full 3 s handshake timeout. The ESP server waits for the httpd task to exit, which polls at 100 ms and first finishes any queued send, which can take up to httpd's send timeout for a peer that has stopped reading.
+- The transports' own close. The host server joins every accepted connection thread; a WebSocket peer completes its close handshake within about 300 ms, but a raw socket that connected and never completed its upgrade request holds the join for the full 3 s request deadline. The ESP server waits for the httpd task to exit, which polls at 100 ms and first finishes any queued send, which can take up to httpd's send timeout for a peer that has stopped reading.
 - An open outbound `connect_to()` connection's transport stop, which is synchronous (`esp_websocket_client_stop()` / `ix::WebSocket::stop()`): on ESP up to the websocket task's one-second read poll, and usually at once after the goodbye, since the peer closes on it.
 - A listener callback already running on a role thread: the join cannot interrupt it. `on_audio_output()` is bounded by its `timeout_ms`; `on_image_decode()` has no bound.
 

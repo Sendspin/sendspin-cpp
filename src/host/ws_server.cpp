@@ -31,6 +31,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
@@ -79,9 +80,7 @@ private:
     /// IXWebSocket's own handshake does, leaving any body unread.
     /// @return The request, or nullptr when it is malformed or not complete by the deadline.
     static ix::HttpRequestPtr read_upgrade_request(std::unique_ptr<ix::Socket>& socket) {
-        std::atomic<bool> cancel{false};
-        const ix::CancellationRequest deadline =
-            ix::makeCancellationRequestWithTimeout(WS_HANDSHAKE_TIMEOUT_SECS, cancel);
+        const ix::CancellationRequest deadline = deadline_after(WS_HANDSHAKE_TIMEOUT_SECS);
         const auto [line_read, line] = socket->readLine(deadline);
         if (!line_read) {
             return nullptr;
@@ -98,11 +97,17 @@ private:
     /// caller drops it.
     static void send_refusal(std::unique_ptr<ix::Socket>& socket, const char* status) {
         // Bounded like IXWebSocket's own handshake error response (WebSocketHandshake).
-        std::atomic<bool> cancel{false};
-        const ix::CancellationRequest give_up = ix::makeCancellationRequestWithTimeout(1, cancel);
         socket->writeBytes(std::string("HTTP/1.1 ") + status +
                                "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                           give_up);
+                           deadline_after(1));
+    }
+
+    /// @brief A cancellation that fires @p secs from now on platform_time_us()'s monotonic
+    /// clock, so a wall-clock step cannot stretch or cut short the deadline (IXWebSocket's own
+    /// makeCancellationRequestWithTimeout() measures system_clock).
+    static ix::CancellationRequest deadline_after(int secs) {
+        const int64_t deadline_us = platform_time_us() + static_cast<int64_t>(secs) * 1000000;
+        return [deadline_us] { return platform_time_us() >= deadline_us; };
     }
 };
 

@@ -312,8 +312,8 @@ TEST(ConnectionLifecycle, JunkProbeDoesNotBlockRealServer) {
     EXPECT_EQ(info->name, FAKE_SERVER_HELLO_NAME);
 
     // The probes never complete a WebSocket handshake, so the transport layer closes them without
-    // them ever reaching the manager (host: IXWebSocket's 3 s server-side handshake timeout; on
-    // ESP the ws_server tick would reap them at 5 s).
+    // them ever reaching the manager (host: ws_server's 3 s upgrade-request deadline; on ESP the
+    // ws_server tick would reap them at 5 s).
     pump_until(client, [&] {
         for (size_t i = 0; i < HELD_PROBES; ++i) {
             if (!socket_closed(probe_fds[i])) {
