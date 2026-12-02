@@ -191,7 +191,7 @@ source.write_audio(pcm_bytes, len, capture_time_us);
 
 It never waits or allocates. It refuses audio while the stream is closed, a write that is not a whole number of frames, a write longer than the capture buffer takes at once (see `capture_buffer_ms` in [SourceRoleConfig](#sourceroleconfig)), and a write that finds the capture buffer full; after a stall the stream resumes from live capture rather than sending the stale backlog. Start capturing in `on_streaming_started()` and stop in `on_streaming_stopped()` (see [SourceRoleListener](#sourcerolelistener)); the client holds high-performance networking (`on_request_high_performance()`) between the two, as it does during playback. Stop calling `write_audio()` before destroying the client.
 
-A role configured with `line_sense` reports the capture input's signal state from the main loop thread, which goes to the server in `client/state`:
+The role reports the capture input's signal state in every `client/state`, as roles/source/v1.md requires. It is `ABSENT` until set, so a source that detects nothing never hints a start; set it from the main loop thread:
 
 ```cpp
 source.set_signal(SourceSignal::PRESENT);  // or ABSENT
@@ -199,7 +199,7 @@ source.set_signal(SourceSignal::PRESENT);  // or ABSENT
 
 Detecting the signal is up to the application (a jack-detect pin, a link state, or a level meter on the input); call `set_signal()` on each change. The server decides what to do with it (roles/source/v1.md "Default streaming behavior").
 
-`examples/source_client/` is a working reference: it captures the default PortAudio input device and feeds `write_audio()` from the capture callback with each buffer's capture time on the client's clock. With `-s` it also reports line sense from the input's level.
+`examples/source_client/` is a working reference: it captures the default PortAudio input device and feeds `write_audio()` from the capture callback with each buffer's capture time on the client's clock. With `-s` it also reports the signal from the input's level.
 
 ### Application-Specific Roles
 
@@ -1226,7 +1226,7 @@ int64_t client_ts = client.get_client_time(server_timestamp);
 
 ## Deprecated API
 
-The view forms hand the metadata, group, pairing and server text over as `std::string_view` into storage the library keeps, and the pairing token as a `std::array`; the deprecated forms copy it into `std::string`. The visualizer's spectrum bins come as a `std::span` rather than a `std::vector`, and its stream start as a `VisualizerStream` rather than the stream object. The player's PCM comes as a `std::span` beside the `AudioFormat` of exactly those bytes, rather than with the format of the latest `stream/start` the main loop reported. The persistence provider takes its key as a `std::string_view` and its bytes as a `std::span`, reading into a buffer the library sizes for the key. The deprecated forms are deprecated in v0.10.0 and removed in v0.11.0. Using a deprecated type or calling a deprecated getter draws a `-Wdeprecated-declarations` warning, but overriding a deprecated callback does not: the metadata and group callbacks and `on_visualizer_stream_start()` warn only because their parameter types are deprecated, while the four pairing callbacks (`on_pairing_started()`, `on_pairing_succeeded()`, `on_pairing_failed()`, `on_display_pairing_code()`), `on_spectrum()`, `on_audio_write()`, `load_blob()` and `save_blob()` take none, so search for those names. Mark every override `override`, so that a callback removed in v0.11.0 fails to compile rather than silently going uncalled.
+The view forms hand the metadata, group, pairing and server text over as `std::string_view` into storage the library keeps, and the pairing token as a `std::array`; the deprecated forms copy it into `std::string`. The visualizer's spectrum bins come as a `std::span` rather than a `std::vector`, and its stream start as a `VisualizerStream` rather than the stream object. The player's PCM comes as a `std::span` beside the `AudioFormat` of exactly those bytes, rather than with the format of the latest `stream/start` the main loop reported. The persistence provider takes its key as a `std::string_view` and its bytes as a `std::span`, reading into a buffer the library sizes for the key. The deprecated forms are deprecated in v0.10.0 and removed in v0.11.0, except `SourceRoleConfig::line_sense`, deprecated in v0.11.0 and removed in v0.12.0. Using a deprecated type or calling a deprecated getter draws a `-Wdeprecated-declarations` warning, but overriding a deprecated callback does not: the metadata and group callbacks and `on_visualizer_stream_start()` warn only because their parameter types are deprecated, while the four pairing callbacks (`on_pairing_started()`, `on_pairing_succeeded()`, `on_pairing_failed()`, `on_display_pairing_code()`), `on_spectrum()`, `on_audio_write()`, `load_blob()` and `save_blob()` take none, so search for those names. Mark every override `override`, so that a callback removed in v0.11.0 fails to compile rather than silently going uncalled.
 
 | Deprecated | Replacement |
 |---|---|
@@ -1253,6 +1253,7 @@ The view forms hand the metadata, group, pairing and server text over as `std::s
 | `SendspinPersistenceProvider::save_blob()` | `SendspinPersistenceProvider::write_blob()` |
 | `persistence_keys::record_slot_key()` | `persistence_keys::RecordSlotKey(slot).view()` |
 | `SendspinClientConfig::time_burst_response_timeout_ms`, `SendspinClientConfig::DEFAULT_BURST_TIMEOUT_MS` | None: delete the assignment; each message's wait follows from `time_burst_interval_ms` |
+| `SourceRoleConfig::line_sense` | None: delete the assignment; every source reports its signal through `SourceRole::set_signal()` |
 
 The text fields and arguments keep their meaning; only the text type changes. A view handed to a callback is valid for the duration of the callback, and the views `group_state()` and `server_information()` return until control next returns to `loop()` (from inside a callback: until the callback returns) or until `stop()`: copy what is needed beyond that. A view, like a pairing token's array, is not guaranteed to be NUL-terminated: print it with `%.*s` (its size, then its data) or copy it into a `std::string` before passing it to an API that expects a C string. `server_information()` reads a copy `loop()` refreshes as the server changes, so it is main loop only and can read the previous server, or `nullopt`, for one `loop()` after `is_connected()` turns true: read it on each `loop()` rather than only when `is_connected()` rises; `get_server_information()` reads from any thread, and code off the main loop has no replacement and keeps calling it until the removal. Until the removal the library calls the new callback and then the deprecated one with the same content, so a listener overrides one of the two; one that overrides both gets both, the new one first. The deprecated `on_visualizer_stream_start()` follows each `on_visualizer_stream_started()`, before the frames received after it. The player's write and the persistence provider are the exception, since their return values carry the result: the library calls only `on_audio_output()`, `read_blob()` and `write_blob()`, whose defaults forward to `on_audio_write()`, `load_blob()` and `save_blob()`, so an implementation that overrides both forms gets only the new one. A player listener that overrides neither plays nothing: the deprecated default takes no bytes, and the sync task treats that as an output with no room, retrying the write after a short back-off rather than spinning.
 
@@ -1592,7 +1593,7 @@ Configuration passed to `client.add_source()`. A value that breaks any rule belo
 | `capture_buffer_ms` | `uint32_t` | `500` | More than 0 ms; about the longest network stall the stream rides out without a gap; a longer one resumes from live capture. A single write must fit in just under 5/8 of it. |
 | `opus_bitrate` | `uint32_t` | `128000` | Opus bitrate in bit/s, 500 to 512000; ignored for `PCM` and `FLAC` |
 | `opus_complexity` | `uint8_t` | `2` | Opus encoder complexity, at most 10; ignored for `PCM` and `FLAC` |
-| `line_sense` | `bool` | `false` | Advertise signal sensing; see `SourceRole::set_signal()` |
+| `line_sense` | `bool` | `false` | Deprecated and ignored; every source reports its signal (see `SourceRole::set_signal()`). Removed in v0.12.0. |
 | `buffer_location` | `MemoryLocation` | `PREFER_EXTERNAL` | Placement of the capture buffer, the chunk buffer and a `FLAC` or `OPUS` encoder's chunk scratch (ESP-IDF only) |
 | `priority` | `unsigned` | `3` | FreeRTOS priority for the source task, below the protocol and httpd tasks (ESP-IDF only) |
 | `psram_stack` | `bool` | `false` | Allocate the source task stack in PSRAM (ESP-IDF only) |
@@ -1746,7 +1747,7 @@ These represent commands the server can send to the player. The player advertise
 | `PRESENT` | Audio signal detected on the capture input |
 | `ABSENT` | No audio signal on the capture input |
 
-Reported with `SourceRole::set_signal()`; meaningful only with `SourceRoleConfig::line_sense` set.
+Reported with `SourceRole::set_signal()`, and `ABSENT` until it is first called.
 
 ### LogLevel
 
