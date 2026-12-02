@@ -714,6 +714,11 @@ struct VisualizerRoleConfig {
 // Source config types
 // ============================================================================
 
+// The implicit copy and move members touch the deprecated line_sense; only a consumer's own use of
+// it should warn.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+
 /// @brief Configuration for the source role (audio capture streamed to the server)
 ///
 /// The configured format is the format of every input stream the role opens; write_audio() takes
@@ -822,6 +827,11 @@ struct SourceRoleConfig {
                               ///< for OPUS)
     uint8_t bit_depth{16};    ///< Bits per sample: 16, 24 (3 packed bytes), or 32 (16 for OPUS)
     bool psram_stack{false};  ///< Allocate the source task stack in PSRAM (ESP-IDF only)
+    /// @deprecated Ignored: every source reports its signal (SourceRole::set_signal()). Removed
+    /// in v0.11.0.
+    [[deprecated("ignored; delete the assignment, removed in v0.11.0")]] bool line_sense{false};
 };
+
+#pragma GCC diagnostic pop
 
 }  // namespace sendspin

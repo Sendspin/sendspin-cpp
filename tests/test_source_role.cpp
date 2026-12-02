@@ -501,10 +501,10 @@ TEST(SourceConfigValidation, RejectsUnusableFormats) {
     }
 }
 
-// roles/source/v1.md "client/hello source@v1 support object" and "client/state source object":
-// a usable role advertises itself with an empty support object, an unusable one not at all, and
-// the state object always carries a signal, absent until one is set. The hello and state objects are
-// built without a server, through SourceRole's impl_.
+// messaging.md "client/hello" and roles/source/v1.md "client/state source object": a usable role
+// lists itself in supported_roles, an unusable one not at all, and the state object always carries
+// a signal, absent until one is set. The hello and state objects are built without a server,
+// through SourceRole's impl_.
 TEST(SourceRoleObjects, HelloAndStateFields) {
     SendspinClient client(SendspinClientConfig{});
     SourceRole& source = client.add_source(SourceRoleConfig{});

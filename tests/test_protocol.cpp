@@ -2447,8 +2447,8 @@ TEST(Protocol, Be64HelpersAreBigEndianAndRoundTrip) {
     }
 }
 
-// messaging.md "client/hello" defines no source@v1_support object for a client (the line_sense
-// feature it once had is gone), and forbids sending fields it does not define.
+// messaging.md "client/hello" defines no source@v1_support object for a client, and messaging.md
+// "Forward compatibility" forbids sending fields the spec does not define.
 TEST(Protocol, FormatClientHelloSourceSendsNoSupportObject) {
     ClientHelloMessage msg;
     msg.name = "Line In";
