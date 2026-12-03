@@ -98,6 +98,7 @@ struct TuiState {
     bool paired{false};
     std::string pairing_status;  // brief human-readable pairing event description
     std::string pairing_token;   // formatted Pairing PSK token (SP:...); empty if unavailable
+    bool output_held{false};     // between on_hold_output and on_release_output
 
     // Server selector
     bool server_selector_active{false};

@@ -192,9 +192,9 @@ struct SendspinClientConfig {
     /// @brief Channels through which this device can emit a dynamic pairing code to the operator.
     /// Advertised as `out_channels` on the dynamic_pairing_code descriptor in client/hello
     /// (pairing.md "client/hello pair-method descriptor"). Set this alongside
-    /// `pairing_code_formats` when the application implements the on_pairing_code /
-    /// on_clear_pairing_code callbacks on its SendspinClientListener. Empty leaves
-    /// dynamic_pairing_code unadvertised.
+    /// `pairing_code_formats` when the application implements dynamic-code pairing
+    /// (docs/integration-guide.md "Pairing-code pairing"). Empty leaves dynamic_pairing_code
+    /// unadvertised.
     std::vector<SendspinPairingCodeChannel> pairing_code_out_channels{};
 
     /// @brief Emission formats this device can render a dynamic pairing code in, in the order

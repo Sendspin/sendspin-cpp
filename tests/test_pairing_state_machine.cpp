@@ -152,6 +152,8 @@ enum class PairingEventKind {
     CLEAR_CODE,
     OPEN_WINDOW,
     CLOSE_WINDOW,
+    HOLD_OUTPUT,
+    RELEASE_OUTPUT,
 };
 
 struct PairingEvent {
@@ -185,6 +187,12 @@ public:
     }
     void on_close_pairing_window() override {
         this->events_.push_back({PairingEventKind::CLOSE_WINDOW, {}, {}, {}, {}});
+    }
+    void on_hold_output() override {
+        this->events_.push_back({PairingEventKind::HOLD_OUTPUT, {}, {}, {}, {}});
+    }
+    void on_release_output() override {
+        this->events_.push_back({PairingEventKind::RELEASE_OUTPUT, {}, {}, {}, {}});
     }
 
     [[nodiscard]] int count(PairingEventKind kind) const {
@@ -489,6 +497,13 @@ protected:
         this->client_->loop();
     }
 
+    /// The operator's pairing-window gesture, applied: every code-method attempt waits for one
+    /// (pairing.md "Pairing Window").
+    void make_gesture() {
+        this->client_->confirm_pairing_window();
+        this->pump();
+    }
+
     /// Pumps until `conn`'s time burst has a client/time frame in flight. Unbounded: a burst that
     /// stopped sending hangs here and the suite watchdog names the test. Reads
     /// SendspinConnection::time_frame_tag_ (protected), where the frame in flight shows, since
@@ -634,6 +649,16 @@ protected:
         this->client_->connection_manager_->on_server_activate(this->injected_conn_.get(), message);
     }
 
+    /// Leave `conn` as SendspinConnection::handle_noise_rehandshake() does mid-attempt: the hello
+    /// exchange done, the next activate a first one, and the attempt no longer marked in progress
+    /// though its session and any code it shows are untouched.
+    void leave_as_after_rehandshake(FakeConnection* conn) {
+        conn->set_client_hello_sent(true);
+        conn->set_server_hello_received(true);
+        this->set_awaiting_activate(conn, true);
+        conn->set_pairing_in_progress(false);
+    }
+
     /// Put the injected connection into, or out of, the state
     /// SendspinConnection::handle_noise_rehandshake() leaves it in after a session swap: awaiting
     /// its next server/activate, with the re-proving stamp refreshed. The real call needs a live
@@ -727,13 +752,15 @@ protected:
     // ASSERT_* would (gtest's fatal-assertion `return` only unwinds the helper itself).
     // =========================================================================
 
-    /// Inject a fresh dynamic-pairing-code FakeConnection for `server_id` and drive
+    /// Inject a fresh dynamic-pairing-code FakeConnection for `server_id`, make the gesture that
+    /// admits it (pairing.md "Pairing Window" gates every dynamic attempt), and drive
     /// handle_enter_pairing(): emits client/pair-init(commit_B), but no code is emitted yet
     /// (server/pair-init has not arrived from the "server", so nonce_A is unknown). Returns the
     /// injected connection.
     FakeConnection* enter_dynamic_code_pairing(
         const std::string& server_id,
         SendspinPairingCodeFormat format = SendspinPairingCodeFormat::DIGITS) {
+        this->make_gesture();
         FakeConnection* conn = this->inject_current_connection(
             server_id, SendspinPairMethod::DYNAMIC_PAIRING_CODE, format);
         this->enter_pairing(conn);
@@ -823,16 +850,16 @@ protected:
         this->pump();
     }
 
-    /// Read ConnectionManager::pairing_rounds_since_verified_kc_, the count the dynamic-code
-    /// round limit is measured against (pairing.md "Rounds"), which no public call reports.
-    uint32_t rounds_since_verified_kc() {
-        return this->client_->connection_manager_->pairing_rounds_since_verified_kc_;
+    /// Read ConnectionManager::pairing_window_rounds_, the count the dynamic-code round limit is
+    /// measured against (pairing.md "Rounds"), which no public call reports.
+    uint32_t window_rounds() {
+        return this->client_->connection_manager_->pairing_window_rounds_;
     }
 
     /// Force that same count, so a test can stand one round short of the limit without driving
     /// every round before it. Tests whose subject IS the limit drive the rounds for real.
-    void set_rounds_since_verified_kc(uint32_t rounds) {
-        this->client_->connection_manager_->pairing_rounds_since_verified_kc_ = rounds;
+    void set_window_rounds(uint32_t rounds) {
+        this->client_->connection_manager_->pairing_window_rounds_ = rounds;
     }
 
     /// Begins the next round of a dynamic attempt sitting in AWAIT_SERVER_PAIR_INIT after a
@@ -1019,8 +1046,9 @@ TEST_F(PairingStateMachineTest, DynamicCodeHappyPath) {
     // have NOT fired yet (the code is only derived once server/pair-init supplies nonce_A).
     ASSERT_EQ(conn->sent_text_.size(), 1u);
     EXPECT_EQ(last_frame_type(conn->sent_text_), "client/pair-init");
-    EXPECT_TRUE(this->listener_.fired(PairingEventKind::STARTED));
-    EXPECT_EQ(this->listener_.events_.front().server_id, "server-dyn-1");
+    const int started = this->listener_.first_index_of(PairingEventKind::STARTED);
+    ASSERT_GE(started, 0);
+    EXPECT_EQ(this->listener_.events_[started].server_id, "server-dyn-1");
     EXPECT_FALSE(this->listener_.fired(PairingEventKind::DISPLAY_CODE));
 
     CodeEmissionResult display;
@@ -1162,7 +1190,7 @@ TEST_F(PairingStateMachineTest, DynamicCodeMismatchAsksForAnotherRound) {
     EXPECT_FALSE(this->listener_.fired(PairingEventKind::CLEAR_CODE));
     EXPECT_EQ(this->listener_.count(PairingEventKind::DISPLAY_CODE), emissions_before_retry);
 
-    EXPECT_EQ(this->rounds_since_verified_kc(), 1u);
+    EXPECT_EQ(this->window_rounds(), 1u);
 }
 
 TEST_F(PairingStateMachineTest, RetryRoundRunsTheNextRoundsSid) {
@@ -1191,9 +1219,6 @@ TEST_F(PairingStateMachineTest, RetryRoundRunsTheNextRoundsSid) {
     ASSERT_NO_FATAL_FAILURE(this->verify_wrapped_nonce_opens_commit(conn->sent_text_, server));
     ASSERT_NO_FATAL_FAILURE(this->verify_wrapped_psk_finalize(conn->sent_text_, server));
     EXPECT_FALSE(this->listener_.fired(PairingEventKind::FAILED));
-
-    // The verified server_kc is what the round limit counts back from.
-    EXPECT_EQ(this->rounds_since_verified_kc(), 0u);
 }
 
 TEST_F(PairingStateMachineTest, RetryRoundRejectsAReplayOfTheFirstRoundsSid) {
@@ -1218,7 +1243,7 @@ TEST_F(PairingStateMachineTest, RetryRoundRejectsAReplayOfTheFirstRoundsSid) {
 
     EXPECT_EQ(last_frame_type(conn->sent_text_), "client/pair-retry");
     EXPECT_FALSE(any_frame_of_type(conn->sent_text_, "client/pair-confirm"));
-    EXPECT_EQ(this->rounds_since_verified_kc(), 2u);
+    EXPECT_EQ(this->window_rounds(), 2u);
 }
 
 TEST_F(PairingStateMachineTest, RoundLimitEndsTheAttemptWithPairingCodeMismatch) {
@@ -1239,10 +1264,10 @@ TEST_F(PairingStateMachineTest, RoundLimitEndsTheAttemptWithPairingCodeMismatch)
         this->send_retry_round_pair_init();
     }
 
-    // pairing.md "Rounds" caps a dynamic pairing code at 20 rounds since the last verified
-    // server_kc, so the twentieth failure is the one that ends the attempt.
+    // pairing.md "Rounds" caps a dynamic pairing code at 20 rounds per pairing window, so the
+    // twentieth failure is the one that ends the attempt.
     EXPECT_EQ(round, 20u);
-    EXPECT_EQ(this->rounds_since_verified_kc(), 20u);
+    EXPECT_EQ(this->window_rounds(), 20u);
     EXPECT_EQ(last_pair_abort_reason(conn->sent_text_), "pairing_code_mismatch");
     ASSERT_TRUE(this->listener_.fired(PairingEventKind::FAILED));
     EXPECT_EQ(this->listener_.last_failed_reason(), SendspinPairAbortReason::PAIRING_CODE_MISMATCH);
@@ -1252,93 +1277,30 @@ TEST_F(PairingStateMachineTest, RoundLimitEndsTheAttemptWithPairingCodeMismatch)
         << "pairing_code_mismatch leaves the connection open (pairing.md 'pair/abort')";
 }
 
-TEST_F(PairingStateMachineTest, StandingRoundLimitHoldsTheNextAttemptForAGesture) {
-    // A dynamic attempt is normally ungated. Once the round limit stands, pairing.md "Rounds"
-    // requires a deliberate operator action before another attempt may run, which is the same
-    // gesture the pairing window is opened by.
-    FakeConnection* conn = this->enter_dynamic_code_pairing("server-dyn-gate-control");
-    ASSERT_EQ(last_frame_type(conn->sent_text_), "client/pair-init")
-        << "control: without a standing limit the attempt starts unprompted";
-    ASSERT_FALSE(this->listener_.fired(PairingEventKind::OPEN_WINDOW));
-
-    this->set_rounds_since_verified_kc(20);
-    conn->sent_text_.clear();
-    this->enter_pairing(conn);
-    this->pump();
-
-    // pairing.md "Rounds": while the limit holds an attempt back the client says so with
-    // client/pair-pending, and starts nothing until the gesture admits it.
-    EXPECT_EQ(last_frame_type(conn->sent_text_), "client/pair-pending");
-    EXPECT_FALSE(any_frame_of_type(conn->sent_text_, "client/pair-init"));
-    ASSERT_TRUE(this->listener_.fired(PairingEventKind::OPEN_WINDOW));
-
-    this->client_->confirm_pairing_window();
-    this->pump();
-
-    EXPECT_EQ(this->rounds_since_verified_kc(), 0u)
-        << "the gesture clears the standing limit before what it admits can run";
-    EXPECT_EQ(last_frame_type(conn->sent_text_), "client/pair-init");
-}
-
-TEST_F(PairingStateMachineTest, OnlyAGestureThatReleasesAnAttemptResetsTheRoundCount) {
-    // pairing.md "Rounds": only a gesture that releases held-back attempts resets the count.
-    // Two rounds short of the limit, a gesture before the attempt and one in the round that
-    // reaches the limit each leave the count, so round 2's failure ends the attempt.
-    this->set_rounds_since_verified_kc(18);
-    this->client_->confirm_pairing_window();
-    this->pump();
-    FakeConnection* conn = this->enter_dynamic_code_pairing("server-dyn-gesture-mid-attempt");
-    ASSERT_EQ(last_frame_type(conn->sent_text_), "client/pair-init");
-
+TEST_F(PairingStateMachineTest, RoundLimitExhaustsTheWindowUntilTheNextGesture) {
+    // pairing.md "Rounds", "Pairing Window": the round limit exhausts the window, which stays open
+    // but admits no further attempt; the next gesture opens a fresh window with a fresh count.
+    FakeConnection* conn = this->enter_dynamic_code_pairing("server-dyn-exhausted");
     CodeEmissionResult display;
     ASSERT_NO_FATAL_FAILURE(this->drive_to_code_emitted(conn, /*nonce_a_seed=*/6, display));
+    this->set_window_rounds(20);
     ASSERT_NO_FATAL_FAILURE(this->drive_failed_round(conn, display, /*round=*/1));
-    ASSERT_EQ(last_frame_type(conn->sent_text_), "client/pair-retry");
-
-    this->send_retry_round_pair_init();
-    this->client_->confirm_pairing_window();
-    this->pump();
-    ASSERT_NO_FATAL_FAILURE(this->drive_failed_round(conn, display, /*round=*/2));
-    EXPECT_EQ(last_pair_abort_reason(conn->sent_text_), "pairing_code_mismatch")
-        << "a gesture during the attempt must not buy it rounds past the limit";
-    EXPECT_EQ(this->rounds_since_verified_kc(), 20u);
-
-    // The window those gestures opened is still within its lifetime, yet the limit holds the
-    // next attempt back for a gesture of its own.
-    conn->sent_text_.clear();
-    this->enter_pairing(conn);
-    this->pump();
-    EXPECT_EQ(last_frame_type(conn->sent_text_), "client/pair-pending");
-    EXPECT_FALSE(any_frame_of_type(conn->sent_text_, "client/pair-init"));
-
-    this->client_->confirm_pairing_window();
-    this->pump();
-    EXPECT_EQ(this->rounds_since_verified_kc(), 0u)
-        << "control: the gesture that releases the held-back attempt resets the count";
-    EXPECT_EQ(last_frame_type(conn->sent_text_), "client/pair-init");
-}
-
-TEST_F(PairingStateMachineTest, GestureAtTheLimitWithAnIdleConnectionResetsTheRoundCount) {
-    // An admitted connection whose attempt has ended is not one under way, so a gesture made
-    // before the next activation clears the standing limit and that attempt starts unprompted.
-    FakeConnection* conn = this->enter_dynamic_code_pairing("server-dyn-gesture-idle");
-    CodeEmissionResult display;
-    ASSERT_NO_FATAL_FAILURE(this->drive_to_code_emitted(conn, /*nonce_a_seed=*/7, display));
-    this->set_rounds_since_verified_kc(20);
-    ASSERT_NO_FATAL_FAILURE(this->drive_failed_round(conn, display, /*round=*/1));
-    ASSERT_FALSE(conn->is_pairing_in_progress());
-
-    this->client_->confirm_pairing_window();
-    this->pump();
-    EXPECT_EQ(this->rounds_since_verified_kc(), 0u);
+    ASSERT_EQ(last_pair_abort_reason(conn->sent_text_), "pairing_code_mismatch");
+    EXPECT_GT(this->window_deadline(), 0) << "exhausted, not closed";
+    EXPECT_TRUE(this->client_->is_output_held()) << "an exhausted window still holds output";
 
     conn->sent_text_.clear();
     this->listener_.events_.clear();
     this->enter_pairing(conn);
     this->pump();
+    EXPECT_EQ(last_frame_type(conn->sent_text_), "client/pair-pending");
+    EXPECT_FALSE(any_frame_of_type(conn->sent_text_, "client/pair-init"));
+    EXPECT_TRUE(this->listener_.fired(PairingEventKind::OPEN_WINDOW));
+
+    this->client_->confirm_pairing_window();
+    this->pump();
+    EXPECT_EQ(this->window_rounds(), 0u);
     EXPECT_EQ(last_frame_type(conn->sent_text_), "client/pair-init");
-    EXPECT_FALSE(any_frame_of_type(conn->sent_text_, "client/pair-pending"));
-    EXPECT_FALSE(this->listener_.fired(PairingEventKind::OPEN_WINDOW));
 }
 
 // ============================================================================
@@ -1357,7 +1319,7 @@ TEST_F(PairingStateMachineTest, TrafficContinuesWhileActivitiesDeclarePairing) {
     // Stand at the round limit so the wrong server_kc below ends the attempt instead of asking
     // for another round: the abort, not the retry, is what this test needs to keep traffic
     // flowing across.
-    this->set_rounds_since_verified_kc(20);
+    this->set_window_rounds(20);
 
     // Wrong server_kc: a genuine code mismatch (not concurrent_attempt), so
     // local_abort_pairing keeps the connection open (PairingDropAction::KEEP_OPEN) instead
@@ -1449,6 +1411,7 @@ TEST_F(PairingStateMachineTest, AttemptTimeoutAbortWaitsForThePostRekeyActivate)
 // ============================================================================
 
 TEST_F(PairingStateMachineTest, DynamicCodeAttemptTimeout) {
+    this->make_gesture();
     FakeConnection* conn =
         this->inject_current_connection("server-dyn-3", SendspinPairMethod::DYNAMIC_PAIRING_CODE);
     this->enter_pairing(conn);
@@ -1657,6 +1620,7 @@ TEST_F(PairingStateMachineTest, DynamicCodeMalformedFrameDuringSessionClosesSile
 
     for (const Row& row : rows) {
         SCOPED_TRACE(row.name);
+        this->make_gesture();
         FakeConnection* conn = this->inject_current_connection(
             "server-dyn-4", SendspinPairMethod::DYNAMIC_PAIRING_CODE);
         ASSERT_FALSE(conn->is_outbound());
@@ -1785,6 +1749,7 @@ TEST_F(PairingStateMachineTest, DynamicCodeMalformedFrameWithNoActiveSessionIsIg
 // produced by an operator simply mistyping the code (that produces a well-formed shared secret
 // that only fails the confirm-tag check exercised by DynamicCodeMismatchAsksForAnotherRound above).
 TEST_F(PairingStateMachineTest, DynamicCodeDeriveFailureOnPairAuthClosesSilently) {
+    this->make_gesture();
     FakeConnection* conn =
         this->inject_current_connection("server-dyn-7", SendspinPairMethod::DYNAMIC_PAIRING_CODE);
     this->enter_pairing(conn);
@@ -1833,33 +1798,40 @@ TEST_F(PairingStateMachineTest, DynamicCodeDeriveFailureOnPairAuthClosesSilently
         << "A code was emitted for this session, so the close must clear it";
 }
 
-// pairing.md "Static Pairing Code Flow" gesture-gates every static attempt on a pairing window;
-// the dynamic flow runs ungated. Without a window the client withholds client/pair-init and
-// reports the wait with client/pair-pending instead.
-TEST_F(PairingStateMachineTest, StaticPairingCodeAttemptIsGestureGated) {
-    this->configure_static_pairing_code("24681357");
+// pairing.md "Pairing Window" gesture-gates every attempt of both code methods. Without a window
+// the client withholds client/pair-init and reports the wait with client/pair-pending instead.
+TEST_F(PairingStateMachineTest, CodePairingAttemptsAreGestureGated) {
+    for (const SendspinPairMethod method :
+         {SendspinPairMethod::STATIC_PAIRING_CODE, SendspinPairMethod::DYNAMIC_PAIRING_CODE}) {
+        SCOPED_TRACE(to_cstr(method));
+        if (method == SendspinPairMethod::STATIC_PAIRING_CODE) {
+            this->configure_static_pairing_code("24681357");
+        } else {
+            this->init_client(/*pairing_code_emission_supported=*/true);
+        }
+        this->listener_.events_.clear();
+        FakeConnection* conn = this->inject_current_connection("server-gated", method);
 
-    FakeConnection* conn = this->inject_current_connection(
-        "server-static-gated", SendspinPairMethod::STATIC_PAIRING_CODE);
+        this->enter_pairing(conn);
+        this->pump();
 
-    this->enter_pairing(conn);
-    this->pump();
+        ASSERT_EQ(conn->sent_text_.size(), 1u);
+        EXPECT_EQ(last_frame_type(conn->sent_text_), "client/pair-pending");
+        EXPECT_EQ(conn->pairing_session().step,
+                  SendspinConnection::PairingStep::AWAIT_PAIRING_WINDOW);
+        EXPECT_TRUE(this->listener_.fired(PairingEventKind::OPEN_WINDOW));
 
-    ASSERT_EQ(conn->sent_text_.size(), 1u);
-    EXPECT_EQ(last_frame_type(conn->sent_text_), "client/pair-pending");
-    EXPECT_EQ(conn->pairing_session().step, SendspinConnection::PairingStep::AWAIT_PAIRING_WINDOW);
-    EXPECT_TRUE(this->listener_.fired(PairingEventKind::OPEN_WINDOW));
+        // client/pair-pending must carry the pairing_index.
+        JsonDocument doc;
+        JsonObject root;
+        ASSERT_TRUE(parse_json(conn->sent_text_.back(), doc, root));
+        EXPECT_EQ(root["payload"]["pairing_index"] | 0u, 1u);
 
-    // client/pair-pending must carry the pairing_index.
-    JsonDocument doc;
-    JsonObject root;
-    ASSERT_TRUE(parse_json(conn->sent_text_.back(), doc, root));
-    EXPECT_EQ(root["payload"]["pairing_index"] | 0u, 1u);
-
-    this->client_->confirm_pairing_window();
-    this->pump();
-    ASSERT_EQ(conn->sent_text_.size(), 2u);
-    EXPECT_EQ(last_frame_type(conn->sent_text_), "client/pair-init");
+        this->client_->confirm_pairing_window();
+        this->pump();
+        ASSERT_EQ(conn->sent_text_.size(), 2u);
+        EXPECT_EQ(last_frame_type(conn->sent_text_), "client/pair-init");
+    }
 }
 
 // A pairing window opened by the operator BEFORE the pairing activate arrives is standing
@@ -1936,6 +1908,7 @@ TEST_F(PairingStateMachineTest, PairingWindowRunsForFiveMinutes) {
 // pairing.md "Entering and leaving pairing": two minutes from the attempt's first message,
 // covering every round it runs.
 TEST_F(PairingStateMachineTest, PairingAttemptRunsForTwoMinutes) {
+    this->make_gesture();
     FakeConnection* conn = this->inject_current_connection(
         "server-attempt-deadline", SendspinPairMethod::DYNAMIC_PAIRING_CODE);
 
@@ -1951,14 +1924,14 @@ TEST_F(PairingStateMachineTest, PairingAttemptRunsForTwoMinutes) {
 }
 
 // ============================================================================
-// pairing.md "Pairing Window": what closes an open window. Starting an attempt does not; a
-// completed pairing, the fifth failed attempt, the drop of the connection the window is bound
-// to and an operator cancellation all do. The lifetime expiry is not among them: it stops the
+// pairing.md "Pairing Window": what closes an open window. Starting an attempt, the fifth failed
+// attempt (which exhausts it) and the drop of the connection it is bound to do not; a completed
+// pairing and an operator cancellation do. The lifetime expiry is not among them: it stops the
 // window admitting anything (ExpiredStandingWindowDoesNotAdmit above) while leaving the deadline
 // where it is, so window_deadline() is the wrong observable for it.
 // ============================================================================
 
-TEST_F(PairingStateMachineTest, WindowSurvivesFailedAttemptsUntilTheFifth) {
+TEST_F(PairingStateMachineTest, FifthFailedAttemptExhaustsTheWindowWithoutClosingIt) {
     const std::string code = "13572468";
     this->configure_static_pairing_code(code);
 
@@ -1978,14 +1951,20 @@ TEST_F(PairingStateMachineTest, WindowSurvivesFailedAttemptsUntilTheFifth) {
     }
 
     ASSERT_NO_FATAL_FAILURE(this->drive_failed_static_attempt(conn, code, 5));
-    EXPECT_EQ(this->window_deadline(), 0) << "the fifth failed attempt closes the window";
+    EXPECT_GT(this->window_deadline(), 0) << "the fifth failed attempt exhausts the window, open";
 
-    // With the window closed, the next attempt is withheld for a fresh gesture again.
+    // The exhausted window admits nothing: the next attempt is withheld for a fresh gesture,
+    // which opens a new window with a fresh count.
     conn->sent_text_.clear();
     this->enter_pairing(conn);
     this->pump();
     EXPECT_EQ(last_frame_type(conn->sent_text_), "client/pair-pending");
     EXPECT_EQ(conn->pairing_session().step, SendspinConnection::PairingStep::AWAIT_PAIRING_WINDOW);
+
+    this->client_->confirm_pairing_window();
+    this->pump();
+    EXPECT_EQ(last_frame_type(conn->sent_text_), "client/pair-init");
+    EXPECT_EQ(this->window_failed_attempts(), 0u);
 }
 
 TEST_F(PairingStateMachineTest, CompletedPairingClosesTheWindow) {
@@ -2017,7 +1996,7 @@ TEST_F(PairingStateMachineTest, CompletedPairingClosesTheWindow) {
         << "the gesture was consent to pair, and the completed pairing spent it";
 }
 
-TEST_F(PairingStateMachineTest, WindowClosesWhenItsConnectionDrops) {
+TEST_F(PairingStateMachineTest, DroppingItsConnectionFreesTheWindowForAnother) {
     this->configure_static_pairing_code("13572468");
 
     FakeConnection* conn = this->inject_current_connection("server-window-drop",
@@ -2029,9 +2008,16 @@ TEST_F(PairingStateMachineTest, WindowClosesWhenItsConnectionDrops) {
     ASSERT_EQ(this->window_connection(), conn);
 
     this->drop_connection(conn, SendspinGoodbyeReason::RESTART);
-
-    EXPECT_EQ(this->window_deadline(), 0);
+    EXPECT_GT(this->window_deadline(), 0) << "a drop does not close the window";
     EXPECT_EQ(this->window_connection(), nullptr);
+
+    // Another connection's first attempt rides the same gesture (pairing.md "Pairing Window").
+    FakeConnection* next = this->inject_current_connection(
+        "server-window-next", SendspinPairMethod::STATIC_PAIRING_CODE);
+    this->enter_pairing(next);
+    this->pump();
+    EXPECT_EQ(last_frame_type(next->sent_text_), "client/pair-init");
+    EXPECT_EQ(this->window_connection(), next);
 }
 
 TEST_F(PairingStateMachineTest, WindowAdmitsOnlyTheConnectionItIsBoundTo) {
@@ -2100,6 +2086,118 @@ TEST_F(PairingStateMachineTest, OperatorCancellationClosesAStandingWindow) {
     this->enter_pairing(conn);
     this->pump();
     EXPECT_EQ(last_frame_type(conn->sent_text_), "client/pair-pending");
+}
+
+// ============================================================================
+// pairing.md "Pairing Window" out-channel hold: a client offering dynamic_pairing_code suspends
+// server-driven output while a window is open or an attempt it gated is in progress
+// ============================================================================
+
+TEST_F(PairingStateMachineTest, OutputHoldFollowsTheWindowAndTheAttemptItGates) {
+    // How the attempt ends once its window has expired: its own timeout, or the activate after an
+    // in-band re-handshake, which clears the attempt flag but leaves the session and its code.
+    enum class End : uint8_t { ATTEMPT_TIMEOUT, ACTIVATE_AFTER_REHANDSHAKE };
+    for (const End end : {End::ATTEMPT_TIMEOUT, End::ACTIVATE_AFTER_REHANDSHAKE}) {
+        SCOPED_TRACE(end == End::ATTEMPT_TIMEOUT ? "attempt timeout" : "re-handshake, activate");
+        this->init_client(/*pairing_code_emission_supported=*/true);
+        this->listener_.events_.clear();
+
+        // A server's pairing activate alone holds nothing: its attempt waits for the gesture.
+        FakeConnection* conn = this->inject_current_connection(
+            "server-hold", SendspinPairMethod::DYNAMIC_PAIRING_CODE);
+        this->enter_pairing(conn);
+        this->pump();
+        ASSERT_EQ(last_frame_type(conn->sent_text_), "client/pair-pending");
+        EXPECT_FALSE(this->client_->is_output_held());
+        EXPECT_FALSE(this->listener_.fired(PairingEventKind::HOLD_OUTPUT));
+
+        // The gesture holds output ahead of the code the attempt it admits emits.
+        this->make_gesture();
+        EXPECT_TRUE(this->client_->is_output_held());
+        EXPECT_TRUE(this->listener_.fired(PairingEventKind::HOLD_OUTPUT));
+        CodeEmissionResult display;
+        ASSERT_NO_FATAL_FAILURE(this->drive_to_code_emitted(conn, /*nonce_a_seed=*/12, display));
+        EXPECT_LT(this->listener_.first_index_of(PairingEventKind::HOLD_OUTPUT),
+                  this->listener_.first_index_of(PairingEventKind::DISPLAY_CODE));
+
+        // The window's lifetime ending does not release the attempt it gated.
+        this->set_window_deadline(platform_time_us() - 1);
+        this->pump();
+        ASSERT_EQ(this->window_deadline(), 0);
+        EXPECT_TRUE(this->client_->is_output_held());
+        EXPECT_FALSE(this->listener_.fired(PairingEventKind::RELEASE_OUTPUT));
+
+        if (end == End::ACTIVATE_AFTER_REHANDSHAKE) {
+            this->leave_as_after_rehandshake(conn);
+            this->pump();
+            EXPECT_TRUE(this->client_->is_output_held())
+                << "the attempt and its code stand until the next activate";
+            this->post_activate({}, ActiveRoles{}, std::nullopt);
+        } else {
+            conn->pairing_session().attempt_deadline_us = platform_time_us() - 1;
+        }
+
+        // The attempt ending releases the hold, after the code is withdrawn.
+        this->pump();
+        EXPECT_FALSE(this->client_->is_output_held());
+        ASSERT_TRUE(this->listener_.fired(PairingEventKind::CLEAR_CODE));
+        EXPECT_LT(this->listener_.first_index_of(PairingEventKind::CLEAR_CODE),
+                  this->listener_.first_index_of(PairingEventKind::RELEASE_OUTPUT));
+    }
+}
+
+// A gesture made during an attempt opens a fresh window bound to that attempt, so the attempt's
+// success closes it and releases the hold rather than leaving it for the window's lifetime.
+TEST_F(PairingStateMachineTest, AGestureDuringAnAttemptBindsItsWindowToIt) {
+    FakeConnection* conn = this->enter_dynamic_code_pairing("server-mid-gesture");
+    CodeEmissionResult display;
+    ASSERT_NO_FATAL_FAILURE(this->drive_to_code_emitted(conn, /*nonce_a_seed=*/13, display));
+    this->make_gesture();
+    EXPECT_EQ(this->window_connection(), conn);
+
+    ServerStandIn server;
+    ASSERT_TRUE(server.start(display.prs, display.handshake_hash));
+    std::array<uint8_t, CPACE_TAG_SIZE> server_kc{};
+    ASSERT_NO_FATAL_FAILURE(this->drive_pair_auth(conn, server, server_kc));
+    this->send_pair_confirm(server_kc);
+    ASSERT_NO_FATAL_FAILURE(this->deliver_pair_finalize_ack(conn));
+
+    EXPECT_EQ(this->window_deadline(), 0);
+    EXPECT_FALSE(this->client_->is_output_held());
+}
+
+// stop() ends the hold in its shutdown pass but releases it only behind the code's withdrawal, the
+// order an attempt's own end keeps. Runs the shutdown pass the way stop()'s final tick does,
+// reaching ConnectionManager::close_admission() through SendspinClient::connection_manager_,
+// since the fixture plays the protocol task and stop() would otherwise find it already stopped.
+TEST_F(PairingStateMachineTest, StopWithdrawsTheCodeBeforeReleasingTheHold) {
+    FakeConnection* conn = this->enter_dynamic_code_pairing("server-stop-hold");
+    CodeEmissionResult display;
+    ASSERT_NO_FATAL_FAILURE(this->drive_to_code_emitted(conn, /*nonce_a_seed=*/14, display));
+
+    this->client_->connection_manager_->close_admission();
+    (void) this->client_->protocol_tick();
+    this->client_->stop();
+
+    const int released = this->listener_.first_index_of(PairingEventKind::RELEASE_OUTPUT);
+    ASSERT_GE(released, 0);
+    ASSERT_TRUE(this->listener_.fired(PairingEventKind::CLEAR_CODE));
+    EXPECT_LT(this->listener_.first_index_of(PairingEventKind::CLEAR_CODE), released);
+    EXPECT_FALSE(this->client_->is_output_held());
+}
+
+TEST_F(PairingStateMachineTest, OnlyADeviceOfferingTheDynamicCodeHoldsItsOutput) {
+    for (const bool offers_dynamic : {true, false}) {
+        SCOPED_TRACE(offers_dynamic ? "Control: dynamic_pairing_code offered" : "static only");
+        if (offers_dynamic) {
+            this->init_client(/*pairing_code_emission_supported=*/true);
+        } else {
+            this->configure_static_pairing_code("13572468");
+        }
+        this->make_gesture();
+        EXPECT_GT(this->window_deadline(), 0);
+        EXPECT_EQ(this->client_->is_output_held(), offers_dynamic);
+    }
 }
 
 // ============================================================================
@@ -2182,18 +2280,12 @@ TEST_F(PairingStateMachineTest, SubsequentActivateEntersPairingForEitherCodeMeth
         const char* name;
         SendspinPairMethod method;
         std::optional<SendspinPairingCodeFormat> format;
-        bool gesture_gated;
-        SendspinConnection::PairingStep expected_step;
-        const char* expected_frame;
     };
+    // Both flows are gesture-gated, so each stops at the window prompt.
     const Row rows[] = {
-        // The static flow is gesture-gated, so it stops at the window prompt.
-        {"static_pairing_code", SendspinPairMethod::STATIC_PAIRING_CODE, std::nullopt, true,
-         SendspinConnection::PairingStep::AWAIT_PAIRING_WINDOW, "client/pair-pending"},
-        // The dynamic flow is not, so it sends commit_B immediately.
+        {"static_pairing_code", SendspinPairMethod::STATIC_PAIRING_CODE, std::nullopt},
         {"dynamic_pairing_code", SendspinPairMethod::DYNAMIC_PAIRING_CODE,
-         SendspinPairingCodeFormat::DIGITS, false,
-         SendspinConnection::PairingStep::AWAIT_SERVER_PAIR_INIT, "client/pair-init"},
+         SendspinPairingCodeFormat::DIGITS},
     };
 
     for (const Row& row : rows) {
@@ -2223,21 +2315,17 @@ TEST_F(PairingStateMachineTest, SubsequentActivateEntersPairingForEitherCodeMeth
 
         EXPECT_EQ(this->listener_.count(PairingEventKind::STARTED), started_before + 1)
             << "a subsequent pairing activate must start the attempt";
-        EXPECT_EQ(this->listener_.count(PairingEventKind::OPEN_WINDOW),
-                  windows_before + (row.gesture_gated ? 1 : 0))
-            << "only a gesture-gated method opens the operator pairing window";
-        EXPECT_EQ(conn->pairing_session().step, row.expected_step);
+        EXPECT_EQ(this->listener_.count(PairingEventKind::OPEN_WINDOW), windows_before + 1);
+        EXPECT_EQ(conn->pairing_session().step,
+                  SendspinConnection::PairingStep::AWAIT_PAIRING_WINDOW);
         ASSERT_EQ(conn->sent_text_.size(), 1u);
-        EXPECT_EQ(last_frame_type(conn->sent_text_), row.expected_frame);
+        EXPECT_EQ(last_frame_type(conn->sent_text_), "client/pair-pending");
 
-        if (row.gesture_gated) {
-            // Confirming the window sends the empty client/pair-init, proving the gated flow is
-            // live and not just prompting.
-            this->client_->confirm_pairing_window();
-            this->pump();
-            ASSERT_EQ(conn->sent_text_.size(), 2u);
-            EXPECT_EQ(last_frame_type(conn->sent_text_), "client/pair-init");
-        }
+        // Confirming the window sends client/pair-init, proving the flow is live and not just
+        // prompting.
+        this->make_gesture();
+        ASSERT_EQ(conn->sent_text_.size(), 2u);
+        EXPECT_EQ(last_frame_type(conn->sent_text_), "client/pair-init");
     }
 }
 
@@ -2280,14 +2368,15 @@ TEST_F(PairingStateMachineTest, UnofferedFormatOnActivationIsRejected) {
     EXPECT_EQ(last_pair_abort_reason(conn->sent_text_), "method_not_supported");
     EXPECT_FALSE(this->listener_.fired(PairingEventKind::STARTED));
 
-    // Control: the format this device does advertise starts the attempt.
+    // Control: the format this device does advertise starts the attempt, which waits for the
+    // gesture.
     this->post_activate({SendspinActivity::PAIRING}, ActiveRoles{},
                         SendspinPairMethod::DYNAMIC_PAIRING_CODE,
                         SendspinPairingCodeFormat::DIGITS);
     this->pump();
     EXPECT_TRUE(this->listener_.fired(PairingEventKind::STARTED));
     ASSERT_EQ(conn->sent_text_.size(), 3u);
-    EXPECT_EQ(last_frame_type(conn->sent_text_), "client/pair-init");
+    EXPECT_EQ(last_frame_type(conn->sent_text_), "client/pair-pending");
 }
 
 // A pairing activate that names no method (absent, or a method string the parser did not
@@ -2353,15 +2442,15 @@ TEST_F(PairingStateMachineTest, UnofferedPairingMethodOnActivationIsRejected) {
     EXPECT_EQ(last_pair_abort_reason(conn->sent_text_), "method_not_supported");
     EXPECT_EQ(conn->disconnect_count_, 0) << "the connection must stay open after the abort";
 
-    // Control: the method this device does offer starts the attempt, so the refusal above is the
-    // offer rule and not the gate refusing every pairing activate.
+    // Control: the method this device does offer starts the attempt (waiting for the gesture), so
+    // the refusal above is the offer rule and not the gate refusing every pairing activate.
     this->post_activate({SendspinActivity::PAIRING}, ActiveRoles{},
                         SendspinPairMethod::DYNAMIC_PAIRING_CODE,
                         SendspinPairingCodeFormat::DIGITS);
     this->pump();
     EXPECT_TRUE(this->listener_.fired(PairingEventKind::STARTED));
     ASSERT_EQ(conn->sent_text_.size(), 2u);
-    EXPECT_EQ(last_frame_type(conn->sent_text_), "client/pair-init");
+    EXPECT_EQ(last_frame_type(conn->sent_text_), "client/pair-pending");
 }
 
 // ============================================================================
@@ -2411,7 +2500,7 @@ TEST_F(PairingStateMachineTest, StaticCodeMismatchRecordsFailureAndAborts) {
     // Rounds belong to the dynamic pairing code alone (pairing.md "Rounds"): a static code the
     // operator mistyped is the same code on the next round, so the first failure is the last.
     EXPECT_FALSE(any_frame_of_type(conn->sent_text_, "client/pair-retry"));
-    EXPECT_EQ(this->rounds_since_verified_kc(), 0u)
+    EXPECT_EQ(this->window_rounds(), 0u)
         << "the static flow runs no rounds to count";
 }
 
@@ -2590,16 +2679,14 @@ TEST_F(PairingStateMachineTest, LeftoverActivateDiscardsPendingRecordAndPairingS
 // window prompt its attempt left showing, exactly once, and fires no on_pairing_aborted. An open
 // pairing window stays open and bound (pairing.md "Pairing Window"). The control row cancels before
 // anything was shown. A pairing activate after an in-band re-handshake, which clears only the
-// in-progress flag, still dismisses the earlier attempt's prompt before the new one starts. That
-// row sets SendspinConnection's client_hello_sent_ and server_hello_received_ (protected)
-// directly, to recreate the state handle_noise_rehandshake() leaves behind without the Noise
-// transport this harness lacks.
+// in-progress flag, still dismisses the earlier attempt's prompt before the new one starts
+// (leave_as_after_rehandshake()).
 TEST_F(PairingStateMachineTest, CancellingActivateDismissesThePromptItLeftShowing) {
     struct Row {
         const char* name;
         SendspinPairMethod method;
         bool emit_code;         // dynamic: drive server/pair-init so the code is emitted
-        bool confirm_window;    // static: confirm the gesture so the attempt runs under a window
+        bool confirm_window;    // static: confirm the gesture (dynamic attempts always have one)
         bool reselect_pairing;  // the cancelling activate selects the same method again
         bool rehandshake;       // a re-handshake lands before the cancelling activate
         int expected_clear_code;
@@ -2608,9 +2695,9 @@ TEST_F(PairingStateMachineTest, CancellingActivateDismissesThePromptItLeftShowin
     };
     const Row rows[] = {
         {"Control: dynamic, cancelled before the code was emitted",
-         SendspinPairMethod::DYNAMIC_PAIRING_CODE, false, false, false, false, 0, 0, false},
+         SendspinPairMethod::DYNAMIC_PAIRING_CODE, false, false, false, false, 0, 0, true},
         {"dynamic, code emitted", SendspinPairMethod::DYNAMIC_PAIRING_CODE, true, false, false,
-         false, 1, 0, false},
+         false, 1, 0, true},
         {"static, gesture prompt showing", SendspinPairMethod::STATIC_PAIRING_CODE, false, false,
          false, false, 0, 1, false},
         {"static, attempt running under a confirmed window",
@@ -2652,13 +2739,7 @@ TEST_F(PairingStateMachineTest, CancellingActivateDismissesThePromptItLeftShowin
         const size_t events_before_cancel = this->listener_.events_.size();
 
         if (row.rehandshake) {
-            // What SendspinConnection::handle_noise_rehandshake() leaves behind: the hello
-            // exchange done, the next activate a first one, and the attempt no longer marked in
-            // progress though its session is untouched.
-            conn->client_hello_sent_ = true;
-            conn->server_hello_received_ = true;
-            this->set_awaiting_activate(conn, true);
-            conn->set_pairing_in_progress(false);
+            this->leave_as_after_rehandshake(conn);
         }
         if (row.reselect_pairing) {
             this->post_activate({SendspinActivity::PAIRING}, ActiveRoles{}, row.method);
@@ -2774,6 +2855,7 @@ TEST_F(PairingStateMachineTest, PairingIndexIncrementsAcrossRepeatedPairingActiv
     this->pump();
     ASSERT_TRUE(conn->sent_text_.empty());
     EXPECT_EQ(conn->get_pairing_index(), 0u) << "a non-pairing activate must not count";
+    this->make_gesture();
 
     for (uint32_t expected = 1; expected <= 3; ++expected) {
         this->post_activate({SendspinActivity::PAIRING}, ActiveRoles{},
@@ -2832,6 +2914,7 @@ TEST_F(PairingStateMachineTest, RejectedActivateStillCountsTowardPairingIndex) {
     // dynamic method does not require a Pairing-category PSK; offered: an out-channel and a
     // format are configured). Must proceed into pairing and its client/pair-init must carry
     // pairing_index == 2: BOTH the rejected and the accepted activate counted.
+    this->make_gesture();
     this->post_activate({SendspinActivity::PAIRING}, ActiveRoles{},
                         SendspinPairMethod::DYNAMIC_PAIRING_CODE,
                         SendspinPairingCodeFormat::DIGITS);

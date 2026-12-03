@@ -73,6 +73,7 @@ struct TuiSnapshot {
     bool paired{false};
     std::string pairing_status;
     std::string pairing_token;
+    bool output_held{false};
 
     // Server selector
     bool server_selector_active{false};
@@ -131,6 +132,7 @@ static TuiSnapshot take_snapshot(TuiState& state) {
     snap.paired = state.paired;
     snap.pairing_status = state.pairing_status;
     snap.pairing_token = state.pairing_token;
+    snap.output_held = state.output_held;
     snap.server_selector_active = state.server_selector_active;
     snap.server_selector_index = state.server_selector_index;
     snap.discovered_servers = state.discovered_servers;
@@ -707,7 +709,7 @@ static Element render_server_selector(const TuiSnapshot& snap) {
 
 // Shown while the client has no paired session: the Pairing PSK token an operator pastes into a
 // server that only offers the mandatory pairing_psk method (dynamic_pairing_code needs nothing
-// shown here; the code itself appears in the Server panel's pairing status row instead). Wrapped
+// shown here; the code itself appears on the pairing screen, render_pairing_hold(), instead). Wrapped
 // across the full terminal width since the token (107 chars) does not fit any of the three info
 // panels above.
 static Element render_pairing_token(const TuiSnapshot& snap) {
@@ -724,18 +726,39 @@ static Element render_footer(const TuiSnapshot& snap) {
     std::string id_display = snap.client_id.empty()
                                  ? "id: ..."
                                  : "id: " + snap.client_id.substr(0, 12) + "...";
-    return hbox({
-        text(id_display) | color(Color::GrayDark) | dim,
+    Elements items{text(id_display) | color(Color::GrayDark) | dim, filler()};
+    // The pairing hold takes only the pairing keys and quit (handle_key()).
+    if (!snap.output_held) {
+        items.push_back(shortcut_label(snap, "v", "v"));
+        items.push_back(text(" visualizer  ") | dim);
+    }
+    items.push_back(shortcut_label(snap, "p", "p"));
+    items.push_back(text(" pair  ") | dim);
+    items.push_back(text("q") | bold | color(Color::Cyan));
+    items.push_back(text(" quit  ") | dim);
+    return hbox(std::move(items));
+}
+
+// The pairing out-channel hold (pairing.md "Pairing Window"): nothing a server drives, only the
+// pairing state.
+static Element render_pairing_hold(const TuiSnapshot& snap) {
+    return vbox({
+        window(text(" Pairing ") | bold, vbox({
+            text("  Paused for pairing") | bold | color(Color::Yellow),
+            text("  " + snap.pairing_status) | color(Color::White),
+            text("  Press c to cancel the pairing window") | color(Color::White) | dim,
+        })) | color(Color::Blue),
         filler(),
-        shortcut_label(snap, "v", "v"),
-        text(" visualizer  ") | dim,
-        text("q") | bold | color(Color::Cyan),
-        text(" quit  ") | dim,
+        render_footer(snap),
     });
 }
 
 static Element render_tui(TuiState& state) {
     auto snap = take_snapshot(state);
+
+    if (snap.output_held) {
+        return render_pairing_hold(snap);
+    }
 
     if (snap.server_selector_active) {
         return render_server_selector(snap);
@@ -841,13 +864,51 @@ static bool handle_selector_key(const Event& event, SendspinClient& client, TuiS
     return false;
 }
 
+// The keys that act on the pairing window, and quit: the only ones the pairing hold takes.
+static bool handle_pairing_key(const Event& event, SendspinClient& client, TuiState& state,
+                               ScreenInteractive& screen) {
+    // The pairing-window gesture (pairing.md "Pairing Window"); thread-safe, so called here.
+    if (event == Event::Character('p')) {
+        {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            set_highlight(state, "p");
+        }
+        client.confirm_pairing_window();
+        return true;
+    }
+
+    // Cancelling the pairing window, which also ends an output hold it keeps
+    if (event == Event::Character('c')) {
+        client.cancel_pairing_window();
+        return true;
+    }
+
+    // Quit
+    if (event == Event::Character('q') || event == Event::Character('Q')) {
+        screen.Exit();
+        return true;
+    }
+
+    return false;
+}
+
 static bool handle_key(const Event& event, SendspinClient& client, TuiState& state,
                        ScreenInteractive& screen) {
-    // Check if server selector is active
     bool selector_active;
+    bool output_held;
     {
         std::lock_guard<std::mutex> lock(state.mutex);
         selector_active = state.server_selector_active;
+        output_held = state.output_held;
+    }
+    // The pairing hold shows nothing but the pairing state, so it closes the server selector,
+    // whose list is mDNS-advertised names, and takes only the pairing keys.
+    if (output_held) {
+        {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            state.server_selector_active = false;
+        }
+        return handle_pairing_key(event, client, state, screen);
     }
     if (selector_active) {
         return handle_selector_key(event, client, state);
@@ -1076,13 +1137,7 @@ static bool handle_key(const Event& event, SendspinClient& client, TuiState& sta
     }
 #endif
 
-    // Quit
-    if (event == Event::Character('q') || event == Event::Character('Q')) {
-        screen.Exit();
-        return true;
-    }
-
-    return false;
+    return handle_pairing_key(event, client, state, screen);
 }
 
 Component create_tui_component(SendspinClient& client, TuiState& state,

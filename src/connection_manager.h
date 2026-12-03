@@ -210,8 +210,10 @@ struct PublishedServer {
 /// clears that state before it gets a chance to dismiss the prompt. Capture the flags first,
 /// then dismiss (SendspinClient::note_pairing_ui_dismissals()).
 struct PairingUiSnapshot {
-    bool code_was_emitted;
-    bool window_was_shown;
+    bool code_was_emitted{false};
+    bool window_was_shown{false};
+    /// Set by the shutdown pass alone: the output hold it ended, released after the dismissals.
+    bool output_was_held{false};
 };
 
 /// @brief Captures `conn`'s pairing-UI display flags, before any pairing-state cleanup (see
@@ -282,9 +284,6 @@ public:
     ///   that has it active until that connection's next activation.
     /// - An activation that adds a role another admitted connection owns never claims or
     ///   arbitrates for it (claimable_roles() simply leaves it out).
-    /// - open_pairing_window() skips the round-count reset while any connection's attempt is under
-    ///   way, yet still starts another connection's held-back dynamic attempt, which then runs at
-    ///   the standing round limit.
     /// - The socket budget: GRACEFUL_SOCKETS in start(), the default server_max_connections, and
     ///   the MAX_OPEN_CONNECTIONS < RecordStore::MIN_MAX_RECORDS static_assert below.
     static constexpr size_t MAX_ADMITTED = 1;
@@ -389,6 +388,12 @@ public:
         return this->paired_.load(std::memory_order_acquire);
     }
 
+    /// @brief Returns whether server-driven output is held for pairing (pairing.md "Pairing
+    /// Window", out-channel hold); see refresh_output_hold(). Any thread.
+    bool is_output_held() const {
+        return this->output_held_.load(std::memory_order_acquire);
+    }
+
     /// @brief Returns the clock of the primary admitted connection (see primary()), as of the
     /// protocol task's last refresh_published_state(), or nullopt when none is admitted. Any
     /// thread.
@@ -454,11 +459,11 @@ public:
     /// SendspinClient::send_controller_command() queues). Protocol task only.
     SendspinConnection* role_send_target(SendspinRole role) const;
 
-    /// @brief Opens the pairing window (SendspinClient::confirm_pairing_window(), the operator
-    /// gesture). If an attempt is already waiting in AWAIT_PAIRING_WINDOW, the window admits it
+    /// @brief Opens a fresh pairing window (SendspinClient::confirm_pairing_window(), the operator
+    /// gesture), replacing any open one with new counts. If a gated attempt is already under way,
+    /// the window binds to it; else if one is waiting in AWAIT_PAIRING_WINDOW, the window admits it
     /// immediately; otherwise it stands open for WINDOW_LIFETIME_US (5 minutes) awaiting a
-    /// pairing activate. Made at a standing round limit with no attempt under way, the gesture
-    /// also resets the round count (pairing.md "Rounds").
+    /// pairing activate.
     void open_pairing_window();
 
     /// @brief Closes the pairing window (SendspinClient::cancel_pairing_window()).
@@ -525,9 +530,9 @@ public:
 
     /// @brief The lifecycle scans, in order: the hello sends, admission of nursery connections
     /// that became operational, the nursery establish reap, the admitted connections' liveness,
-    /// re-prove and pairing-attempt watchdogs, the pairing window's lifetime, the reap of
-    /// released outbound connections, the platform server's upgrade reap, and the WebSocket
-    /// server start
+    /// re-prove and pairing-attempt watchdogs, the pairing window's lifetime, then the out-channel
+    /// hold (refresh_output_hold()), the reap of released outbound connections, the platform
+    /// server's upgrade reap, and the WebSocket server start
     /// @param now_us platform_time_us() at the start of the tick.
     /// @return Milliseconds until the earliest of those timers, or ProtocolTask::NO_DEADLINE.
     uint32_t tick(int64_t now_us);
@@ -912,25 +917,35 @@ private:
     /// lifetime).
     [[nodiscard]] bool pairing_window_open() const;
 
-    /// @brief Whether the dynamic-pairing-code round limit currently holds attempts back:
-    /// PAIRING_ROUND_LIMIT rounds have run since the last verified server_kc
-    /// (pairing.md "Rounds").
+    /// @brief Whether the latest window's dynamic-pairing-code rounds have reached
+    /// PAIRING_ROUND_LIMIT (pairing.md "Rounds").
     [[nodiscard]] bool pairing_round_limit_reached() const;
 
-    /// @brief Close the pairing window: clear its deadline, the connection it is bound to, and
-    /// its failed-attempt count. Idempotent, and silent when no window is open.
+    /// @brief Whether the latest window is exhausted: its fifth static attempt failed
+    /// verification or its rounds reached the limit (pairing.md "Pairing Window"). An exhausted
+    /// window stays open but admits no further attempts.
+    [[nodiscard]] bool pairing_window_exhausted() const;
+
+    /// @brief Close the pairing window: clear its deadline and the connection it is bound to.
+    /// Idempotent, and silent when no window is open.
     void close_pairing_window();
 
     /// @brief Whether an open window admits an attempt on `conn`. The window admits attempts
     /// only on the connection that carried its first (pairing.md "Pairing Window"), so a second
-    /// server cannot ride a gesture the operator made for another one.
+    /// server cannot ride a gesture the operator made for another one, and none once exhausted.
     /// @param conn The connection whose attempt is being judged.
     /// @return true when the window admits an attempt on `conn`.
     [[nodiscard]] bool pairing_window_admits(const SendspinConnection* conn) const;
 
-    /// @brief Count one attempt under the current window whose server_kc verification failed,
-    /// closing the window on the fifth (pairing.md "Pairing Window").
+    /// @brief Count one attempt under the current window whose server_kc verification failed;
+    /// the fifth exhausts the window (pairing.md "Pairing Window").
     void note_pairing_window_attempt_failed();
+
+    /// @brief Publish the out-channel hold (pairing.md "Pairing Window"): held while the client
+    /// offers dynamic_pairing_code and a window is open or a gated attempt is past its gesture
+    /// wait on any admitted connection. On a change, stores output_held_ and queues the hold or
+    /// release note.
+    void refresh_output_hold();
 
     // ========================================
     // Unpair handler
@@ -961,8 +976,9 @@ private:
     // Pointer fields
     SendspinClient* client_;
     // The connection carrying the window's first attempt, or nullptr while the window has
-    // admitted none. Compared, never dereferenced, and cleared whenever the window closes, so a
-    // released connection's address cannot be mistaken for a live one. Protocol task only.
+    // admitted none. Compared, never dereferenced, and cleared whenever the window closes or
+    // that connection drops, so a released connection's address cannot be mistaken for a live
+    // one. Protocol task only.
     const SendspinConnection* pairing_window_conn_{nullptr};
     // Created by the main loop's start() on first use; started there or by the protocol task,
     // ticked by the task, and stopped by finish_stop() once the task is joined.
@@ -979,8 +995,8 @@ private:
     int64_t liveness_timeout_us_{0};
     // Standing pairing window: platform_time_us() deadline until which the window admits
     // attempts on pairing_window_conn_; 0 = closed. Opened by the operator gesture; cleared by
-    // close_pairing_window() on a completed pairing, the fifth failed attempt, the bound
-    // connection's drop, operator cancel, expiry, and the shutdown pass. Protocol task only.
+    // close_pairing_window() on a completed pairing, operator cancel, expiry, and the shutdown
+    // pass; a new gesture replaces it. Protocol task only.
     int64_t pairing_window_open_until_us_{0};
     /// Earliest time (us) to attempt another WS server start after a failure. Reset by start() on
     /// the main loop before the protocol task runs, then protocol task only.
@@ -991,13 +1007,12 @@ private:
     /// (refresh_published_state()), 0 for none: an id rather than an address, which a later
     /// connection could reuse. Protocol task only.
     uint32_t published_primary_id_{0};
-    // Dynamic-pairing-code rounds run since the last verified server_kc (pairing.md "Rounds").
-    // Not partitioned by server_id or source address, and not persisted: the limit gates how
-    // fast an attacker can guess within one boot, which a reboot does not shorten. Protocol task
-    // only.
-    uint32_t pairing_rounds_since_verified_kc_{0};
+    // Dynamic-pairing-code rounds begun under the latest window (pairing.md "Rounds"). Reset
+    // only when a window opens, so an attempt that outlives its window keeps counting against
+    // it. Protocol task only.
+    uint32_t pairing_window_rounds_{0};
 
-    // Attempts under the current window that ended in a failed server_kc verification. Reset
+    // Attempts under the latest window that ended in a failed server_kc verification. Reset
     // when a window opens. Protocol task only.
     uint32_t pairing_window_failed_attempts_{0};
 
@@ -1016,6 +1031,9 @@ private:
     /// What is_paired() reports. Written by the protocol task (refresh_published_state()), read
     /// from any thread.
     std::atomic<bool> paired_{false};
+    /// What is_output_held() reports. Written by the protocol task (refresh_output_hold()), read
+    /// from any thread: the sync task and the visualizer drain thread per frame.
+    std::atomic<bool> output_held_{false};
 
     /// @brief Each admitted slot's clock (admitted_[slot]), nullopt for a free slot
     using ClockSlots = std::array<std::optional<TimeTransform>, MAX_ADMITTED>;

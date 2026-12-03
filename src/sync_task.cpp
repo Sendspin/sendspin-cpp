@@ -555,6 +555,13 @@ bool SyncTask::transfer_audio(SyncContext& sync_context) {
 
     if (sync_context.silence_remaining == 0 && sync_context.release_chunk &&
         sync_context.decode_buffer.available() > 0) {
+        // The pairing out-channel hold discards the audio scheduled while it lasts (pairing.md
+        // "Entering and leaving pairing"). Zeroed where it is written rather than dropped, so the
+        // sink still receives every frame and playback resumes in sync when the hold ends.
+        if (this->player_impl_->client->is_output_held()) {
+            std::memset(sync_context.decode_buffer.get_buffer_start(), 0,
+                        sync_context.decode_buffer.available());
+        }
         const size_t decode_bytes_written =
             this->write_to_sink(sync_context, sync_context.decode_buffer.get_buffer_start(),
                                 sync_context.decode_buffer.available());
