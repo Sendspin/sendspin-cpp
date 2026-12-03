@@ -234,6 +234,14 @@ source.set_signal(SourceSignal::PRESENT);  // or ABSENT
 
 Detecting the signal is up to the application (a jack-detect pin, a link state, or a level meter on the input); call `set_signal()` on each change. The server decides what to do with it (roles/source/v1.md "Default streaming behavior").
 
+The input can carry a name of its own, apart from the client's ("Record player" on a speaker called "Living Room", roles/source/v1.md "Input name"). Set `SourceRoleConfig::name_adjustable` to let servers name it with `set_name`, offered only while a persistence provider is set, since the source must keep the name across reboots: the library then persists the name under `persistence_keys::SOURCE_NAME`, reads it at each `start()` whose persistence provider differs from the previous `start()`'s, reports it in `client/state` and tells the application through `SourceRoleListener::on_input_name_changed()`, after the attempt to persist it. An input the device names itself, such as an optical input, reports its name through `update_name()` from the main loop; a name set while the client is stopped is written nowhere then and wins over the stored one: the next `start()` stores it through the provider set at that point. `name()` returns the current one, empty while it has none:
+
+```cpp
+source.update_name("Optical");  // an empty name removes it; false when the name is refused
+```
+
+A client that holds a pairing record lets only paired servers name the input (see [Paired Sessions](#paired-sessions)). A `set_name` never starts or stops the input stream.
+
 `examples/source_client/` is a working reference: it captures the default PortAudio input device and feeds `write_audio()` from the capture callback with each buffer's capture time on the client's clock. With `-s` it also reports the signal from the input's level.
 
 ### Application-Specific Roles
@@ -554,7 +562,7 @@ Every `on_color()` call carries the full palette: a color the server left out of
 
 ### SourceRoleListener
 
-Both callbacks are optional and fire on the main loop thread, in pairs:
+Every callback is optional and fires on the main loop thread; the streaming ones come in pairs:
 
 ```cpp
 struct MySourceListener : SourceRoleListener {
@@ -567,6 +575,12 @@ struct MySourceListener : SourceRoleListener {
         // unavailable, the connection ending, or the client stopping; write_audio() refuses
         // audio again
         capture.stop();
+    }
+    void on_input_name_changed(std::string_view name) override {
+        // A server named the input (SourceRoleConfig::name_adjustable), or removed its name
+        // (empty). Its write has been attempted and can have failed, and the client/state update
+        // reporting it is queued, not yet sent.
+        show_input_name(name);
     }
 };
 ```
@@ -635,10 +649,12 @@ Provisioning writes from inside `start()` rather than in response to a runtime e
 `write_blob(persistence_keys::PAIRING_PSK, ...)` when no Pairing PSK is stored and none is
 configured. `start()` also writes the current value of a setting it keeps into a provider that
 differs from the previous `start()`'s and holds none: `write_blob(persistence_keys::CLIENT_NAME,
-...)` after a server renamed the client, and, with `PlayerRoleConfig::multichannel_group_adjustable`
-on, `write_blob(persistence_keys::MULTICHANNEL_GROUP, ...)` while the player has a group. With that
-setting on, it writes `MULTICHANNEL_GROUP` too when `update_multichannel_group()` set a group while
-the client was stopped that the provider does not already store.
+...)` after a server renamed the client, with `PlayerRoleConfig::multichannel_group_adjustable` on
+`write_blob(persistence_keys::MULTICHANNEL_GROUP, ...)` while the player has a group, and with
+`SourceRoleConfig::name_adjustable` on `write_blob(persistence_keys::SOURCE_NAME, ...)` while the
+input has a name. With those settings on, it writes `MULTICHANNEL_GROUP` and `SOURCE_NAME` too when
+`update_multichannel_group()` or the source's `update_name()` set a value while the client was
+stopped that the provider does not already store.
 
 #### Keyspace
 
@@ -664,6 +680,7 @@ byte order: a blob is only ever read back by the device that wrote it.
 | `persistence_keys::OUTPUT_DELAY` | `OUTPUT_DELAY_SIZE` (2) | A `uint16_t`: the player's output delay in milliseconds. |
 | `persistence_keys::CLIENT_NAME` | `CLIENT_NAME_SIZE` (65) | The client's name as a server set it: a length byte, then that many bytes of UTF-8, zero padded. Read and written only with `SendspinClientConfig::name_adjustable` set. |
 | `persistence_keys::MULTICHANNEL_GROUP` | `MULTICHANNEL_GROUP_SIZE` (373) | The player's multichannel group: its speaker count (0 for none), the 43 characters of its id, its name's length byte (255 for none) and 64 name bytes, then each of 8 speakers' channel length byte and 32 channel bytes, unused bytes zero. Read and written only with `PlayerRoleConfig::multichannel_group_adjustable` set. |
+| `persistence_keys::SOURCE_NAME` | `SOURCE_NAME_SIZE` (65) | The source's input name, as a server or the device (`SourceRole::update_name()`) set it, laid out as `CLIENT_NAME`; length 0 for no name. Read and written only with `SourceRoleConfig::name_adjustable` set. |
 
 `sendspin/persistence_codec.h` is public so a custom provider (or a test) can inspect or seed
 the record slot / `PAIRING_PSK` content in exactly the format the library itself
@@ -695,7 +712,7 @@ recency writes only the order.
 - `commit()` makes every accepted write durable. The library calls it once after a batch of
   accepted writes that holds pairing material (`KEYPAIR`, `PAIRING_PSK`, or a record slot) and,
   for a pairing, does so before `on_paired` fires. Writes to `RECORD_ORDER`,
-  `LAST_PLAYED`, `OUTPUT_DELAY`, `CLIENT_NAME` and `MULTICHANNEL_GROUP` never trigger it, so a provider that queues its writes may
+  `LAST_PLAYED`, `OUTPUT_DELAY`, `CLIENT_NAME`, `MULTICHANNEL_GROUP` and `SOURCE_NAME` never trigger it, so a provider that queues its writes may
   batch those on its own schedule. A provider that writes through in `write_blob()` keeps the
   default, which returns `true`. A `false` return is logged like a rejected write and not
   retried.
@@ -1108,9 +1125,10 @@ reads `false`, and a `true` `is_connected()` read after it means that session is
 
 A client that holds a pairing record offers the commands that change a setting it keeps only on
 paired sessions: `set_output_delay` (roles/player/v1.md "Output delay"),
-`set_multichannel_group` (roles/player/v1.md "client/state player object") and `set_name`
-(messaging.md "server/command" "Name"). On an unpaired session its `client/state` leaves them out
-and the library ignores them. A client that holds no record offers them on every session.
+`set_multichannel_group` (roles/player/v1.md "client/state player object"), `set_name`
+(messaging.md "server/command" "Name") and the source's `set_name` (roles/source/v1.md "Input
+name"). On an unpaired session its `client/state` leaves them out and the library ignores them.
+A client that holds no record offers them on every session.
 
 ### Unpaired Access
 
@@ -1349,7 +1367,7 @@ Never call `loop()`, `start()` or `stop()` from a listener, role or provider cal
 
 `ControllerRole::send_command()` is callable from any thread.
 
-`SourceRole::write_audio()` is for exactly one capture thread; the library does not serialize concurrent writers. `SourceRole::set_signal()` and `is_streaming()` are main loop only.
+`SourceRole::write_audio()` is for exactly one capture thread; the library does not serialize concurrent writers. `SourceRole::set_signal()`, `is_streaming()`, `update_name()` and `name()` are main loop only.
 
 `ArtworkRole::frame_done()` must be called from the main loop thread (typically from inside `on_image_display()`/`on_image_clear()` or when a cross-fade animation completes).
 
@@ -1667,6 +1685,7 @@ Configuration passed to `client.add_source()`. A value that breaks any rule belo
 | `buffer_location` | `MemoryLocation` | `PREFER_EXTERNAL` | Placement of the capture buffer, the chunk buffer and a `FLAC` or `OPUS` encoder's chunk scratch (ESP-IDF only) |
 | `priority` | `unsigned` | `3` | FreeRTOS priority for the source task, below the protocol and httpd tasks (ESP-IDF only) |
 | `psram_stack` | `bool` | `false` | Allocate the source task stack in PSRAM (ESP-IDF only) |
+| `name_adjustable` | `bool` | `false` | Lets servers name the input with `set_name` (roles/source/v1.md "Input name"). The source must keep the name across reboots, so the command is offered only while a persistence provider is set. The name is then persisted under `persistence_keys::SOURCE_NAME`. A `start()` whose persistence provider differs from the previous `start()`'s reads the name stored there, or stores the current name in a provider that holds none; a `start()` with the same provider as the previous one keeps the current name, also when its write was rejected; a name `update_name()` sets while the client is stopped wins over the stored one. It is reported in `client/state`; `SourceRoleListener::on_input_name_changed()` reports a server's change after the attempt to persist it, and of the names servers set between two `loop()` calls only the last is written, `stop()` writing one still pending, as does destroying a running client, which reports it to no listener. The command is offered only where the source role is active, and a client that holds a pairing record offers it only to paired servers; a `set_name` is taken only from a connection whose latest `client/state` listed it and that is still offered it, and any other is ignored unread. A taken one closes the connection on a name over 64 bytes, and is ignored when the name is not UTF-8 or holds a control character other than `\b`, `\f`, `\n`, `\r` and `\t`; `update_name()` refuses such a name, and a stored one loads as absent. Off, the source reports only a name `update_name()` sets, and `SOURCE_NAME` is never read or written. |
 
 The capture buffer and an encoder's chunk scratch are allocated by the first `start()` and kept until the client is destroyed, since the capture thread may write at any time; the FLAC encoder itself is created by `add_source()`. The chunk buffer, which holds a few chunks for the protocol task to send, lives from each `start()` to its `stop()`.
 

@@ -13,8 +13,8 @@
 // limitations under the License.
 
 /// @file persisted_name.h
-/// @brief The layout of a stored name (persistence_keys::CLIENT_NAME): a length byte, then that
-/// many bytes of UTF-8, zero padded
+/// @brief The layout of a stored name (persistence_keys::CLIENT_NAME, SOURCE_NAME): a length byte,
+/// then that many bytes of UTF-8, zero padded
 
 #pragma once
 

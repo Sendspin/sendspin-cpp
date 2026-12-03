@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "connection.h"
+#include "persisted_name.h"
 #include "platform/json_arena.h"
 #include "platform/logging.h"
 #include "protocol_messages.h"
@@ -227,6 +228,14 @@ bool SourceRole::is_streaming() const {
     return this->impl_->streaming_active;
 }
 
+bool SourceRole::update_name(std::string_view name) {
+    return this->impl_->update_name(name);
+}
+
+std::string_view SourceRole::name() const {
+    return this->impl_->name.view();
+}
+
 // ============================================================================
 // Impl: Internal integration methods
 // ============================================================================
@@ -234,13 +243,27 @@ bool SourceRole::is_streaming() const {
 void SourceRole::Impl::attach(Inbox& inbox, SendspinArenaAllocator& arena) {
     this->inbox = &inbox;
     this->json_arena = &arena;
+    this->name_slot.bind(inbox, INBOX_TOPIC_SOURCE_NAME);
 }
 
-bool SourceRole::Impl::start(ProtocolTask* protocol_task) const {
+bool SourceRole::Impl::start(SendspinPersistenceProvider* persistence,
+                             ProtocolTask* protocol_task) {
+    this->persistence = persistence;
     // An invalid config leaves the role inert: never advertised, and any start is ignored.
     if (!this->config_valid) {
         return true;
     }
+    // Read when the provider differs from the previous start's, as the client's record store is: a
+    // name set this boot stays across a restart, its write rejected or not
+    // (SendspinPersistenceProvider::write_blob()). A name the device set while the client was
+    // stopped wins over the stored one, and is stored instead.
+    if (this->name_set_while_stopped) {
+        this->store_name_if_changed();
+    } else if (this->name_loaded_from != this->persistence) {
+        this->load_name();
+    }
+    this->name_loaded_from = this->persistence;
+    this->name_set_while_stopped = false;
     if (!this->task->start(protocol_task)) {
         SS_LOGE(TAG, "Failed to start the source task");
         return false;
@@ -263,8 +286,15 @@ void SourceRole::Impl::build_hello_fields(ClientHelloMessage& msg) const {
 
 void SourceRole::Impl::build_state_fields(ClientStateMessage& msg) const {
     // roles/source/v1.md "client/state source object": present while the role is active, with
-    // the signal it requires
-    msg.source = ClientSourceStateObject{.signal = this->signal};
+    // the signal it requires, and a name only while the input has one
+    ClientSourceStateObject& source = msg.source.emplace();
+    source.signal = this->signal;
+    if (this->config.name_adjustable) {
+        source.supported_commands.insert(SourceCommand::SET_NAME);
+    }
+    if (!this->name.empty()) {
+        source.name = this->name;
+    }
 }
 
 // ============================================================================
@@ -305,6 +335,11 @@ void SourceRole::Impl::handle_server_command(const ServerSourceCommandObject& co
     }
     this->authorized_connection_id = conn.get_instance_id();
     this->try_open(conn);
+}
+
+void SourceRole::Impl::handle_set_name(std::string_view name) {
+    // A name of at most MAX_FRIENDLY_NAME_BYTES (read_name_field()), so it fits
+    this->name_slot.update([name](FriendlyName& current) { (void)current.assign(name); });
 }
 
 void SourceRole::Impl::end_stream(SendspinConnection* conn) {
@@ -413,6 +448,20 @@ void SourceRole::Impl::handle_stream_ring_event(SourceStreamEventType event) {
     }
 }
 
+void SourceRole::Impl::drain_events() {
+    FriendlyName new_name;
+    if (this->name_slot.take(new_name)) {
+        this->apply_name(new_name, true);
+    }
+}
+
+void SourceRole::Impl::store_pending_name() {
+    FriendlyName new_name;
+    if (this->name_slot.take(new_name)) {
+        (void)this->adopt_name(new_name);
+    }
+}
+
 void SourceRole::Impl::complete_teardown() {
     this->handle_stream_ring_event(SourceStreamEventType::STREAMING_STOPPED);
 }
@@ -428,6 +477,25 @@ bool SourceRole::Impl::write_audio(const uint8_t* data, size_t len, int64_t capt
 void SourceRole::Impl::set_signal(SourceSignal new_signal) {
     this->signal = new_signal;
     this->client->publish_state();
+}
+
+bool SourceRole::Impl::update_name(std::string_view new_name) {
+    if (!is_sendable_text(new_name)) {
+        SS_LOGE(TAG, "Rejecting input name: not UTF-8, or holds a control character");
+        return false;
+    }
+    const std::string_view kept = utf8_truncate(new_name, MAX_FRIENDLY_NAME_BYTES);
+    if (kept.size() < new_name.size()) {
+        SS_LOGW(TAG, "Truncating the input name to %zu bytes", MAX_FRIENDLY_NAME_BYTES);
+    }
+    FriendlyName name;
+    (void)name.assign(kept);  // Cut to MAX_FRIENDLY_NAME_BYTES, so it fits
+    if (!this->client->is_started()) {
+        // Kept over the stored name at start(), which stores it in its place
+        this->name_set_while_stopped = true;
+    }
+    this->apply_name(name, false);
+    return true;
 }
 
 // ============================================================================
@@ -510,6 +578,74 @@ void SourceRole::Impl::enqueue_stream_event(SourceStreamEventType event) const {
                                                                         : "STREAMING_STOPPED",
                       this->cleanup_generation.load(std::memory_order_acquire),
                       /*error_level=*/true);
+}
+
+void SourceRole::Impl::load_name() {
+    if (!this->config.name_adjustable || this->persistence == nullptr) {
+        return;
+    }
+    PersistedName blob{};
+    if (this->persistence->read_blob(persistence_keys::SOURCE_NAME, blob) ==
+        persistence_keys::SOURCE_NAME_SIZE) {
+        if (const std::optional<std::string_view> stored = decode_persisted_name(blob)) {
+            (void)this->name.assign(stored.value());
+            return;
+        }
+        SS_LOGW(TAG, "Persisted input name is malformed, ignoring");
+    }
+    // RAM is authoritative for this boot (SendspinPersistenceProvider::write_blob()), so a
+    // provider that holds no name is given the one the input has.
+    if (!this->name.view().empty()) {
+        this->persist_name();
+    }
+}
+
+void SourceRole::Impl::persist_name() const {
+    if (this->config.name_adjustable && this->persistence != nullptr &&
+        !this->persistence->write_blob(persistence_keys::SOURCE_NAME,
+                                       encode_persisted_name(this->name))) {
+        SS_LOGW(TAG, "Failed to persist the input name; the previous one returns at reboot");
+    }
+}
+
+void SourceRole::Impl::store_name_if_changed() const {
+    if (!this->config.name_adjustable || this->persistence == nullptr) {
+        return;
+    }
+    PersistedName stored{};
+    if (this->persistence->read_blob(persistence_keys::SOURCE_NAME, stored) ==
+            persistence_keys::SOURCE_NAME_SIZE &&
+        stored == encode_persisted_name(this->name)) {
+        return;
+    }
+    this->persist_name();
+}
+
+bool SourceRole::Impl::adopt_name(const FriendlyName& new_name) {
+    // roles/source/v1.md "Input name": a name the input already has costs no flash write.
+    if (new_name.view() == this->name.view()) {
+        return false;
+    }
+    this->name = new_name;
+    // While the client is stopped the role may hold a provider the platform has since removed or
+    // replaced, so a name set then stays in RAM until start() stores it through the one selected.
+    if (!this->name_set_while_stopped) {
+        this->persist_name();
+    }
+    return true;
+}
+
+void SourceRole::Impl::apply_name(const FriendlyName& new_name, bool from_server) {
+    // roles/source/v1.md "Input name": persisted, then reported on each connection
+    if (!this->adopt_name(new_name)) {
+        return;
+    }
+    this->client->publish_state();
+    if (from_server && this->listener != nullptr) {
+        // The drain's own copy, which a name the listener sets from inside the call leaves as it
+        // is
+        this->listener->on_input_name_changed(new_name.view());
+    }
 }
 
 void SourceRole::Impl::send_stream_end(SendspinConnection& conn) const {

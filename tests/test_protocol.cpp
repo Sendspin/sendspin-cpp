@@ -2928,6 +2928,90 @@ TEST(Protocol, FormatClientStatePlayerMultichannelGroup) {
     }
 }
 
+// roles/source/v1.md "server/command source object": set_name carries the input's new name, plain
+// text of at most 64 bytes, an empty one removing it. A longer one is a protocol error
+// (messaging.md "Out-of-range values"); a set_name without a name string is ignored, and so is one
+// whose name the client could not send back (is_sendable_text()).
+TEST(Protocol, SourceSetNameValidation) {
+    const std::string longest(MAX_FRIENDLY_NAME_BYTES, 'n');
+    struct Row {
+        const char* name;
+        std::string source;
+        NameFieldOutcome outcome;
+        std::string set_to;
+    };
+    const Row rows[] = {
+        {"Control: a name", R"({"command":"set_name","name":"Record player"})",
+         NameFieldOutcome::KEPT, "Record player"},
+        {"an empty name", R"({"command":"set_name","name":""})", NameFieldOutcome::KEPT, ""},
+        {"a name at the cap", R"({"command":"set_name","name":")" + longest + R"("})",
+         NameFieldOutcome::KEPT, longest},
+        {"a name over the cap", R"({"command":"set_name","name":")" + longest + R"(n"})",
+         NameFieldOutcome::REJECTED, ""},
+        {"no name", R"({"command":"set_name"})", NameFieldOutcome::IGNORED, ""},
+        {"a name that is not a string", R"({"command":"set_name","name":5})",
+         NameFieldOutcome::IGNORED, ""},
+        {"a name with a tab", R"({"command":"set_name","name":"Record\tplayer"})",
+         NameFieldOutcome::KEPT, "Record\tplayer"},
+        {"a name with a control character JSON has no short escape for",
+         R"({"command":"set_name","name":"Record\u0001player"})", NameFieldOutcome::IGNORED, ""},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        JsonDocument doc;
+        JsonObject root;
+        ASSERT_TRUE(parse(R"({"type":"server/command","payload":{"source":)" + row.source + "}}",
+                          doc, root));
+        ServerSourceCommandObject command;
+        ASSERT_TRUE(process_server_command_source(root, &command));
+        EXPECT_EQ(command.command, SourceCommand::SET_NAME);
+        std::string_view name;
+        EXPECT_EQ(read_name_field(root["payload"]["source"]["name"], &name), row.outcome);
+        if (row.outcome == NameFieldOutcome::KEPT) {
+            EXPECT_EQ(name, row.set_to);
+        }
+    }
+}
+
+// roles/source/v1.md "client/state source object": supported_commands and name are absent while
+// the source accepts no command besides start and stop and while the input has no name.
+TEST(Protocol, FormatClientStateSourceNameAndCommands) {
+    struct Row {
+        const char* name;
+        bool lists_set_name;
+        bool named;
+    };
+    const Row rows[] = {
+        {"Control: set_name listed and a name", true, true},
+        {"a name without set_name, such as an optical input", false, true},
+        {"set_name listed, no name yet", true, false},
+        {"neither", false, false},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        ClientStateMessage msg;
+        msg.source = ClientSourceStateObject{};
+        if (row.lists_set_name) {
+            msg.source->supported_commands.insert(SourceCommand::SET_NAME);
+        }
+        if (row.named) {
+            ASSERT_TRUE(msg.source->name.emplace().assign("Record player"));
+        }
+        JsonDocument doc;
+        ASSERT_FALSE(deserializeJson(doc, built_text([&](JsonDocument& message) {
+                                         build_client_state_message(&msg, message);
+                                     })));
+        JsonVariantConst source = doc["payload"]["source"];
+        ASSERT_FALSE(source.isNull()) << "the source object is sent even empty";
+        ASSERT_EQ(!source["supported_commands"].isNull(), row.lists_set_name);
+        if (row.lists_set_name) {
+            ASSERT_EQ(source["supported_commands"].as<JsonArrayConst>().size(), 1U);
+            EXPECT_EQ(source["supported_commands"][0].as<std::string>(), "set_name");
+        }
+        EXPECT_EQ(source["name"] | std::string("(absent)"), row.named ? "Record player" : "(absent)");
+    }
+}
+
 // messaging.md "client/state": the client object carries the client-level commands this
 // connection may send, an empty list when it may send none, and the client's name. A client that
 // offers no client-level command leaves the object out.
