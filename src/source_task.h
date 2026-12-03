@@ -128,9 +128,9 @@ public:
     SourceTask(const SourceTask&) = delete;
     SourceTask& operator=(const SourceTask&) = delete;
 
-    /// @brief Creates the rings, the event flags, and an OPUS config's encoder or a FLAC config's
-    /// encoder scratch, then starts the thread, which waits for captured audio. Main loop, from
-    /// SourceRole::Impl::start().
+    /// @brief Creates the rings, the event flags, an OPUS config's encoder, and the FLAC encoder
+    /// scratch of a FLAC or OPUS config, then starts the thread, which waits for captured audio.
+    /// Main loop, from SourceRole::Impl::start().
     /// @param protocol_task Woken whenever a chunk is completed.
     /// @return false on an allocation failure or when the thread is already running.
     bool start(ProtocolTask* protocol_task);
@@ -203,9 +203,10 @@ protected:
     /// The Opus encoder of an OPUS config, created by the first start() and kept, like the
     /// capture ring; null otherwise.
     std::unique_ptr<SourceEncoder> opus_encoder_;
-    /// The FLAC encoder of a FLAC config; null otherwise. Created with the task, unlike the Opus
-    /// encoder, because chunk_message_bytes_ is sized from its worst-case frame and codec_header()
-    /// reads its header; its scratch is allocated by the first start(), and all of it kept.
+    /// The FLAC encoder of a FLAC or OPUS config (an OPUS role's fallback codec); null for PCM.
+    /// Created with the task, unlike the Opus encoder, because chunk_message_bytes_ is sized from
+    /// its worst-case frame and codec_header() reads its header; its scratch is allocated by the
+    /// first start(), and all of it kept.
     std::unique_ptr<FlacSourceEncoder> flac_encoder_;
     std::unique_ptr<OutboundRing> capture_ring_;
     std::unique_ptr<OutboundRing> outbound_ring_;

@@ -76,22 +76,24 @@ size_t source_capture_ring_bytes(const SourceRoleConfig& config) {
 
 /// @brief Message bytes each outbound item of a config is acquired with: the chunk header, the
 /// largest payload and AEAD_TAG_SIZE of room for the in-place encrypt's tag. The largest payload is
-/// the PCM chunk, which a FLAC or OPUS role still streams to a server that does not list its
-/// codec, or the codec's largest output when that is larger (an Opus packet can outgrow a short
-/// chunk's PCM, and a FLAC frame of incompressible audio always outgrows it).
+/// the PCM chunk, which a FLAC role streams to a server that does not list flac and an OPUS role
+/// to one that lists neither, or the largest output of an encoder the config has when that is
+/// larger (an Opus packet
+/// can outgrow a short chunk's PCM, and a FLAC frame of incompressible audio always outgrows it).
 static size_t chunk_message_bytes(const SourceRoleConfig& config, size_t chunk_bytes,
                                   const FlacSourceEncoder* flac_encoder) {
     size_t payload = chunk_bytes;
     if (config.codec == SendspinCodecFormat::OPUS) {
-        payload = std::max(chunk_bytes, OpusSourceEncoder::MAX_PACKET_BYTES);
-    } else if (config.codec == SendspinCodecFormat::FLAC) {
-        payload = std::max(chunk_bytes, flac_encoder->max_payload_bytes());
+        payload = std::max(payload, OpusSourceEncoder::MAX_PACKET_BYTES);
+    }
+    if (flac_encoder != nullptr) {
+        payload = std::max(payload, flac_encoder->max_payload_bytes());
     }
     return SOURCE_CHUNK_HEADER_SIZE + payload + AEAD_TAG_SIZE;
 }
 
 SourceTask::SourceTask(SourceRole::Impl* role)
-    : flac_encoder_(role->config.codec == SendspinCodecFormat::FLAC
+    : flac_encoder_(role->config.codec != SendspinCodecFormat::PCM
                         ? std::make_unique<FlacSourceEncoder>(role->config)
                         : nullptr),
       role_(role),
@@ -413,8 +415,8 @@ std::optional<std::string_view> SourceTask::codec_header(SendspinCodecFormat cod
 }
 
 SourceEncoder* SourceTask::encoder_for(SendspinCodecFormat codec) {
-    // A codec is chosen only for a config of that codec (SourceRole::Impl::choose_codec()), whose
-    // task has the encoder
+    // A codec is chosen only for a config that has its encoder (SourceRole::Impl::choose_codec()):
+    // opus for an OPUS config, flac for a FLAC or OPUS one
     if (codec == SendspinCodecFormat::OPUS && this->opus_encoder_ != nullptr) {
         return this->opus_encoder_.get();
     }

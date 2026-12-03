@@ -33,9 +33,9 @@ class ProtocolTask;
 class SendspinArenaAllocator;
 class SendspinClient;
 class SendspinConnection;
-enum class SourceCommand : uint8_t;
 struct ClientHelloMessage;
 struct ClientStateMessage;
+struct ServerSourceCommandObject;
 
 /// @brief Stream lifecycle events the protocol task queues for the main loop
 enum class SourceStreamEventType : uint8_t {
@@ -79,7 +79,8 @@ struct SourceRole::Impl : RoleTeardown {
     /// (roles/source/v1.md "Source command semantics")
     /// @param may_start Whether the adopted client/state snapshot reports the client available
     /// and `conn` declares 'playback'; a start is ignored otherwise.
-    void handle_server_command(SourceCommand command, SendspinConnection& conn, bool may_start);
+    void handle_server_command(const ServerSourceCommandObject& command, SendspinConnection& conn,
+                               bool may_start);
     /// @brief Clears any pending authorization and closes the open stream, sending
     /// client-stream/end on `conn` when the stream is open there, or owing it to the next
     /// activation inside a quiet window.
@@ -118,14 +119,16 @@ struct SourceRole::Impl : RoleTeardown {
     // Helpers
     // ========================================
 
-    /// @brief Sends client-stream/start on `conn` and opens the gate, if an opening is authorized
-    /// there and `conn` is time-synced (chunks are stamped through its filter) and outside a
-    /// quiet window.
+    /// @brief Acts on an opening authorized on `conn` once `conn` is time-synced (chunks are
+    /// stamped through its filter) and outside a quiet window: sends client-stream/start and
+    /// opens the gate, or declines it when choose_codec() finds no format.
     void try_open(SendspinConnection& conn);
     /// @brief The codec of a stream opened on `conn`: the configured one when the server lists it
-    /// (roles/source/v1.md "server/hello source@v1 support object"), otherwise pcm, which every
-    /// server accepts
-    SendspinCodecFormat choose_codec(const SendspinConnection& conn) const;
+    /// (roles/source/v1.md "server/hello source@v1 support object"), otherwise flac for an OPUS
+    /// role, and pcm for a FLAC role or when flac is not listed either. After an unsupported_format
+    /// stop on `conn`, only a baseline format: flac in place of opus, and nullopt (decline) when
+    /// the capture format is outside the baseline set.
+    std::optional<SendspinCodecFormat> choose_codec(const SendspinConnection& conn) const;
     /// @brief Closes the gate on the current generation
     void close_gate();
     /// @brief Queues a stream lifecycle event stamped with the current teardown generation
@@ -152,13 +155,17 @@ struct SourceRole::Impl : RoleTeardown {
 
     // 32-bit fields
     /// Instance id of the connection a pending authorization is for; 0 for none. Protocol task,
-    /// like the next two.
+    /// like the next three.
     uint32_t authorized_connection_id{0};
     /// Instance id of the connection the open stream belongs to; 0 while closed.
     uint32_t open_connection_id{0};
     /// Instance id of the connection a close inside its quiet window owes client-stream/end; 0
     /// for none.
     uint32_t owed_end_connection_id{0};
+    /// Instance id of the connection whose server sent an unsupported_format stop, on which
+    /// streams announce only a baseline format (choose_codec()); 0 for none. Kept across role
+    /// teardowns: it describes that connection's server.
+    uint32_t baseline_connection_id{0};
     /// write_audio()'s gate: SOURCE_GATE_OPEN while a stream is open, and the stream generation
     /// below it. Written by the protocol task (or the main loop in stop() once it is joined) with
     /// release; read with acquire by the capture thread and the source task, and by the protocol

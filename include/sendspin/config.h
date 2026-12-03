@@ -800,11 +800,12 @@ struct SourceRoleConfig {
     // 8-bit fields
     /// @brief Codec the role streams in: PCM (the capture bytes, untouched), FLAC (each chunk
     /// encoded losslessly into one FLAC frame), or OPUS (each chunk encoded into one CELT-only
-    /// packet; needs SENDSPIN_ENABLE_OPUS). A FLAC or OPUS role streams PCM to a server whose
-    /// server/hello does not list its codec (roles/source/v1.md "server/hello source@v1 support
-    /// object"). FLAC costs the micro-flac encoder (about 2 KB) and a chunk of scratch. OPUS costs
-    /// the encoder state plus the source task's own micro-opus scratch arena (about 120 KB,
-    /// PSRAM-preferring, allocated before the first opus chunk is encoded).
+    /// packet; needs SENDSPIN_ENABLE_OPUS). An OPUS role streams FLAC to a server whose
+    /// server/hello does not list opus, and PCM to one that lists neither; a FLAC role streams PCM
+    /// to one that does not list flac (roles/source/v1.md "server/hello source@v1 support object").
+    /// FLAC costs the micro-flac encoder (about 2 KB) and a chunk of scratch. OPUS costs that FLAC
+    /// encoder too, plus the Opus encoder state and the source task's own micro-opus scratch arena
+    /// (about 120 KB, PSRAM-preferring, allocated before the first opus chunk is encoded).
     SendspinCodecFormat codec{SendspinCodecFormat::PCM};
 
     /// @brief Opus encoder complexity, at most MAX_OPUS_COMPLEXITY. Ignored (and not validated)

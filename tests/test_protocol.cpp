@@ -2534,30 +2534,41 @@ TEST(Protocol, FormatClientStreamEndHasEmptyPayload) {
 }
 
 // roles/source/v1.md "server/command source object": command is required with no default, so a
-// source object with it missing, unknown, or of the wrong type is rejected as a whole. The source
-// and player objects are parsed independently: either one being malformed leaves the other.
+// source object with it missing, unknown, or of the wrong type is rejected as a whole.
+// unsupported_format is read only with stop, and only as a JSON boolean; anything else leaves it
+// false and keeps the command. The source and player objects are parsed independently: either
+// one being malformed leaves the other.
 TEST(Protocol, ServerCommandSourceValidation) {
     struct Row {
         const char* payload;
         std::optional<SourceCommand> source;
+        bool unsupported_format;
         bool player;
     };
     const Row rows[] = {
         // Control: both commands parse.
-        {R"({"source":{"command":"start"}})", SourceCommand::START, false},
-        {R"({"source":{"command":"stop"}})", SourceCommand::STOP, false},
-        {R"({"source":{}})", std::nullopt, false},
-        {R"({"source":{"command":"pause"}})", std::nullopt, false},
-        {R"({"source":{"command":1}})", std::nullopt, false},
-        {R"({"source":"start"})", std::nullopt, false},
+        {R"({"source":{"command":"start"}})", SourceCommand::START, false, false},
+        {R"({"source":{"command":"stop"}})", SourceCommand::STOP, false, false},
+        {R"({"source":{"command":"stop","unsupported_format":true}})", SourceCommand::STOP, true,
+         false},
+        {R"({"source":{"command":"stop","unsupported_format":false}})", SourceCommand::STOP, false,
+         false},
+        {R"({"source":{"command":"stop","unsupported_format":1}})", SourceCommand::STOP, false,
+         false},
+        {R"({"source":{"command":"start","unsupported_format":true}})", SourceCommand::START,
+         false, false},
+        {R"({"source":{}})", std::nullopt, false, false},
+        {R"({"source":{"command":"pause"}})", std::nullopt, false, false},
+        {R"({"source":{"command":1}})", std::nullopt, false, false},
+        {R"({"source":"start"})", std::nullopt, false, false},
         // No source object at all.
-        {R"({"player":{"command":"volume","volume":5}})", std::nullopt, true},
+        {R"({"player":{"command":"volume","volume":5}})", std::nullopt, false, true},
         // A malformed source object beside a valid player command keeps the player command.
         {R"({"player":{"command":"volume","volume":5},"source":{"command":"pause"}})",
-         std::nullopt, true},
+         std::nullopt, false, true},
         // A malformed player object beside a valid source command keeps the source command.
         {R"({"player":{"command":"teleport"},"source":{"command":"start"}})",
-         SourceCommand::START, false},
+         SourceCommand::START, false, false},
     };
     for (const Row& row : rows) {
         SCOPED_TRACE(row.payload);
@@ -2565,11 +2576,12 @@ TEST(Protocol, ServerCommandSourceValidation) {
         JsonObject root;
         ASSERT_TRUE(parse(std::string(R"({"type":"server/command","payload":)") + row.payload + "}",
                           doc, root));
-        SourceCommand cmd{};
+        ServerSourceCommandObject cmd;
         const bool parsed = process_server_command_source(root, &cmd);
         ASSERT_EQ(parsed, row.source.has_value());
         if (parsed) {
-            EXPECT_EQ(cmd, row.source.value());
+            EXPECT_EQ(cmd.command, row.source.value());
+            EXPECT_EQ(cmd.unsupported_format, row.unsupported_format);
         }
         ServerCommandMessage player_msg;
         const bool player_parsed = process_server_command_message(root, &player_msg);

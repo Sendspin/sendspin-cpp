@@ -1020,6 +1020,13 @@ inline std::optional<SourceCommand> source_command_from_string(std::string_view 
     return std::nullopt;
 }
 
+/// @brief A server/command source object (roles/source/v1.md "server/command source object")
+struct ServerSourceCommandObject {
+    SourceCommand command{};
+    /// The server does not accept the announced format; read only with STOP.
+    bool unsupported_format{false};
+};
+
 /// @brief Source state reported in client/state (roles/source/v1.md "client/state source
 /// object"), whose signal is required
 struct ClientSourceStateObject {
@@ -1345,7 +1352,7 @@ bool process_server_command_message(JsonObject root, ServerCommandMessage* cmd_m
 
 /// @brief Parses the source section of a server/command JSON message; false when the section
 /// is absent or invalid
-bool process_server_command_source(JsonObject root, SourceCommand* source_cmd);
+bool process_server_command_source(JsonObject root, ServerSourceCommandObject* source_cmd);
 
 /// @brief Reads a text field of a server/state metadata object, at most `cap` bytes
 /// (roles/metadata/v1.md "server/state metadata object"). While not `strict`, a longer one is cut

@@ -158,7 +158,8 @@ Notes per task:
   rounded up.
 - source, Opus: `quant_partition()` nests four levels deeper than charged, 576 bytes more, so
   5,168 + 576 = 5,744, + 384 = 6,128. Rounding up to 6,144 would leave 16 bytes of slack for the
-  uncounted `std::thread` entry frames, so the default takes one more 512-byte step, 6,656.
+  uncounted `std::thread` entry frames, so the default takes one more 512-byte step, 6,656. It
+  also covers the FLAC encode an `OPUS` config falls back to (source, FLAC below).
 - source, FLAC: the task's whole bound is the Opus encode, which a FLAC config never runs (GCC
   devirtualizes the encoder calls speculatively, so `edges.json` cannot leave it out), so the
   FLAC chain is measured from its own root, `FlacSourceEncoder::encode()` (`tasks.json`'s
