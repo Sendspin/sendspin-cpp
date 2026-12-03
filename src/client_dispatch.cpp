@@ -212,7 +212,7 @@ uint32_t SendspinClient::protocol_tick() {
         const InboundItemHeader* header = inbound_item_header(item);
         SendspinConnection* conn = nullptr;
         for (auto& candidate : connections) {
-            if (static_cast<uint32_t>(candidate->get_instance_id()) == header->connection_id) {
+            if (candidate->get_instance_id() == header->connection_id) {
                 conn = candidate.get();
                 break;
             }

@@ -284,7 +284,7 @@ void SourceRole::Impl::handle_server_command(SourceCommand command, SendspinConn
 
 void SourceRole::Impl::end_stream(SendspinConnection* conn) {
     this->authorized_connection_id = 0;
-    const uint64_t stream_connection_id = this->open_connection_id;
+    const uint32_t stream_connection_id = this->open_connection_id;
     if (stream_connection_id == 0) {
         return;  // roles/source/v1.md "Source command semantics": nothing open, so ignored
     }

@@ -160,9 +160,7 @@ struct InboundItemHeader {
     /// Storage offset of the next item in the same consumer list, or INBOUND_LIST_END; guarded by
     /// the list's mutex.
     uint32_t next;
-    /// Low 32 bits of SendspinConnection::get_instance_id(): the connection the item arrived on.
-    /// Instance ids are process-unique and monotonic, so the low word only repeats after 2^32
-    /// connections, far beyond any item's life.
+    /// SendspinConnection::get_instance_id() of the connection the item arrived on.
     uint32_t connection_id;
     /// Low 32 bits of platform_time_us() when the transport received the message. An item lives
     /// far less than the 2^32 us (about 71 minutes) wrap, so the full time is recovered against

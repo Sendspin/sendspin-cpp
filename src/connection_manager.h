@@ -985,12 +985,12 @@ private:
     /// Earliest time (us) to attempt another WS server start after a failure. Reset by start() on
     /// the main loop before the protocol task runs, then protocol task only.
     int64_t ws_server_start_retry_time_us_{0};
+
+    // 32-bit fields
     /// get_instance_id() of the connection the published slots were last filled from
     /// (refresh_published_state()), 0 for none: an id rather than an address, which a later
     /// connection could reuse. Protocol task only.
-    uint64_t published_primary_id_{0};
-
-    // 32-bit fields
+    uint32_t published_primary_id_{0};
     // Dynamic-pairing-code rounds run since the last verified server_kc (pairing.md "Rounds").
     // Not partitioned by server_id or source address, and not persisted: the limit gates how
     // fast an attacker can guess within one boot, which a reboot does not shorten. Protocol task
