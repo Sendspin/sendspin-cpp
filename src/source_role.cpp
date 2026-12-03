@@ -116,6 +116,16 @@ static bool validate_flac_config(const SourceRoleConfig& config) {
     return true;
 }
 
+/// @brief Whether the capture format is one every server accepts as flac or pcm: 16 or 24 bit, 1
+/// or 2 channels, and 16000, 44100, or 48000 Hz (roles/source/v1.md "server/hello source@v1
+/// support object")
+static bool in_baseline_format(const SourceRoleConfig& config) {
+    return (config.bit_depth == 16 || config.bit_depth == 24) &&
+           (config.channels == 1 || config.channels == 2) &&
+           (config.sample_rate == 16000 || config.sample_rate == 44100 ||
+            config.sample_rate == 48000);
+}
+
 // ============================================================================
 // Impl constructor / destructor
 // ============================================================================
@@ -180,6 +190,13 @@ bool SourceRole::Impl::validate_config(const SourceRoleConfig& config) {
                 " Hz is unusable",
                 config.capture_buffer_ms, config.sample_rate);
         valid = false;
+    }
+    if (valid && !in_baseline_format(config)) {
+        SS_LOGW(TAG,
+                "Source format %u bit, %u channels, %" PRIu32
+                " Hz is outside the set every server accepts; a server that refuses it has its "
+                "starts declined",
+                config.bit_depth, config.channels, config.sample_rate);
     }
     return valid;
 }
@@ -253,9 +270,16 @@ void SourceRole::Impl::build_state_fields(ClientStateMessage& msg) const {
 // Impl: Protocol-task half
 // ============================================================================
 
-void SourceRole::Impl::handle_server_command(SourceCommand command, SendspinConnection& conn,
-                                             bool may_start) {
-    if (command == SourceCommand::STOP) {
+void SourceRole::Impl::handle_server_command(const ServerSourceCommandObject& command,
+                                             SendspinConnection& conn, bool may_start) {
+    if (command.command == SourceCommand::STOP) {
+        if (command.unsupported_format) {
+            // roles/source/v1.md "server/hello source@v1 support object": later starts on this
+            // connection announce a baseline format, or are declined
+            SS_LOGI(TAG, "The server refused the announced format; later starts on this connection "
+                         "use a baseline format or are declined");
+            this->baseline_connection_id = conn.get_instance_id();
+        }
         this->end_stream(&conn);
         return;
     }
@@ -414,15 +438,23 @@ void SourceRole::Impl::try_open(SendspinConnection& conn) {
         !conn.first_activate_received()) {
         return;  // Waits: send_chunks() retries on every tick
     }
+    const std::optional<SendspinCodecFormat> codec = this->choose_codec(conn);
+    if (!codec.has_value()) {
+        // roles/source/v1.md "Source command semantics": clears the authorization and sends
+        // client-stream/end without opening a stream
+        SS_LOGW(TAG, "Declining source start: the capture format is outside the baseline set");
+        this->authorized_connection_id = 0;
+        this->send_stream_end(conn);
+        return;
+    }
     // roles/source/v1.md "Source command semantics": a start authorizes at most one opening.
     this->authorized_connection_id = 0;
-    const SendspinCodecFormat codec = this->choose_codec(conn);
     ClientStreamStartMessage start_msg;
-    start_msg.codec = codec;
+    start_msg.codec = *codec;
     start_msg.channels = this->config.channels;
     start_msg.sample_rate = this->config.sample_rate;
     start_msg.bit_depth = this->config.bit_depth;
-    start_msg.codec_header = this->task->codec_header(codec);
+    start_msg.codec_header = this->task->codec_header(*codec);
     JsonDocument json = make_json_document(*this->json_arena);
     build_client_stream_start_message(&start_msg, json);
     if (conn.send_json(json) != SsErr::OK) {
@@ -437,18 +469,29 @@ void SourceRole::Impl::try_open(SendspinConnection& conn) {
     if (generation == 0) {
         generation = 1;
     }
-    this->stream_codec.store(codec, std::memory_order_relaxed);
+    this->stream_codec.store(*codec, std::memory_order_relaxed);
     this->stream_gate.store(SOURCE_GATE_OPEN | generation, std::memory_order_release);
     this->open_connection_id = conn.get_instance_id();
     this->enqueue_stream_event(SourceStreamEventType::STREAMING_STARTED);
 }
 
-SendspinCodecFormat SourceRole::Impl::choose_codec(const SendspinConnection& conn) const {
-    // roles/source/v1.md "client/hello source@v1 support object": a source announces only a codec
-    // the server lists, and every server accepts pcm.
-    if (this->config.codec != SendspinCodecFormat::PCM &&
-        conn.server_accepts_source_codec(this->config.codec)) {
-        return this->config.codec;
+std::optional<SendspinCodecFormat> SourceRole::Impl::choose_codec(
+    const SendspinConnection& conn) const {
+    const bool baseline_only = this->baseline_connection_id == conn.get_instance_id();
+    if (baseline_only && !in_baseline_format(this->config)) {
+        return std::nullopt;
+    }
+    // roles/source/v1.md "server/hello source@v1 support object": a source announces only a codec
+    // the server lists, every server accepts flac and pcm, and the baseline set holds only those
+    // two. An OPUS role falls back to flac, which still compresses.
+    const SendspinCodecFormat codec = this->config.codec;
+    if (codec == SendspinCodecFormat::OPUS && !baseline_only &&
+        conn.server_accepts_source_codec(SendspinCodecFormat::OPUS)) {
+        return SendspinCodecFormat::OPUS;
+    }
+    if (codec != SendspinCodecFormat::PCM &&
+        conn.server_accepts_source_codec(SendspinCodecFormat::FLAC)) {
+        return SendspinCodecFormat::FLAC;
     }
     return SendspinCodecFormat::PCM;
 }

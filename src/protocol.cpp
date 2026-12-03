@@ -661,18 +661,24 @@ bool process_server_command_message(JsonObject root, ServerCommandMessage* cmd_m
 
 // A standalone section parser, like the server/state sections below, so a malformed source
 // object never affects the player command the same message carries.
-bool process_server_command_source(JsonObject root, SourceCommand* source_cmd) {
+bool process_server_command_source(JsonObject root, ServerSourceCommandObject* source_cmd) {
     if (source_cmd == nullptr || !root["payload"]["source"].is<JsonObject>()) {
         return false;
     }
+    JsonObject source_object = root["payload"]["source"];
     // roles/source/v1.md "server/command source object": command is required, with no default.
-    auto command = read_enum_field(root["payload"]["source"]["command"], "command",
-                                   source_command_from_string);
+    auto command = read_enum_field(source_object["command"], "command", source_command_from_string);
     if (!command) {
         SS_LOGW(TAG, "Rejecting server/command source object: missing or invalid 'command'");
         return false;
     }
-    *source_cmd = command.value();
+    *source_cmd = ServerSourceCommandObject{.command = command.value()};
+    // roles/source/v1.md "server/command source object": unsupported_format only with stop
+    if (source_cmd->command == SourceCommand::STOP) {
+        source_cmd->unsupported_format =
+            read_bool_field(source_object["unsupported_format"], "unsupported_format")
+                .value_or(false);
+    }
     return true;
 }
 

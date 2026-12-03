@@ -1200,6 +1200,98 @@ TEST(SourceStream, AStartOpensOnlyARunningRole) {
     }
 }
 
+// roles/source/v1.md "server/hello source@v1 support object": after a stop with
+// unsupported_format, later starts on that connection announce a format every server accepts
+// (flac or pcm at 16 or 24 bit, 1 or 2 channels, 16000, 44100, or 48000 Hz), so an opus source
+// falls back to flac, or are declined with client-stream/end (roles/source/v1.md "Source command
+// semantics") when the capture format is outside that set. The refusal binds only the
+// connection it came on.
+TEST(SourceStream, AnUnsupportedFormatStopLimitsLaterStartsToTheBaselineSet) {
+    enum class Step : uint8_t { START, STOP, REFUSE, RECONNECT };
+    using enum Step;
+    struct Row {
+        const char* name;
+        SourceRoleConfig config;
+        std::vector<Step> steps;
+        std::vector<std::string> wire;
+        std::vector<std::string> codecs;  // The codec of each client-stream/start
+    };
+    const auto with = [](auto configure) {
+        SourceRoleConfig config;
+        configure(config);
+        return config;
+    };
+    const SourceRoleConfig opus =
+        with([](SourceRoleConfig& c) { c.codec = SendspinCodecFormat::OPUS; });
+    const SourceRoleConfig flac =
+        with([](SourceRoleConfig& c) { c.codec = SendspinCodecFormat::FLAC; });
+    const SourceRoleConfig rate_96k = with([](SourceRoleConfig& c) { c.sample_rate = 96000; });
+    const SourceRoleConfig bits_32 = with([](SourceRoleConfig& c) { c.bit_depth = 32; });
+    const SourceRoleConfig channels_3 = with([](SourceRoleConfig& c) { c.channels = 3; });
+    const Row rows[] = {
+        {"Control: a plain stop leaves opus announced", opus, {START, STOP, START},
+         {"0 start", "1 end", "2 start"}, {"opus", "opus"}},
+        {"an opus source announces flac after a refusal", opus, {START, REFUSE, START},
+         {"0 start", "1 end", "2 start"}, {"opus", "flac"}},
+        {"a flac source keeps flac after a refusal", flac, {START, REFUSE, START},
+         {"0 start", "1 end", "2 start"}, {"flac", "flac"}},
+        {"Control: a plain stop leaves 96 kHz announced", rate_96k, {START, STOP, START},
+         {"0 start", "1 end", "2 start"}, {"pcm", "pcm"}},
+        {"96 kHz is declined after a refusal", rate_96k, {START, REFUSE, START},
+         {"0 start", "1 end", "2 end"}, {"pcm"}},
+        {"32 bit is declined after a refusal", bits_32, {START, REFUSE, START},
+         {"0 start", "1 end", "2 end"}, {"pcm"}},
+        {"3 channels are declined after a refusal", channels_3, {START, REFUSE, START},
+         {"0 start", "1 end", "2 end"}, {"pcm"}},
+        {"the next connection is not bound by the refusal", rate_96k,
+         {START, REFUSE, RECONNECT, START}, {"0 start", "1 end", "3 start"}, {"pcm", "pcm"}},
+    };
+    const std::string hello =
+        R"({"type":"server/hello","payload":{"name":"Stand-in","source@v1_support":)"
+        R"({"supported_codecs":["pcm","flac","opus"]}}})";
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        if (row.config.codec == SendspinCodecFormat::OPUS && !OPUS_ENABLED) {
+            continue;
+        }
+        SourceStandIn rig(true, row.config);
+        rig.deliver(hello);
+        for (size_t i = 0; i < row.steps.size(); ++i) {
+            switch (row.steps[i]) {
+                case START:
+                    rig.deliver(source_command_json("start"));
+                    break;
+                case STOP:
+                    rig.deliver(source_command_json("stop"));
+                    break;
+                case REFUSE:
+                    rig.deliver(R"({"type":"server/command","payload":{"source":)"
+                                R"({"command":"stop","unsupported_format":true}}})");
+                    break;
+                case RECONNECT:
+                    rig.conn().detach_inbound();
+                    rig.tick();
+                    rig.connect(true);
+                    rig.deliver(hello);
+                    break;
+            }
+            rig.tick();
+            rig.collect(static_cast<int>(i));
+        }
+        EXPECT_EQ(rig.wire, row.wire);
+        std::vector<std::string> codecs;
+        for (const std::string& start : rig.stream_starts) {
+            JsonDocument doc;
+            ASSERT_FALSE(deserializeJson(doc, start));
+            codecs.push_back(doc["codec"].as<std::string>());
+        }
+        EXPECT_EQ(codecs, row.codecs);
+        EXPECT_EQ(rig.listener.starts, static_cast<int>(row.codecs.size()));
+        EXPECT_EQ(rig.source->is_streaming(),
+                  !row.wire.empty() && row.wire.back().ends_with("start"));
+    }
+}
+
 // Captured audio reaches the server as a type 12 binary message: the server-clock time of its
 // first sample, mapped through the stream connection's own filter, then the captured bytes
 // untouched. The source task is the real one; the test thread plays the capture thread and the
@@ -1692,9 +1784,10 @@ TEST(SourceOpusEncoder, AFailureLogsOncePerEpisode) {
 
 // roles/source/v1.md "client-stream/start", codec framing: each chunk is exactly one Opus packet,
 // which decodes to the chunk's frames. The outbound item records the packet's length and is
-// reserved at the larger of an Opus packet's worst case and the PCM chunk (an OPUS role streams
-// PCM to a server without opus), and the stamp names the first sample the decoder emits: the
-// chunk's first captured sample less the encoder's lookahead.
+// reserved at the larger of an Opus packet's worst case and the FLAC fallback's (an OPUS role
+// streams FLAC to a server without opus), whose frame of incompressible audio outgrows the PCM
+// chunk, and the stamp names the first sample the decoder emits: the chunk's first captured
+// sample less the encoder's lookahead.
 TEST(SourceOpusChunks, EachChunkIsOnePacketReservedAtTheWorstCase) {
     struct Row {
         const char* name;
@@ -1702,16 +1795,16 @@ TEST(SourceOpusChunks, EachChunkIsOnePacketReservedAtTheWorstCase) {
         uint8_t channels;
         uint32_t chunk_ms;
         uint32_t bitrate;
-        size_t reserved_payload;
+        bool flac_frame_is_larger;
         bool packet_outgrows_pcm;
     };
     const Row rows[] = {
-        {"Control: the defaults, 20 ms of 48 kHz stereo", 48000, 2, 20,
-         SourceRoleConfig::DEFAULT_OPUS_BITRATE, OpusSourceEncoder::MAX_PACKET_BYTES, false},
-        {"5 ms of 8 kHz mono at the top bitrate: a packet outgrows its 80 bytes of PCM", 8000, 1, 5,
-         SourceRoleConfig::MAX_OPUS_BITRATE, OpusSourceEncoder::MAX_PACKET_BYTES, true},
-        {"60 ms of 48 kHz stereo: the PCM chunk is the larger", 48000, 2, 60,
-         SourceRoleConfig::DEFAULT_OPUS_BITRATE, 11520, false},
+        {"Control: 5 ms of 8 kHz mono at the top bitrate: a packet outgrows its 80 bytes of PCM",
+         8000, 1, 5, SourceRoleConfig::MAX_OPUS_BITRATE, false, true},
+        {"the defaults, 20 ms of 48 kHz stereo: the FLAC frame is the larger", 48000, 2, 20,
+         SourceRoleConfig::DEFAULT_OPUS_BITRATE, true, false},
+        {"60 ms of 48 kHz stereo: the FLAC frame is the larger", 48000, 2, 60,
+         SourceRoleConfig::DEFAULT_OPUS_BITRATE, true, false},
     };
     for (const Row& row : rows) {
         SCOPED_TRACE(row.name);
@@ -1723,8 +1816,13 @@ TEST(SourceOpusChunks, EachChunkIsOnePacketReservedAtTheWorstCase) {
         ASSERT_TRUE(SourceRole::Impl::validate_config(config));
         CaptureRig rig(config);
         install_opus_encoder(rig, config);
+        const size_t flac_payload = FlacSourceEncoder::max_payload_bytes(config);
+        EXPECT_GT(flac_payload, source_chunk_bytes(config));
+        EXPECT_EQ(flac_payload > OpusSourceEncoder::MAX_PACKET_BYTES, row.flac_frame_is_larger);
+        const size_t reserved_payload =
+            row.flac_frame_is_larger ? flac_payload : OpusSourceEncoder::MAX_PACKET_BYTES;
         EXPECT_EQ(rig.task.chunk_message_bytes_,
-                  SOURCE_CHUNK_HEADER_SIZE + row.reserved_payload + AEAD_TAG_SIZE);
+                  SOURCE_CHUNK_HEADER_SIZE + reserved_payload + AEAD_TAG_SIZE);
 
         const size_t chunk_bytes = source_chunk_bytes(config);
         const auto chunk_frames = static_cast<int>(chunk_bytes / (2U * row.channels));
@@ -1933,11 +2031,12 @@ TEST(SourceOpusStream, EachRunWarmsUpItsOwnThread) {
         << "the second run's thread was not warmed up";
 }
 
-// roles/source/v1.md "client/hello source@v1 support object": a source announces only a codec
-// the server lists, and every server accepts pcm. An OPUS role streams Opus, announced with no
-// codec_header, to a server whose server/hello lists it, ignoring codec ids it does not know, and
-// the same capture as pcm otherwise. The protocol task and the server are played on the test
-// thread; the source task is the real one.
+// roles/source/v1.md "server/hello source@v1 support object": a source announces only a codec
+// the server lists, and every server accepts flac and pcm. An OPUS role streams Opus, announced
+// with no codec_header, to a server whose server/hello lists it, ignoring codec ids it does not
+// know; otherwise it streams the same capture as flac, with its codec header, to a server listing
+// flac, and as pcm to one that sends no support object. The protocol task and the server are
+// played on the test thread; the source task is the real one.
 TEST(SourceOpusStream, OpusIsAnnouncedOnlyWhenTheServerListsIt) {
     struct Row {
         const char* name;
@@ -1950,7 +2049,7 @@ TEST(SourceOpusStream, OpusIsAnnouncedOnlyWhenTheServerListsIt) {
          "opus"},
         {"an unknown codec id beside opus is ignored", SendspinCodecFormat::OPUS,
          R"(["pcm","x-future","flac","opus"])", "opus"},
-        {"the server lists pcm and flac", SendspinCodecFormat::OPUS, R"(["pcm","flac"])", "pcm"},
+        {"the server lists pcm and flac", SendspinCodecFormat::OPUS, R"(["pcm","flac"])", "flac"},
         {"the server sends no source@v1 support object", SendspinCodecFormat::OPUS, std::nullopt,
          "pcm"},
         {"a pcm role to a server listing opus", SendspinCodecFormat::PCM,
@@ -1970,9 +2069,12 @@ TEST(SourceOpusStream, OpusIsAnnouncedOnlyWhenTheServerListsIt) {
         rig.tick();
         rig.collect(0);
         ASSERT_EQ(rig.stream_starts.size(), 1U);
-        EXPECT_EQ(rig.stream_starts[0],
-                  std::string(R"({"codec":")") + row.announced +
-                      R"(","channels":2,"sample_rate":48000,"bit_depth":16})");
+        JsonDocument start;
+        ASSERT_FALSE(deserializeJson(start, rig.stream_starts[0]));
+        const std::string announced = row.announced;
+        EXPECT_EQ(start["codec"].as<std::string>(), announced);
+        EXPECT_EQ(start["codec_header"].is<std::string>(), announced == "flac");
+        EXPECT_EQ(start["sample_rate"].as<uint32_t>(), 48000U);
 
         const int64_t capture_us = platform_time_us();
         const std::vector<uint8_t> pcm = noise_bytes(2 * WRITE_BYTES, 1);
@@ -1988,11 +2090,14 @@ TEST(SourceOpusStream, OpusIsAnnouncedOnlyWhenTheServerListsIt) {
 
         const std::vector<uint8_t>& chunk = rig.chunks.front();
         const std::vector<uint8_t> payload(chunk.begin() + SOURCE_CHUNK_HEADER_SIZE, chunk.end());
-        const bool opus = std::string(row.announced) == "opus";
+        const bool opus = announced == "opus";
+        const std::vector<uint8_t> captured(pcm.begin(), pcm.begin() + CHUNK_BYTES);
         if (opus) {
             EXPECT_EQ(opus_packet_frames(payload, 48000, 2), 960);
+        } else if (announced == "flac") {
+            EXPECT_EQ(decode_flac(start["codec_header"].as<std::string>(), {payload}), captured);
         } else {
-            EXPECT_EQ(payload, std::vector<uint8_t>(pcm.begin(), pcm.begin() + CHUNK_BYTES));
+            EXPECT_EQ(payload, captured);
         }
         EXPECT_EQ(be64_to_host(chunk.data() + 1),
                   rig.conn().time_filter().compute_server_time(capture_us - (opus ? 2500 : 0)));

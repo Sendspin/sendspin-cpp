@@ -181,7 +181,9 @@ source_config.codec = SendspinCodecFormat::PCM;  // or FLAC, or OPUS with SENDSP
 auto& source = client.add_source(source_config);
 ```
 
-An invalid config (see [SourceRoleConfig](#sourceroleconfig)) leaves the role inert; a valid config whose buffers cannot be allocated fails `client.start()` instead. A `FLAC` or `OPUS` role streams its codec only to a server whose `server/hello` lists it, and the same capture as PCM otherwise.
+An invalid config (see [SourceRoleConfig](#sourceroleconfig)) leaves the role inert; a valid config whose buffers cannot be allocated fails `client.start()` instead. A `FLAC` or `OPUS` role streams its codec only to a server whose `server/hello` lists it. Otherwise an `OPUS` role streams the same capture as FLAC, which every server accepts and which still compresses, and a `FLAC` role streams it as PCM.
+
+Every server accepts FLAC and PCM at 16 or 24 bit, 1 or 2 channels, and 16000, 44100, or 48000 Hz (roles/source/v1.md "server/hello source@v1 support object"); `add_source()` logs a warning for a config outside that set. A server that refuses an announced format stops the stream with `unsupported_format`, and the role's later starts on that connection announce a format within the set (FLAC in place of Opus) or, when the capture format is outside it, are declined with `client-stream/end`.
 
 Feed the capture to `write_audio()` from one capture thread, with the capture time of each buffer's first sample on the client's clock (`SendspinClient::now_us()`), or 0 to have the write stamped as ending now. Interleave the channels in FLAC order for every codec (roles/source/v1.md "client-stream/start source object"): left, right for stereo; front left, front right, front center, LFE, back left, back right for 5.1.
 
@@ -1559,7 +1561,7 @@ Configuration passed to `client.add_source()`. A value that breaks any rule belo
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `codec` | `SendspinCodecFormat` | `PCM` | `PCM` sends the capture bytes untouched; `FLAC` encodes each chunk losslessly into one FLAC frame; `OPUS` encodes each chunk into one CELT-only Opus packet (needs `SENDSPIN_ENABLE_OPUS`). `FLAC` costs the micro-flac encoder (about 2 KB) and a chunk of scratch. `OPUS` costs the encoder state plus a micro-opus scratch arena for the source task (about 120 KB, PSRAM-preferring, allocated before the first Opus chunk is encoded), separate from the one the player's sync task holds. |
+| `codec` | `SendspinCodecFormat` | `PCM` | `PCM` sends the capture bytes untouched; `FLAC` encodes each chunk losslessly into one FLAC frame; `OPUS` encodes each chunk into one CELT-only Opus packet (needs `SENDSPIN_ENABLE_OPUS`). `FLAC` costs the micro-flac encoder (about 2 KB) and a chunk of scratch. `OPUS` costs that FLAC encoder too (its fallback), plus the encoder state and a micro-opus scratch arena for the source task (about 120 KB, PSRAM-preferring, allocated before the first Opus chunk is encoded), separate from the one the player's sync task holds. |
 | `sample_rate` | `uint32_t` | `48000` | Capture rate in Hz, more than 0. `OPUS` takes 8000, 12000, 16000, 24000, or 48000. |
 | `channels` | `uint8_t` | `2` | Capture channel count, 1 to 8 (1 or 2 for `OPUS`) |
 | `bit_depth` | `uint8_t` | `16` | 16, 24 (3 packed bytes), or 32; `OPUS` takes 16 |

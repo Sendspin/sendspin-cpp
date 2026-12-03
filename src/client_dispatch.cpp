@@ -742,7 +742,7 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
             const bool take_source =
                 this->source_ &&
                 role_accepts_traffic(*this->connection_manager_, conn, SendspinRole::SOURCE);
-            SourceCommand source_cmd{};
+            ServerSourceCommandObject source_cmd;
             bool source_valid = false;
 #endif
             parsed.extract([&]([[maybe_unused]] JsonObject root) {
