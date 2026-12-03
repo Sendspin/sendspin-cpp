@@ -142,6 +142,9 @@ constexpr uint16_t UNPAIRED_TOGGLE_REKEY_TEST_PORT = 19096;
 constexpr uint16_t UNPAIRED_TOGGLE_STOPPED_TEST_PORT = 19097;
 constexpr uint16_t UNPAIRED_TOGGLE_NURSERY_PAIRING_TEST_PORT = 19098;
 constexpr uint16_t UNPAIRED_BAD_METHOD_TEST_PORT = 19204;
+constexpr uint16_t UNPAIRED_DELAY_NO_RECORD_TEST_PORT = 19205;
+constexpr uint16_t UNPAIRED_DELAY_RECORD_TEST_PORT = 19206;
+constexpr uint16_t PAIRING_WITHDRAWS_DELAY_TEST_PORT = 19207;
 
 // Starts with no pairing records (unpaired: only the Sentinel PSK resolves), but captures every
 // record persisted via write_blob() to a record slot key, so the pairing-flow test below
@@ -649,9 +652,11 @@ TEST(EncryptedLifecycle, PairingPskFlowPersistsAndPairsTheSession) {
     };
     SendspinClient client(config);
     client.set_listener(&listener);
+    PlayerRole& player = client.add_player(make_pcm_player_config());
     client.set_network_provider(&network);
     client.set_persistence_provider(&persistence);
     ASSERT_TRUE(client.start());
+    player.set_output_delay_adjustable(true);
 
     // Initial handshake uses the accepted Pairing PSK directly (matching PskCategory::PAIRING),
     // not the Sentinel PSK: the Pairing PSK Flow's initial handshake IS the Pairing PSK (the
@@ -724,6 +729,13 @@ TEST(EncryptedLifecycle, PairingPskFlowPersistsAndPairsTheSession) {
     ASSERT_TRUE(learned_psk.has_value() && learned_psk_id.has_value());
     EXPECT_FALSE(client.is_paired()) << "the session on the Pairing PSK read as paired";
     ASSERT_TRUE(server.trigger_rehandshake(learned_psk_id.value(), learned_psk.value()));
+
+    // The stored record changes nothing a pairing-only session is sent, though the client's player
+    // offers set_output_delay. The rekey's activate is the barrier: the server sends it on the
+    // client's message 2, which follows anything sent before it.
+    pump_until(client, [&] { return server.activate_count() >= 2; });
+    EXPECT_EQ(server.client_states_at_last_activate(), 0)
+        << "storing the record sent client/state to a session with no active player";
 
     // The connection must resume operational under the new, paired session. Waited for with no
     // timeout: is_connected() still reads true from before the re-handshake until a tick refreshes
@@ -3865,6 +3877,144 @@ TEST(EncryptedLifecycle, UnpairOnAnUnpairedSessionChangesNothing) {
     client.protocol_task_->stop();
     EXPECT_TRUE(client.record_store_->resolve_by_psk_id(paired_record.psk_id, PskCategory::LONG_TERM).has_value());
     EXPECT_EQ(persisted_psk_ids(persistence), std::vector<std::string>{paired_record.psk_id});
+
+    client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
+    pump_for(client, 100);
+}
+
+namespace {
+
+// Whether the last client/state the fake server received lists 'set_output_delay'. Fails the
+// calling test when that state carries no player object.
+bool last_state_offers_output_delay(const FakeEncryptedServer& server) {
+    JsonDocument doc;
+    if (!parse_last_client_state(server, doc)) {
+        return false;
+    }
+    JsonVariantConst commands = doc["payload"]["player"]["supported_commands"];
+    if (!commands.is<JsonArrayConst>()) {
+        ADD_FAILURE() << "the last client/state carries no player object";
+        return false;
+    }
+    for (JsonVariantConst command : commands.as<JsonArrayConst>()) {
+        if (command == "set_output_delay") {
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+// roles/player/v1.md "Output delay": a client that holds a pairing record does not list
+// 'set_output_delay' on an unpaired session, so a set_output_delay sent there is ignored; one that
+// holds none may offer it and honours it.
+TEST(EncryptedLifecycle, UnpairedSessionOffersSetOutputDelayOnlyWithoutARecord) {
+    struct Row {
+        const char* name;
+        bool holds_record;
+        uint16_t port;
+    };
+    const Row rows[] = {
+        {"Control: no record held", false, UNPAIRED_DELAY_NO_RECORD_TEST_PORT},
+        {"a record held", true, UNPAIRED_DELAY_RECORD_TEST_PORT},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        std::vector<SendspinPairingRecord> records;
+        if (row.holds_record) {
+            records.push_back(make_record_for(Identity::generate().value()));
+        }
+        TestNetworkProvider network;
+        auto persistence = make_record_store_provider(records);
+        SendspinClientConfig config;
+        config.name = "Unpaired Output Delay Test Client";
+        config.server_port = row.port;
+
+        SendspinClient client(config);
+        client.set_unpaired_access_enabled(true);
+        PlayerRole& player = client.add_player(make_pcm_player_config());
+        client.set_network_provider(&network);
+        client.set_persistence_provider(persistence.get());
+        ASSERT_TRUE(client.start());
+        player.set_output_delay_adjustable(true);
+
+        FakeEncryptedServerOptions options;
+        options.answer_time = true;  // An active player's state waits for clock sync.
+        options.first_roles_json = R"(["player@v1"])";
+        FakeEncryptedServer server(server_url(row.port), std::string(NOISE_SUITE_CHACHAPOLY),
+                                   Identity::generate().value(), std::string(SENTINEL_PSK_ID),
+                                   SENTINEL_PSK, options);
+        pump_until(client, [&] { return server.client_state_count() > 0; });
+        EXPECT_EQ(last_state_offers_output_delay(server), !row.holds_record);
+
+        // The volume command is the barrier: both arrive on one connection, in order.
+        ASSERT_TRUE(server.send_app_json(
+            R"({"type":"server/command","payload":{"player":{"command":"set_output_delay",)"
+            R"("output_delay_ms":300}}})"));
+        ASSERT_TRUE(server.send_app_json(
+            R"({"type":"server/command","payload":{"player":{"command":"volume","volume":55}}})"));
+        pump_until(client, [&] { return player.get_volume() == 55; });
+        EXPECT_EQ(player.get_output_delay_ms(), row.holds_record ? 0 : 300);
+
+        client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
+        pump_for(client, 100);
+    }
+}
+
+// roles/player/v1.md "Output delay": a client that holds no pairing record may offer
+// 'set_output_delay' on an unpaired session only until it is paired. The record a pairing on that
+// session stores withdraws it there at once, and the paired session the rekey makes offers it
+// again.
+TEST(EncryptedLifecycle, PairingWithdrawsSetOutputDelayUntilTheSessionIsPaired) {
+    TestNetworkProvider network;
+    PairingCapturePersistenceProvider persistence;
+    const SendspinPairingPsk pairing_psk = seed_pairing_psk(persistence, 0xE0);
+
+    SendspinClientConfig config;
+    config.name = "Pairing Output Delay Test Client";
+    config.server_port = PAIRING_WITHDRAWS_DELAY_TEST_PORT;
+
+    SendspinClient client(config);
+    client.set_unpaired_access_enabled(true);
+    PlayerRole& player = client.add_player(make_pcm_player_config());
+    client.set_network_provider(&network);
+    client.set_persistence_provider(&persistence);
+    ASSERT_TRUE(client.start());
+    player.set_output_delay_adjustable(true);
+
+    FakeEncryptedServerOptions options;
+    options.psk_category = "pr";
+    options.answer_time = true;  // An active player's state waits for clock sync.
+    options.first_roles_json = R"(["player@v1"])";
+    options.second_roles_json = R"(["player@v1"])";
+    FakeEncryptedServer server(server_url(PAIRING_WITHDRAWS_DELAY_TEST_PORT),
+                               std::string(NOISE_SUITE_CHACHAPOLY), Identity::generate().value(),
+                               pairing_psk.psk_id, pairing_psk.psk, options);
+    pump_until(client, [&] { return server.client_state_count() > 0; });
+    ASSERT_TRUE(last_state_offers_output_delay(server)) << "Control: offered with no record held";
+
+    // The fake server acks client/pair-finalize at once, which stores the record. Waited for with
+    // no timeout: only the state that store publishes withdraws the command before the rekey.
+    ASSERT_TRUE(server.send_app_json(
+        R"({"type":"server/activate","payload":{"activities":["playback","pairing"],)"
+        R"("active_roles":["player@v1"],"pairing":{"method":"pairing_psk"}}})"));
+    pump_until(client, [&] { return !last_state_offers_output_delay(server); });
+    EXPECT_FALSE(client.is_paired());
+
+    pump_until(client, [&] { return server.learned_psk_id().has_value(); });
+    ASSERT_TRUE(
+        server.trigger_rehandshake(server.learned_psk_id().value(), server.learned_psk().value()));
+    pump_until(client, [&] { return client.is_paired() && last_state_offers_output_delay(server); });
+
+    // The paired session takes the command. The volume command is the barrier.
+    ASSERT_TRUE(server.send_app_json(
+        R"({"type":"server/command","payload":{"player":{"command":"set_output_delay",)"
+        R"("output_delay_ms":300}}})"));
+    ASSERT_TRUE(server.send_app_json(
+        R"({"type":"server/command","payload":{"player":{"command":"volume","volume":55}}})"));
+    pump_until(client, [&] { return player.get_volume() == 55; });
+    EXPECT_EQ(player.get_output_delay_ms(), 300);
 
     client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
     pump_for(client, 100);

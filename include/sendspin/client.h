@@ -942,6 +942,15 @@ private:
     /// the first is adopted (adopt_client_state()). Protocol task only.
     bool adopted_state_available() const;
 
+    /// @brief Whether `conn` is an unpaired session of a client holding a pairing record, which
+    /// withholds the paired-only commands (withhold_paired_only_commands()). Protocol task only.
+    bool withholds_paired_only_commands(const SendspinConnection& conn) const;
+
+    /// @brief Resends client/state to the unpaired connection that owns an active player when
+    /// whether the client holds a pairing record changed. Protocol task only.
+    /// @param had_records Whether the record store held a record before the change.
+    void note_records_changed(bool had_records);
+
     /// @brief Folds a group/update delta from the primary admitted connection into group_slot
     /// for the main loop. Protocol task only.
     void merge_group_update(const GroupUpdatePayload& delta);

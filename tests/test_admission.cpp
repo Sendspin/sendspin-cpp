@@ -558,3 +558,31 @@ TEST(ClientStateForRoles, CarriesOnlyTheGivenRoles) {
         EXPECT_EQ(msg.source.has_value(), row.source);
     }
 }
+
+// roles/player/v1.md "Output delay": a client that holds a pairing record does not list
+// set_output_delay on an unpaired session. The commands it lists on every session stay.
+TEST(WithholdPairedOnlyCommands, LeavesOutOnlyThePairedOnlyCommands) {
+    using Commands = EnumSet<SendspinPlayerCommand>;
+    struct Row {
+        const char* name;
+        Commands listed;
+        Commands kept;
+    };
+    const Row rows[] = {
+        {"Control: no paired-only command",
+         {SendspinPlayerCommand::VOLUME, SendspinPlayerCommand::MUTE},
+         {SendspinPlayerCommand::VOLUME, SendspinPlayerCommand::MUTE}},
+        {"set_output_delay",
+         {SendspinPlayerCommand::VOLUME, SendspinPlayerCommand::MUTE,
+          SendspinPlayerCommand::SET_OUTPUT_DELAY},
+         {SendspinPlayerCommand::VOLUME, SendspinPlayerCommand::MUTE}},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        ClientStateMessage msg;
+        msg.player = ClientPlayerStateObject{};
+        msg.player->supported_commands = row.listed;
+        withhold_paired_only_commands(msg);
+        EXPECT_EQ(msg.player->supported_commands, row.kept);
+    }
+}

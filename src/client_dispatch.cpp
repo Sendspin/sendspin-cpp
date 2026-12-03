@@ -754,6 +754,14 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
 #endif
             });
 #ifdef SENDSPIN_ENABLE_PLAYER
+            if (player_valid && cmd_msg.player.has_value() &&
+                cmd_msg.player->output_delay_ms.has_value() &&
+                this->withholds_paired_only_commands(*conn)) {
+                // roles/player/v1.md "Output delay": not in the supported_commands this unpaired
+                // session was sent.
+                SS_LOGD(TAG, "Ignoring set_output_delay on an unpaired session");
+                cmd_msg.player->output_delay_ms.reset();
+            }
             if (player_valid) {
                 this->player_->impl_->handle_server_command(cmd_msg);
             }
@@ -825,9 +833,11 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
                 // The superseding form is correct here and only here: this PSK replaces
                 // whatever this server held before, so the prior record for the same
                 // server_id must be retired or the old PSK stays valid forever.
+                const bool had_records = this->record_store_->has_records();
                 if (this->record_store_->store_record_superseding(
                         record.value(), this->connection_manager_->open_connection_psk_ids())) {
                     stored_record = true;
+                    this->note_records_changed(had_records);
                 }
             } else {
                 SS_LOGI(TAG, "server/pair-finalize: no pending pairing record to store");
