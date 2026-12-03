@@ -943,8 +943,8 @@ private:
     bool adopted_state_available() const;
 
     /// @brief Whether `conn` is an unpaired session of a client holding a pairing record, which
-    /// withholds 'set_output_delay' (roles/player/v1.md "Output delay"). Protocol task only.
-    bool withholds_paired_commands(const SendspinConnection& conn) const;
+    /// withholds the paired-only commands (withhold_paired_only_commands()). Protocol task only.
+    bool withholds_paired_only_commands(const SendspinConnection& conn) const;
 
     /// @brief Resends client/state to every unpaired admitted connection when whether the client
     /// holds a pairing record changed. Protocol task only.

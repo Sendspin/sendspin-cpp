@@ -756,7 +756,7 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
 #ifdef SENDSPIN_ENABLE_PLAYER
             if (player_valid && cmd_msg.player.has_value() &&
                 cmd_msg.player->output_delay_ms.has_value() &&
-                this->withholds_paired_commands(*conn)) {
+                this->withholds_paired_only_commands(*conn)) {
                 // roles/player/v1.md "Output delay": not in the supported_commands this unpaired
                 // session was sent.
                 SS_LOGD(TAG, "Ignoring set_output_delay on an unpaired session");
