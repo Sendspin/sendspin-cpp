@@ -990,8 +990,8 @@ A **dynamic pairing code** is derived per attempt from the Noise handshake hash 
 nonces, and emitted through `on_pairing_code` as either six decimal digits or a pairing
 token to render as a QR code, whichever format the server selected from those advertised. If the
 operator types a code the device did not emit, the client asks for another round
-(`client/pair-retry`) and keeps the same code on screen. A pairing window allows 20 rounds; the
-round that reaches the limit ends the attempt.
+(`client/pair-retry`) and keeps the same code on screen. A pairing window allows 20 rounds; a
+failed verification in the round that reaches the limit ends the attempt.
 
 A **static pairing code** is the fixed 8-digit value the device shipped with, set in
 `SendspinClientConfig::static_pairing_code` and drawn from a CSPRNG per device (`pairing.md` "Static

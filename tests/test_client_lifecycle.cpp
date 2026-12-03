@@ -3806,8 +3806,7 @@ TEST(ClientLifecycle, AFullTeardownKeepsTheDismissalsOfShownPrompts) {
 }
 
 // stop() closes a standing pairing window in the protocol task's final tick, so an output hold
-// the listener saw begin is released before stop() returns. The loop below waits, unbounded,
-// for the running task to apply the gesture; the suite watchdog names a hang.
+// the listener saw begin is released before stop() returns.
 TEST(ClientLifecycle, StopReleasesTheOutputHold) {
     PairingPromptLog log;
     TestNetworkProvider network;
@@ -3820,10 +3819,7 @@ TEST(ClientLifecycle, StopReleasesTheOutputHold) {
     ASSERT_TRUE(client.start());
 
     client.confirm_pairing_window();
-    while (log.holds == 0) {
-        client.loop();
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
+    pump_until(client, [&] { return log.holds > 0; });
     ASSERT_EQ(log.holds, 1);
     ASSERT_TRUE(client.is_output_held());
 

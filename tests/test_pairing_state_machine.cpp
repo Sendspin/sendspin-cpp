@@ -649,6 +649,16 @@ protected:
         this->client_->connection_manager_->on_server_activate(this->injected_conn_.get(), message);
     }
 
+    /// Leave `conn` as SendspinConnection::handle_noise_rehandshake() does mid-attempt: the hello
+    /// exchange done, the next activate a first one, and the attempt no longer marked in progress
+    /// though its session and any code it shows are untouched.
+    void leave_as_after_rehandshake(FakeConnection* conn) {
+        conn->set_client_hello_sent(true);
+        conn->set_server_hello_received(true);
+        this->set_awaiting_activate(conn, true);
+        conn->set_pairing_in_progress(false);
+    }
+
     /// Put the injected connection into, or out of, the state
     /// SendspinConnection::handle_noise_rehandshake() leaves it in after a session swap: awaiting
     /// its next server/activate, with the re-proving stamp refreshed. The real call needs a live
@@ -2118,12 +2128,7 @@ TEST_F(PairingStateMachineTest, OutputHoldFollowsTheWindowAndTheAttemptItGates) 
         EXPECT_FALSE(this->listener_.fired(PairingEventKind::RELEASE_OUTPUT));
 
         if (end == End::ACTIVATE_AFTER_REHANDSHAKE) {
-            // What SendspinConnection::handle_noise_rehandshake() leaves behind (as in
-            // CancellingActivateDismissesThePromptItLeftShowing).
-            conn->client_hello_sent_ = true;
-            conn->server_hello_received_ = true;
-            this->set_awaiting_activate(conn, true);
-            conn->set_pairing_in_progress(false);
+            this->leave_as_after_rehandshake(conn);
             this->pump();
             EXPECT_TRUE(this->client_->is_output_held())
                 << "the attempt and its code stand until the next activate";
@@ -2674,10 +2679,8 @@ TEST_F(PairingStateMachineTest, LeftoverActivateDiscardsPendingRecordAndPairingS
 // window prompt its attempt left showing, exactly once, and fires no on_pairing_aborted. An open
 // pairing window stays open and bound (pairing.md "Pairing Window"). The control row cancels before
 // anything was shown. A pairing activate after an in-band re-handshake, which clears only the
-// in-progress flag, still dismisses the earlier attempt's prompt before the new one starts. That
-// row sets SendspinConnection's client_hello_sent_ and server_hello_received_ (protected)
-// directly, to recreate the state handle_noise_rehandshake() leaves behind without the Noise
-// transport this harness lacks.
+// in-progress flag, still dismisses the earlier attempt's prompt before the new one starts
+// (leave_as_after_rehandshake()).
 TEST_F(PairingStateMachineTest, CancellingActivateDismissesThePromptItLeftShowing) {
     struct Row {
         const char* name;
@@ -2736,13 +2739,7 @@ TEST_F(PairingStateMachineTest, CancellingActivateDismissesThePromptItLeftShowin
         const size_t events_before_cancel = this->listener_.events_.size();
 
         if (row.rehandshake) {
-            // What SendspinConnection::handle_noise_rehandshake() leaves behind: the hello
-            // exchange done, the next activate a first one, and the attempt no longer marked in
-            // progress though its session is untouched.
-            conn->client_hello_sent_ = true;
-            conn->server_hello_received_ = true;
-            this->set_awaiting_activate(conn, true);
-            conn->set_pairing_in_progress(false);
+            this->leave_as_after_rehandshake(conn);
         }
         if (row.reselect_pairing) {
             this->post_activate({SendspinActivity::PAIRING}, ActiveRoles{}, row.method);
