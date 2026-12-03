@@ -181,7 +181,7 @@ source_config.codec = SendspinCodecFormat::PCM;  // or FLAC, or OPUS with SENDSP
 auto& source = client.add_source(source_config);
 ```
 
-An invalid config (see [SourceRoleConfig](#sourceroleconfig)) leaves the role inert; a valid config whose buffers cannot be allocated fails `client.start()` instead. A `FLAC` or `OPUS` role streams its codec only to a server whose `server/hello` lists it. Otherwise an `OPUS` role streams the same capture as FLAC, which every server accepts and which still compresses, and a `FLAC` role streams it as PCM.
+An invalid config (see [SourceRoleConfig](#sourceroleconfig)) leaves the role inert; a valid config whose buffers cannot be allocated fails `client.start()` instead. A `FLAC` or `OPUS` role streams its codec only to a server whose `server/hello` lists it. Otherwise an `OPUS` role streams the same capture as FLAC, which still compresses, or as PCM to a server that lists neither (such as one whose `server/hello` has no source support object), and a `FLAC` role streams it as PCM.
 
 Every server accepts FLAC and PCM at 16 or 24 bit, 1 or 2 channels, and 16000, 44100, or 48000 Hz (roles/source/v1.md "server/hello source@v1 support object"); `add_source()` logs a warning for a config outside that set. A server that refuses an announced format stops the stream with `unsupported_format`, and the role's later starts on that connection announce a format within the set (FLAC in place of Opus) or, when the capture format is outside it, are declined with `client-stream/end`.
 

@@ -125,9 +125,9 @@ struct SourceRole::Impl : RoleTeardown {
     void try_open(SendspinConnection& conn);
     /// @brief The codec of a stream opened on `conn`: the configured one when the server lists it
     /// (roles/source/v1.md "server/hello source@v1 support object"), otherwise flac for an OPUS
-    /// role and pcm for a FLAC one. After an unsupported_format stop on `conn`, only a baseline
-    /// format: flac in place of opus, and nullopt (decline) when the capture format is outside the
-    /// baseline set.
+    /// role, and pcm for a FLAC role or when flac is not listed either. After an unsupported_format
+    /// stop on `conn`, only a baseline format: flac in place of opus, and nullopt (decline) when
+    /// the capture format is outside the baseline set.
     std::optional<SendspinCodecFormat> choose_codec(const SendspinConnection& conn) const;
     /// @brief Closes the gate on the current generation
     void close_gate();

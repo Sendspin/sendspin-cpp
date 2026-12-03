@@ -1228,6 +1228,12 @@ TEST(SourceStream, AnUnsupportedFormatStopLimitsLaterStartsToTheBaselineSet) {
     const SourceRoleConfig rate_96k = with([](SourceRoleConfig& c) { c.sample_rate = 96000; });
     const SourceRoleConfig bits_32 = with([](SourceRoleConfig& c) { c.bit_depth = 32; });
     const SourceRoleConfig channels_3 = with([](SourceRoleConfig& c) { c.channels = 3; });
+    const SourceRoleConfig mono_24_bit_16k = with([](SourceRoleConfig& c) {
+        c.sample_rate = 16000;
+        c.channels = 1;
+        c.bit_depth = 24;
+    });
+    const SourceRoleConfig rate_44k1 = with([](SourceRoleConfig& c) { c.sample_rate = 44100; });
     const Row rows[] = {
         {"Control: a plain stop leaves opus announced", opus, {START, STOP, START},
          {"0 start", "1 end", "2 start"}, {"opus", "opus"}},
@@ -1235,6 +1241,10 @@ TEST(SourceStream, AnUnsupportedFormatStopLimitsLaterStartsToTheBaselineSet) {
          {"0 start", "1 end", "2 start"}, {"opus", "flac"}},
         {"a flac source keeps flac after a refusal", flac, {START, REFUSE, START},
          {"0 start", "1 end", "2 start"}, {"flac", "flac"}},
+        {"16 kHz mono 24 bit is kept after a refusal", mono_24_bit_16k, {START, REFUSE, START},
+         {"0 start", "1 end", "2 start"}, {"pcm", "pcm"}},
+        {"44.1 kHz is kept after a refusal", rate_44k1, {START, REFUSE, START},
+         {"0 start", "1 end", "2 start"}, {"pcm", "pcm"}},
         {"Control: a plain stop leaves 96 kHz announced", rate_96k, {START, STOP, START},
          {"0 start", "1 end", "2 start"}, {"pcm", "pcm"}},
         {"96 kHz is declined after a refusal", rate_96k, {START, REFUSE, START},
