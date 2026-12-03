@@ -137,7 +137,8 @@ Each `test_*.cpp` file covers one unit of cross-platform logic:
   second, a scheduled one and one without text), for the `stream/*` messages, for the sync task's
   first FLAC codec header, for a FLAC `stream/start` the player takes, for one that changes the
   running stream's sample rate, for a `stream/start` section the connection's roles do not take,
-  for the first spectrum frame, and through the record flush that follows each of a playback
+  for the first spectrum frame, for a `set_multichannel_group` through the `client/state` that
+  reports it, and through the record flush that follows each of a playback
   handoff to another paired server, a `server/unpair`, a `pairing_psk` pairing and a dynamic
   pairing code pairing in each emission format. It replaces the global allocation functions, so it
   builds into its own binary, `sendspin_alloc_tests`, which building `sendspin_tests` also builds.

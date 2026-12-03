@@ -137,6 +137,9 @@ struct AdmittedEntry {
     /// The last client/state sent to this connection listed the client's set_name
     /// (SendspinClient::takes_set_name()).
     bool set_name_listed{false};
+    /// The last client/state sent to this connection listed the player's set_multichannel_group
+    /// (SendspinClient::takes_multichannel_group()).
+    bool multichannel_group_listed{false};
     /// This connection's time burst holds a high-performance request: from the tick its burst
     /// came due until no burst runs once it is granted, or the connection leaves the slot. The
     /// burst sends nothing until the main loop has granted the request (see run_time_sync()).

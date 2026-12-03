@@ -172,6 +172,28 @@ constexpr uint16_t CLIENT_NAME_REPAIRING_TEST_PORT = 19125;
 constexpr uint16_t CLIENT_NAME_CLOCK_ANSWERED_TEST_PORT = 19126;
 constexpr uint16_t CLIENT_NAME_CLOCK_HELD_TEST_PORT = 19127;
 constexpr uint16_t CLIENT_NAME_APP_ROLE_NO_PROVIDER_TEST_PORT = 19128;
+constexpr uint16_t GROUP_ADJUSTABLE_TEST_PORT = 19136;
+constexpr uint16_t GROUP_FIXED_TEST_PORT = 19137;
+constexpr uint16_t GROUP_VALID_TEST_PORT = 19138;
+constexpr uint16_t GROUP_BAD_ID_TEST_PORT = 19139;
+constexpr uint16_t GROUP_NINE_SPEAKERS_TEST_PORT = 19140;
+constexpr uint16_t GROUP_NO_RECORD_TEST_PORT = 19141;
+constexpr uint16_t GROUP_RECORD_TEST_PORT = 19142;
+constexpr uint16_t GROUP_TAB_TEST_PORT = 19152;
+constexpr uint16_t GROUP_CONTROL_NAME_TEST_PORT = 19153;
+constexpr uint16_t GROUP_CONTROL_CHANNEL_TEST_PORT = 19154;
+constexpr uint16_t GROUP_OFFERED_BAD_ID_TEST_PORT = 19160;
+constexpr uint16_t GROUP_FIXED_BAD_ID_TEST_PORT = 19161;
+constexpr uint16_t GROUP_NO_PLAYER_BAD_ID_TEST_PORT = 19162;
+constexpr uint16_t GROUP_UNPAIRED_BAD_ID_TEST_PORT = 19163;
+constexpr uint16_t GROUP_WITH_FIELDS_OFFERED_TEST_PORT = 19172;
+constexpr uint16_t GROUP_WITH_FIELDS_FIXED_TEST_PORT = 19173;
+constexpr uint16_t MIXED_NAME_GROUP_VALID_TEST_PORT = 19174;
+constexpr uint16_t MIXED_NAME_REJECTED_TEST_PORT = 19175;
+constexpr uint16_t MIXED_GROUP_REJECTED_TEST_PORT = 19176;
+constexpr uint16_t GROUP_NO_PROVIDER_BAD_ID_TEST_PORT = 19177;
+constexpr uint16_t GROUP_CLOCK_HELD_BAD_ID_TEST_PORT = 19178;
+constexpr uint16_t GROUP_REPAIRING_TEST_PORT = 19179;
 
 // Starts with no pairing records (unpaired: only the Sentinel PSK resolves), but captures every
 // record persisted via write_blob() to a record slot key, so the pairing-flow test below
@@ -5523,4 +5545,644 @@ TEST(EncryptedLifecycle, ARestartKeepsANameWhoseWriteWasRejected) {
     direct.client->stop();
     ASSERT_TRUE(direct.client->start());
     EXPECT_EQ(direct.client->name(), "Renamed");
+}
+
+// ============================================================================
+// The player's multichannel group (roles/player/v1.md "Multichannel Groups")
+// ============================================================================
+
+namespace {
+
+constexpr const char* MULTICHANNEL_GROUP_ID = "dkq0o1sWbDR216UH6JWUM70eQpyjPgJqPaGo-PGWC88";
+
+/// Records each group on_multichannel_group_changed() reports, as its id and channels, an empty id
+/// for a removal. Main loop only, like the callback.
+class GroupRecordingPlayerListener : public CountingPlayerListener {
+public:
+    void on_multichannel_group_changed(std::optional<MultichannelGroup> group) override {
+        std::vector<std::string> channels;
+        if (group.has_value()) {
+            for (const MultichannelSpeaker& speaker : group->speakers) {
+                channels.emplace_back(speaker.channel);
+            }
+        }
+        this->groups.emplace_back(group.has_value() ? std::string(group->id) : std::string(),
+                                  std::move(channels));
+    }
+
+    std::vector<std::pair<std::string, std::vector<std::string>>> groups;
+};
+
+/// A server/command setting the multichannel group to `group_json`, or removing it when empty.
+std::string set_group_json(const std::string& group_json) {
+    return R"({"type":"server/command","payload":{"player":{"command":"set_multichannel_group")" +
+           (group_json.empty() ? std::string() : R"(,"multichannel_group":)" + group_json) + "}}}";
+}
+
+/// A multichannel group JSON object with `id` and one speaker per channel.
+std::string group_json(const std::string& id, const std::vector<std::string>& channels) {
+    std::string json = R"({"id":")" + id + R"(","speakers":[)";
+    for (size_t i = 0; i < channels.size(); ++i) {
+        json += (i == 0 ? "" : ",") + std::string(R"({"channel":")") + channels[i] + R"("})";
+    }
+    return json + "]}";
+}
+
+/// The player object of the latest client/state `server` received: whether it lists
+/// set_multichannel_group, and its group's id and channels (an empty id for none). nullopt until a
+/// client/state with a player object arrived.
+std::optional<std::pair<bool, std::pair<std::string, std::vector<std::string>>>> reported_player(
+    const FakeEncryptedServer& server) {
+    JsonDocument doc;
+    if (server.client_state_count() == 0 || !parse_last_client_state(server, doc) ||
+        doc["payload"]["player"].isNull()) {
+        return std::nullopt;
+    }
+    JsonVariantConst player = doc["payload"]["player"];
+    bool lists_command = false;
+    for (JsonVariantConst command : player["supported_commands"].as<JsonArrayConst>()) {
+        lists_command |= command.as<std::string_view>() == "set_multichannel_group";
+    }
+    std::vector<std::string> channels;
+    for (JsonVariantConst speaker : player["multichannel_group"]["speakers"].as<JsonArrayConst>()) {
+        channels.push_back(speaker["channel"].as<std::string>());
+    }
+    const std::string id = player["multichannel_group"]["id"] | std::string();
+    return std::make_pair(lists_command, std::make_pair(id, channels));
+}
+
+/// The player config of the multichannel group tests: PCM, the group adjustable or not.
+PlayerRoleConfig group_player_config(bool adjustable) {
+    PlayerRoleConfig config = make_pcm_player_config();
+    config.multichannel_group_adjustable = adjustable;
+    return config;
+}
+
+}  // namespace
+
+// roles/player/v1.md "Multichannel Groups": a player whose group is adjustable lists
+// set_multichannel_group, stores and reports the group a server sets, a channel it does not know
+// included, persists it and removes it again; a player whose group is not adjustable does none of
+// that and never reads or writes the group's key.
+TEST(EncryptedLifecycle, AServerSetsAndRemovesTheMultichannelGroupOnlyWhileItIsAdjustable) {
+    struct Row {
+        const char* name;
+        bool adjustable;
+        uint16_t port;
+    };
+    const Row rows[] = {
+        {"Control: the group is adjustable", true, GROUP_ADJUSTABLE_TEST_PORT},
+        {"the group is not adjustable", false, GROUP_FIXED_TEST_PORT},
+    };
+    const std::vector<std::string> channels{"front_left", "front_wide"};
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        const PairedPeer peer = make_paired_peer();
+        auto provider = make_record_store_provider({peer.record});
+        InMemoryPersistenceProvider& persistence = *provider;
+        TestNetworkProvider network;
+        GroupRecordingPlayerListener listener;
+        SendspinClientConfig config;
+        config.name = "Multichannel Group Test Client";
+        config.server_port = row.port;
+        SendspinClient client(config);
+        client.add_player(group_player_config(row.adjustable)).set_listener(&listener);
+        client.set_network_provider(&network);
+        client.set_persistence_provider(&persistence);
+        ASSERT_TRUE(client.start());
+
+        FakeEncryptedServerOptions options;
+        options.answer_time = true;  // An active player's state waits for clock sync.
+        options.first_roles_json = R"(["player@v1"])";
+        FakeEncryptedServer server(server_url(row.port), std::string(NOISE_SUITE_CHACHAPOLY),
+                                   peer.server_identity, peer.record.psk_id, peer.psk,
+                                   std::move(options));
+        pump_until(client, [&] { return reported_player(server).has_value(); });
+        EXPECT_EQ(reported_player(server)->first, row.adjustable);
+
+        ASSERT_TRUE(
+            server.send_app_json(set_group_json(group_json(MULTICHANNEL_GROUP_ID, channels))));
+        if (row.adjustable) {
+            pump_until(client, [&] { return listener.groups.size() == 1; });
+            EXPECT_EQ(listener.groups[0], std::make_pair(std::string(MULTICHANNEL_GROUP_ID), channels));
+            pump_until(client, [&] {
+                return reported_player(server)->second ==
+                       std::make_pair(std::string(MULTICHANNEL_GROUP_ID), channels);
+            });
+            ASSERT_TRUE(client.player()->multichannel_group().has_value());
+            EXPECT_EQ(client.player()->multichannel_group()->speakers.size(), 2U);
+
+            ASSERT_TRUE(server.send_app_json(set_group_json("")));
+            pump_until(client, [&] { return listener.groups.size() == 2; });
+            EXPECT_TRUE(listener.groups[1].first.empty()) << "the removal was not reported";
+            pump_until(client, [&] { return reported_player(server)->second.first.empty(); });
+            EXPECT_FALSE(client.player()->multichannel_group().has_value());
+            EXPECT_EQ(persistence.save_attempts(persistence_keys::MULTICHANNEL_GROUP), 2);
+        } else {
+            // Must-not-happen window for the change.
+            pump_for(client, 200);
+            EXPECT_TRUE(listener.groups.empty());
+            EXPECT_FALSE(client.player()->multichannel_group().has_value());
+            EXPECT_TRUE(reported_player(server)->second.first.empty());
+            EXPECT_EQ(persistence.load_attempts(persistence_keys::MULTICHANNEL_GROUP), 0);
+            EXPECT_EQ(persistence.save_attempts(persistence_keys::MULTICHANNEL_GROUP), 0);
+        }
+        EXPECT_FALSE(server.closed());
+        client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
+        pump_for(client, 100);
+    }
+}
+
+// roles/player/v1.md "client/state player object": a multichannel group id that is not 43
+// base64url characters is a protocol error the client closes the connection on, and so is a
+// speaker count outside 1 to 8 (messaging.md "Out-of-range values"); neither changes the group.
+TEST(EncryptedLifecycle, AMalformedSetMultichannelGroupClosesTheConnection) {
+    const std::string id(MULTICHANNEL_GROUP_ID);
+    struct Row {
+        const char* name;
+        std::string group;
+        bool closes;
+        uint16_t port;
+    };
+    const Row rows[] = {
+        {"Control: a valid group", group_json(id, {"lfe"}), false, GROUP_VALID_TEST_PORT},
+        {"an id of 42 characters", group_json(id.substr(1), {"lfe"}), true,
+         GROUP_BAD_ID_TEST_PORT},
+        {"nine speakers", group_json(id, std::vector<std::string>(9, "lfe")), true,
+         GROUP_NINE_SPEAKERS_TEST_PORT},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        SendspinClientConfig config;
+        config.name = "Multichannel Group Close Test Client";
+        config.server_port = row.port;
+        GroupRecordingPlayerListener listener;  // Outlives the client that holds it
+        PairedClientBundle bundle(config);
+        SendspinClient& client = bundle.client();
+        client.add_player(group_player_config(true)).set_listener(&listener);
+        ASSERT_TRUE(bundle.start());
+        FakeEncryptedServerOptions options;
+        options.answer_time = true;
+        options.first_roles_json = R"(["player@v1"])";
+        FakeEncryptedServer server(server_url(row.port), std::string(NOISE_SUITE_CHACHAPOLY),
+                                   bundle.peer.server_identity, bundle.peer.record.psk_id,
+                                   bundle.peer.psk, std::move(options));
+        pump_until(client, [&] { return reported_player(server).has_value(); });
+
+        ASSERT_TRUE(server.send_app_json(set_group_json(row.group)));
+        if (row.closes) {
+            pump_until(client, [&] { return server.closed(); });
+            pump_for(client, 50);
+            EXPECT_TRUE(listener.groups.empty());
+            EXPECT_FALSE(client.player()->multichannel_group().has_value());
+        } else {
+            pump_until(client, [&] { return !listener.groups.empty(); });
+            EXPECT_FALSE(server.closed());
+        }
+        client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
+        pump_for(client, 100);
+    }
+}
+
+// A group whose name or a channel the client could not send back as valid JSON and UTF-8 is
+// ignored. A tab in either is taken, and client/state carries it escaped.
+TEST(EncryptedLifecycle, AMultichannelGroupTheClientCouldNotSendBackIsIgnored) {
+    const std::string id(MULTICHANNEL_GROUP_ID);
+    const auto named_group = [&id](const std::string& name_json, const std::string& channel_json) {
+        return R"({"id":")" + id + R"(","name":")" + name_json + R"(","speakers":[{"channel":")" +
+               channel_json + R"("}]})";
+    };
+    struct Row {
+        const char* name;
+        std::string group;
+        bool taken;
+        uint16_t port;
+    };
+    const Row rows[] = {
+        {"Control: a tab in the name and the channel",
+         named_group(R"(Living\troom)", R"(front\tleft)"), true, GROUP_TAB_TEST_PORT},
+        {"a name with a control character JSON has no short escape for",
+         named_group(R"(Living\u0001room)", "lfe"), false, GROUP_CONTROL_NAME_TEST_PORT},
+        {"a channel with a control character JSON has no short escape for",
+         named_group("Living room", R"(front\u0001left)"), false, GROUP_CONTROL_CHANNEL_TEST_PORT},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        SendspinClientConfig config;
+        config.name = "Multichannel Group Text Test Client";
+        config.server_port = row.port;
+        GroupRecordingPlayerListener listener;  // Outlives the client that holds it
+        PairedClientBundle bundle(config);
+        SendspinClient& client = bundle.client();
+        client.add_player(group_player_config(true)).set_listener(&listener);
+        ASSERT_TRUE(bundle.start());
+        FakeEncryptedServerOptions options;
+        options.answer_time = true;
+        options.first_roles_json = R"(["player@v1"])";
+        FakeEncryptedServer server(server_url(row.port), std::string(NOISE_SUITE_CHACHAPOLY),
+                                   bundle.peer.server_identity, bundle.peer.record.psk_id,
+                                   bundle.peer.psk, std::move(options));
+        pump_until(client, [&] { return reported_player(server).has_value(); });
+
+        ASSERT_TRUE(server.send_app_json(set_group_json(row.group)));
+        if (row.taken) {
+            pump_until(client, [&] {
+                return reported_player(server)->second.second ==
+                       std::vector<std::string>{"front\tleft"};
+            });
+            EXPECT_EQ(listener.groups.size(), 1U);
+            const std::string body = server.client_states().back();
+            EXPECT_TRUE(is_valid_utf8(body));
+            // Minified, so any byte below 0x20 would be a raw control character.
+            EXPECT_TRUE(std::none_of(body.begin(), body.end(),
+                                     [](char c) { return static_cast<unsigned char>(c) < 0x20; }))
+                << body;
+            JsonDocument doc;
+            ASSERT_TRUE(parse_last_client_state(server, doc));
+            EXPECT_EQ(doc["payload"]["player"]["multichannel_group"]["name"].as<std::string>(),
+                      "Living\troom");
+        } else {
+            // Must-not-happen window for the change.
+            pump_for(client, 200);
+            EXPECT_TRUE(listener.groups.empty());
+            EXPECT_FALSE(client.player()->multichannel_group().has_value());
+            EXPECT_FALSE(server.closed());
+        }
+        client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
+        pump_for(client, 100);
+    }
+}
+
+// roles/player/v1.md "server/command player object": set_multichannel_group carries no volume,
+// mute or output delay, so fields beside it are never applied, whether the group is taken or
+// ignored. A mute command sent after it is the barrier: both arrive on one connection, in order.
+TEST(EncryptedLifecycle, ASetMultichannelGroupAppliesNoOtherPlayerField) {
+    // Records the volume, mute and output delay changes as well
+    class FieldRecordingListener : public GroupRecordingPlayerListener {
+    public:
+        void on_volume_changed(uint8_t volume) override {
+            this->volumes.push_back(volume);
+        }
+        void on_mute_changed(bool muted) override {
+            this->mutes.push_back(muted);
+        }
+        void on_output_delay_changed(uint16_t delay_ms) override {
+            this->delays.push_back(delay_ms);
+        }
+
+        std::vector<uint8_t> volumes;
+        std::vector<bool> mutes;
+        std::vector<uint16_t> delays;
+    };
+    struct Row {
+        const char* name;
+        bool offered;
+        uint16_t port;
+    };
+    const Row rows[] = {
+        {"Control: the group is offered and taken", true, GROUP_WITH_FIELDS_OFFERED_TEST_PORT},
+        {"the group is not offered", false, GROUP_WITH_FIELDS_FIXED_TEST_PORT},
+    };
+    const std::string group = group_json(MULTICHANNEL_GROUP_ID, {"lfe"});
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        FieldRecordingListener listener;  // Outlives the client that holds it
+        SendspinClientConfig config;
+        config.name = "Group Fields Test Client";
+        config.server_port = row.port;
+        PairedClientBundle bundle(config);
+        SendspinClient& client = bundle.client();
+        PlayerRole& player = client.add_player(group_player_config(row.offered));
+        player.set_listener(&listener);
+        player.set_output_delay_adjustable(true);
+        ASSERT_TRUE(bundle.start());
+        FakeEncryptedServerOptions options;
+        options.answer_time = true;  // An active player's state waits for clock sync.
+        options.first_roles_json = R"(["player@v1"])";
+        FakeEncryptedServer server(server_url(row.port), std::string(NOISE_SUITE_CHACHAPOLY),
+                                   bundle.peer.server_identity, bundle.peer.record.psk_id,
+                                   bundle.peer.psk, std::move(options));
+        pump_until(client, [&] { return reported_player(server).has_value(); });
+        const uint8_t volume = player.get_volume();
+
+        ASSERT_TRUE(server.send_app_json(
+            R"({"type":"server/command","payload":{"player":{"command":"set_multichannel_group",)"
+            R"("multichannel_group":)" +
+            group + R"(,"volume":37,"mute":true,"output_delay_ms":250}}})"));
+        ASSERT_TRUE(server.send_app_json(
+            R"({"type":"server/command","payload":{"player":{"command":"mute","mute":false}}})"));
+        pump_until(client, [&] { return !listener.mutes.empty(); });
+        EXPECT_EQ(listener.groups.size(), row.offered ? 1U : 0U);
+        EXPECT_EQ(client.player()->multichannel_group().has_value(), row.offered);
+        EXPECT_TRUE(listener.volumes.empty());
+        EXPECT_EQ(listener.mutes, std::vector<bool>{false});
+        EXPECT_TRUE(listener.delays.empty());
+        EXPECT_EQ(player.get_volume(), volume);
+        EXPECT_FALSE(player.get_muted());
+        EXPECT_EQ(player.get_output_delay_ms(), 0);
+        EXPECT_FALSE(server.closed());
+        client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
+        pump_for(client, 100);
+    }
+}
+
+// messaging.md "Out-of-range values": a protocol error anywhere in a server/command closes the
+// connection with nothing in the message applied, so a valid client set_name beside a rejected
+// group, or a valid group beside a rejected name, is neither taken nor persisted. Control: a message
+// whose objects are both valid applies each one.
+TEST(EncryptedLifecycle, AServerCommandWithARejectedObjectSetsNeitherNameNorGroup) {
+    const std::string id(MULTICHANNEL_GROUP_ID);
+    // A server/command carrying a client set_name with `name` and a set_multichannel_group with
+    // `group`
+    const auto command = [](const std::string& name, const std::string& group) {
+        return R"({"type":"server/command","payload":{"client":{"command":"set_name","name":")" +
+               name + R"("},"player":{"command":"set_multichannel_group","multichannel_group":)" +
+               group + "}}}";
+    };
+    struct Row {
+        const char* name;
+        std::string message;
+        bool closes;
+        uint16_t port;
+    };
+    const Row rows[] = {
+        {"Control: both valid", command("Renamed", group_json(id, {"lfe"})), false,
+         MIXED_NAME_GROUP_VALID_TEST_PORT},
+        {"an over-long name and a valid group",
+         command(std::string(MAX_FRIENDLY_NAME_BYTES + 1, 'n'), group_json(id, {"lfe"})), true,
+         MIXED_NAME_REJECTED_TEST_PORT},
+        {"a valid name and a bad group id", command("Renamed", group_json(id.substr(1), {"lfe"})),
+         true, MIXED_GROUP_REJECTED_TEST_PORT},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        GroupRecordingPlayerListener listener;  // Outlives the client that holds it
+        const PairedPeer peer = make_paired_peer();
+        auto provider = make_record_store_provider({peer.record});
+        InMemoryPersistenceProvider& persistence = *provider;
+        TestNetworkProvider network;
+        SendspinClientConfig config;
+        config.name = "Configured Name";
+        config.name_adjustable = true;
+        config.server_port = row.port;
+        SendspinClient client(config);
+        client.add_player(group_player_config(true)).set_listener(&listener);
+        client.set_network_provider(&network);
+        client.set_persistence_provider(&persistence);
+        ASSERT_TRUE(client.start());
+        FakeEncryptedServerOptions options;
+        options.answer_time = true;  // An active player's state waits for clock sync.
+        options.first_roles_json = R"(["player@v1"])";
+        FakeEncryptedServer server(server_url(row.port), std::string(NOISE_SUITE_CHACHAPOLY),
+                                   peer.server_identity, peer.record.psk_id, peer.psk,
+                                   std::move(options));
+        pump_until(client, [&] { return reported_player(server).has_value(); });
+
+        ASSERT_TRUE(server.send_app_json(row.message));
+        if (row.closes) {
+            pump_until(client, [&] { return server.closed(); });
+            // Must-not-happen window for a sibling's drain.
+            pump_for(client, 200);
+            EXPECT_EQ(client.name(), "Configured Name");
+            EXPECT_FALSE(client.player()->multichannel_group().has_value());
+            EXPECT_TRUE(listener.groups.empty());
+            EXPECT_EQ(persistence.save_attempts(persistence_keys::CLIENT_NAME), 0);
+            EXPECT_EQ(persistence.save_attempts(persistence_keys::MULTICHANNEL_GROUP), 0);
+        } else {
+            pump_until(client, [&] {
+                return client.name() == "Renamed" && !listener.groups.empty();
+            });
+            EXPECT_EQ(persistence.save_attempts(persistence_keys::CLIENT_NAME), 1);
+            EXPECT_EQ(persistence.save_attempts(persistence_keys::MULTICHANNEL_GROUP), 1);
+            EXPECT_FALSE(server.closed());
+        }
+        client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
+        pump_for(client, 100);
+    }
+}
+
+// roles/player/v1.md "client/state player object": a set_multichannel_group the connection does
+// not take is ignored before its group is read, so an id that is not 43 base64url characters closes
+// the connection only where the command is offered and the latest client/state listed it. The
+// player MUST keep the group across reboots, so without a persistence provider it is never
+// offered.
+TEST(EncryptedLifecycle, AnUnofferedSetMultichannelGroupIsIgnoredUnread) {
+    enum class Session : uint8_t {
+        PAIRED,
+        UNPAIRED_WITH_RECORD,       // a Sentinel session of a client holding a record
+        UNPAIRED_WITHOUT_PROVIDER,  // a Sentinel session of a client with no persistence provider
+    };
+    struct Row {
+        const char* name;
+        bool adjustable;
+        const char* roles_json;
+        Session session;
+        bool answer_time;  // false: the player's first client/state waits for the clock
+        bool closes;
+        uint16_t port;
+    };
+    const Row rows[] = {
+        {"Control: offered", true, R"(["player@v1"])", Session::PAIRED, true, true,
+         GROUP_OFFERED_BAD_ID_TEST_PORT},
+        {"the group is not adjustable", false, R"(["player@v1"])", Session::PAIRED, true, false,
+         GROUP_FIXED_BAD_ID_TEST_PORT},
+        {"the player is not active", true, "[]", Session::PAIRED, true, false,
+         GROUP_NO_PLAYER_BAD_ID_TEST_PORT},
+        {"an unpaired session of a client that holds a record", true, R"(["player@v1"])",
+         Session::UNPAIRED_WITH_RECORD, true, false, GROUP_UNPAIRED_BAD_ID_TEST_PORT},
+        {"no persistence provider", true, R"(["player@v1"])", Session::UNPAIRED_WITHOUT_PROVIDER,
+         true, false, GROUP_NO_PROVIDER_BAD_ID_TEST_PORT},
+        {"the first client/state waits for the clock", true, R"(["player@v1"])", Session::PAIRED,
+         false, false, GROUP_CLOCK_HELD_BAD_ID_TEST_PORT},
+    };
+    const std::string bad_id(std::string(MULTICHANNEL_GROUP_ID).substr(1));
+    const auto send_bad_group = [&bad_id](SendspinClient& client, FakeEncryptedServer& server,
+                                          const GroupRecordingPlayerListener& listener,
+                                          const Row& row) {
+        if (row.answer_time) {
+            pump_until(client, [&] { return server.client_state_count() > 0; });
+            const auto reported = reported_player(server);
+            if (reported.has_value()) {
+                EXPECT_EQ(reported->first, row.closes) << "set_multichannel_group listed";
+            }
+        } else {
+            pump_until(client, [&] { return client.is_connected(); });
+            pump_for(client, 100);
+            ASSERT_EQ(server.client_state_count(), 0);
+        }
+        ASSERT_TRUE(server.send_app_json(set_group_json(group_json(bad_id, {"lfe"}))));
+        if (row.closes) {
+            pump_until(client, [&] { return server.closed(); });
+        } else {
+            // Must-not-happen window for the close.
+            pump_for(client, 200);
+            EXPECT_FALSE(server.closed());
+        }
+        EXPECT_TRUE(listener.groups.empty());
+        EXPECT_FALSE(client.player()->multichannel_group().has_value());
+        client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
+        pump_for(client, 100);
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        GroupRecordingPlayerListener listener;  // Outlives the client that holds it
+        SendspinClientConfig config;
+        config.name = "Unoffered Multichannel Group Test Client";
+        config.server_port = row.port;
+        FakeEncryptedServerOptions options;
+        options.answer_time = row.answer_time;
+        options.first_roles_json = row.roles_json;
+        if (row.session != Session::PAIRED) {
+            auto provider = make_record_store_provider({make_record_for(Identity::generate().value())});
+            TestNetworkProvider network;
+            SendspinClient client(config);
+            client.set_unpaired_access_enabled(true);
+            client.add_player(group_player_config(row.adjustable)).set_listener(&listener);
+            client.set_network_provider(&network);
+            client.set_persistence_provider(
+                row.session == Session::UNPAIRED_WITH_RECORD ? provider.get() : nullptr);
+            ASSERT_TRUE(client.start());
+            FakeEncryptedServer server(server_url(row.port), std::string(NOISE_SUITE_CHACHAPOLY),
+                                       Identity::generate().value(), std::string(SENTINEL_PSK_ID),
+                                       SENTINEL_PSK, std::move(options));
+            send_bad_group(client, server, listener, row);
+        } else {
+            PairedClientBundle bundle(config);
+            bundle.client().add_player(group_player_config(row.adjustable)).set_listener(&listener);
+            ASSERT_TRUE(bundle.start());
+            FakeEncryptedServer server(server_url(row.port), std::string(NOISE_SUITE_CHACHAPOLY),
+                                       bundle.peer.server_identity, bundle.peer.record.psk_id,
+                                       bundle.peer.psk, std::move(options));
+            send_bad_group(bundle.client(), server, listener, row);
+        }
+    }
+}
+
+// roles/player/v1.md "Supported commands": a paired session that re-handshakes onto the Pairing PSK
+// is unpaired, so a client that holds a record withdraws set_multichannel_group there. The pairing
+// activation that follows leaves the roles as they are and still sends client/state without it,
+// after client/pair-finalize (pairing.md "Pairing PSK Flow").
+TEST(EncryptedLifecycle, ARehandshakeOntoThePairingPskWithdrawsSetMultichannelGroup) {
+    TestNetworkProvider network;
+    PairingCapturePersistenceProvider persistence;
+    Identity server_identity = Identity::generate().value();
+    PairedPeer long_term_peer = make_paired_peer();
+    long_term_peer.record.server_id = server_identity.peer_id();
+    persistence.set_seeded_long_term_record(long_term_peer.record);
+    std::array<uint8_t, NOISE_PSK_SIZE> pairing_psk_bytes{};
+    pairing_psk_bytes.fill(0xC6);
+    SendspinPairingPsk stored_pairing_psk;
+    stored_pairing_psk.psk_id = psk_id_for(pairing_psk_bytes);
+    stored_pairing_psk.psk = pairing_psk_bytes;
+    persistence.set_stored_pairing_psk(stored_pairing_psk);
+
+    SendspinClientConfig config;
+    config.name = "Repairing Multichannel Group Test Client";
+    config.server_port = GROUP_REPAIRING_TEST_PORT;
+    GroupRecordingPlayerListener listener;  // Outlives the client that holds it
+    SendspinClient client(config);
+    client.add_player(group_player_config(true)).set_listener(&listener);
+    // Keeps the player active on the Pairing PSK session (messaging.md "Playback-capable
+    // connections")
+    client.set_unpaired_access_enabled(true);
+    client.set_network_provider(&network);
+    client.set_persistence_provider(&persistence);
+    ASSERT_TRUE(client.start());
+    FakeEncryptedServerOptions options;
+    options.answer_time = true;  // An active player's state waits for clock sync.
+    options.first_roles_json = R"(["player@v1"])";
+    options.second_activities_json = R"(["pairing"])";
+    options.second_roles_json = "";  // Omitted: the roles stay as they are
+    options.second_pairing_method = "pairing_psk";
+    FakeEncryptedServer server(server_url(GROUP_REPAIRING_TEST_PORT),
+                               std::string(NOISE_SUITE_CHACHAPOLY), server_identity,
+                               long_term_peer.record.psk_id, long_term_peer.psk, options);
+    pump_until(client, [&] { return reported_player(server).has_value(); });
+    ASSERT_TRUE(reported_player(server)->first)
+        << "Control: set_multichannel_group is listed while paired";
+
+    ASSERT_TRUE(server.trigger_rehandshake(stored_pairing_psk.psk_id, pairing_psk_bytes, "pr"));
+    // The client/state the pairing activation owes, the first after it; with no timeout, a state
+    // that is never sent hangs here for the suite watchdog to name.
+    pump_until(client, [&] {
+        return server.learned_psk_id().has_value() &&
+               server.client_state_count() > server.client_states_at_last_activate();
+    });
+    const auto reported = reported_player(server);
+    ASSERT_TRUE(reported.has_value());
+    EXPECT_FALSE(reported->first)
+        << "set_multichannel_group is still listed on the unpaired session";
+    std::optional<size_t> finalize_at;
+    std::optional<size_t> last_state_at;
+    const auto messages = server.messages();
+    for (size_t i = 0; i < messages.size(); ++i) {
+        if (messages[i].type == "client/pair-finalize") {
+            finalize_at = i;
+        } else if (messages[i].type == "client/state") {
+            last_state_at = i;
+        }
+    }
+    ASSERT_TRUE(finalize_at.has_value());
+    ASSERT_TRUE(last_state_at.has_value());
+    EXPECT_GT(last_state_at.value(), finalize_at.value())
+        << "client/state reached the server before client/pair-finalize";
+    client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
+    pump_for(client, 100);
+}
+
+// roles/player/v1.md "Supported commands": a player that holds a pairing record does not list
+// set_multichannel_group on an unpaired session, and ignores it there; one that holds none may
+// offer it on any session. The record belongs to another server, so the Sentinel session is the
+// unpaired one.
+TEST(EncryptedLifecycle, AClientThatHoldsARecordOffersSetMultichannelGroupOnlyOnPairedSessions) {
+    struct Row {
+        const char* name;
+        bool holds_record;
+        uint16_t port;
+    };
+    const Row rows[] = {
+        {"Control: a client that holds no record", false, GROUP_NO_RECORD_TEST_PORT},
+        {"a client that holds a record", true, GROUP_RECORD_TEST_PORT},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        std::vector<SendspinPairingRecord> records;
+        if (row.holds_record) {
+            records.push_back(make_record_for(Identity::generate().value()));
+        }
+        auto provider = make_record_store_provider(records);
+        TestNetworkProvider network;
+        GroupRecordingPlayerListener listener;
+        SendspinClientConfig config;
+        config.name = "Multichannel Group Pairing Test Client";
+        config.server_port = row.port;
+        SendspinClient client(config);
+        client.set_unpaired_access_enabled(true);
+        client.add_player(group_player_config(true)).set_listener(&listener);
+        client.set_network_provider(&network);
+        client.set_persistence_provider(provider.get());
+        ASSERT_TRUE(client.start());
+        FakeEncryptedServerOptions options;
+        options.answer_time = true;
+        options.first_roles_json = R"(["player@v1"])";
+        FakeEncryptedServer server(server_url(row.port), std::string(NOISE_SUITE_CHACHAPOLY),
+                                   Identity::generate().value(), std::string(SENTINEL_PSK_ID),
+                                   SENTINEL_PSK, std::move(options));
+        pump_until(client, [&] { return reported_player(server).has_value(); });
+        EXPECT_EQ(reported_player(server)->first, !row.holds_record);
+
+        ASSERT_TRUE(
+            server.send_app_json(set_group_json(group_json(MULTICHANNEL_GROUP_ID, {"lfe"}))));
+        if (row.holds_record) {
+            // Must-not-happen window for the change.
+            pump_for(client, 200);
+            EXPECT_TRUE(listener.groups.empty());
+            EXPECT_FALSE(client.player()->multichannel_group().has_value());
+        } else {
+            pump_until(client, [&] { return !listener.groups.empty(); });
+            EXPECT_TRUE(client.player()->multichannel_group().has_value());
+        }
+        client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
+        pump_for(client, 100);
+    }
 }

@@ -535,6 +535,13 @@ void compute_time_exchange(const ServerTimeMessage& time_msg, int64_t client_sen
     }
 }
 
+bool is_base64url_id(std::string_view text) {
+    return text.size() == PEER_ID_SIZE && std::all_of(text.begin(), text.end(), [](char c) {
+               return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                      c == '-' || c == '_';
+           });
+}
+
 GroupIdOutcome group_id_from_wire(JsonVariantConst var, bool strict, IdText* out) {
     if (var.isUnbound()) {
         return strict ? GroupIdOutcome::REJECTED : GroupIdOutcome::IGNORED;
@@ -550,12 +557,7 @@ GroupIdOutcome group_id_from_wire(JsonVariantConst var, bool strict, IdText* out
         return GroupIdOutcome::IGNORED;
     }
     const auto raw = var.as<std::string_view>();
-    const bool conforming =
-        raw.size() == PEER_ID_SIZE && std::all_of(raw.begin(), raw.end(), [](char c) {
-            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-                   c == '-' || c == '_';
-        });
-    if (conforming || (raw.empty() && !strict)) {
+    if (is_base64url_id(raw) || (raw.empty() && !strict)) {
         (void)out->assign(raw);  // at most PEER_ID_SIZE, so it fits
         return GroupIdOutcome::KEPT;
     }
@@ -726,6 +728,129 @@ ClientCommandOutcome process_server_command_client(JsonObject root, FriendlyName
         return ClientCommandOutcome::NONE;
     }
     return ClientCommandOutcome::SET_NAME;
+}
+
+bool MultichannelGroupState::operator==(const MultichannelGroupState& other) const {
+    return this->id == other.id && this->name == other.name &&
+           std::equal(this->channels.begin(), this->channels.end(), other.channels.begin(),
+                      other.channels.end());
+}
+
+void MultichannelGroupState::assign(std::string_view new_id,
+                                    std::optional<std::string_view> new_name) {
+    (void)this->id.assign(new_id);
+    this->name.reset();
+    if (new_name.has_value()) {
+        (void)this->name.emplace().assign(new_name.value());
+    }
+    this->channels.clear();
+}
+
+void MultichannelGroupState::add_channel(std::string_view channel) {
+    InlineText<MAX_CHANNEL_BYTES> text;
+    (void)text.assign(channel);
+    this->channels.push_back(text);
+}
+
+MultichannelGroupOutcome check_multichannel_group_text(std::string_view text, size_t max_bytes) {
+    // roles/player/v1.md "client/state player object": a longer one is out of range (messaging.md
+    // "Out-of-range values"); one the client could not report back is ignored.
+    if (text.size() > max_bytes) {
+        return MultichannelGroupOutcome::REJECTED;
+    }
+    return is_sendable_text(text) ? MultichannelGroupOutcome::SET
+                                  : MultichannelGroupOutcome::IGNORED;
+}
+
+MultichannelGroupOutcome check_multichannel_group(JsonVariantConst group) {
+    // roles/player/v1.md "server/command player object": leaving multichannel_group out removes
+    // the stored one.
+    if (group.isNull()) {
+        return MultichannelGroupOutcome::REMOVE;
+    }
+    if (!group.is<JsonObjectConst>()) {
+        SS_LOGW(TAG, "Ignoring set_multichannel_group: multichannel_group is not an object");
+        return MultichannelGroupOutcome::IGNORED;
+    }
+    // roles/player/v1.md "client/state player object": an id that is not 43 base64url characters
+    // is a protocol error that closes the connection; the other limits are out-of-range values
+    // (messaging.md "Out-of-range values"). A defect that only makes the group ignored is noted
+    // and every limit still checked, so an out-of-range value anywhere closes the connection.
+    const char* ignored = nullptr;
+    const auto note_ignored = [&ignored](const char* defect) {
+        if (ignored == nullptr) {
+            ignored = defect;
+        }
+    };
+    JsonVariantConst id = group["id"];
+    if (id.isNull()) {
+        note_ignored("multichannel_group has no id");
+    } else if (!id.is<const char*>() || !is_base64url_id(id.as<std::string_view>())) {
+        SS_LOGW(TAG, "Invalid multichannel group id; closing connection");
+        return MultichannelGroupOutcome::REJECTED;
+    }
+    JsonVariantConst name = group["name"];
+    if (!name.isNull()) {
+        if (!name.is<const char*>()) {
+            note_ignored("name is not a string");
+        } else {
+            switch (check_multichannel_group_text(name.as<std::string_view>(),
+                                                  MAX_FRIENDLY_NAME_BYTES)) {
+                case MultichannelGroupOutcome::REJECTED:
+                    SS_LOGW(TAG, "Invalid multichannel group name: too long; closing connection");
+                    return MultichannelGroupOutcome::REJECTED;
+                case MultichannelGroupOutcome::IGNORED:
+                    note_ignored("the name is not UTF-8 or holds a control character");
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
+    if (!group["speakers"].is<JsonArrayConst>()) {
+        note_ignored("speakers is missing or not an array");
+    } else {
+        JsonArrayConst speakers = group["speakers"].as<JsonArrayConst>();
+        if (!is_multichannel_group_size(speakers.size())) {
+            SS_LOGW(TAG,
+                    "Invalid multichannel group: %zu speakers, not 1 to %zu; closing connection",
+                    speakers.size(), MAX_MULTICHANNEL_SPEAKERS);
+            return MultichannelGroupOutcome::REJECTED;
+        }
+        for (JsonVariantConst speaker : speakers) {
+            JsonVariantConst channel = speaker["channel"];
+            if (!channel.is<const char*>()) {
+                note_ignored("a speaker has no channel string");
+                continue;
+            }
+            switch (
+                check_multichannel_group_text(channel.as<std::string_view>(), MAX_CHANNEL_BYTES)) {
+                case MultichannelGroupOutcome::REJECTED:
+                    SS_LOGW(TAG,
+                            "Invalid multichannel group channel: too long; closing connection");
+                    return MultichannelGroupOutcome::REJECTED;
+                case MultichannelGroupOutcome::IGNORED:
+                    note_ignored("a channel is not UTF-8 or holds a control character");
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
+    if (ignored != nullptr) {
+        SS_LOGW(TAG, "Ignoring set_multichannel_group: %s", ignored);
+        return MultichannelGroupOutcome::IGNORED;
+    }
+    return MultichannelGroupOutcome::SET;
+}
+
+void read_multichannel_group(JsonVariantConst group, MultichannelGroupState* out) {
+    out->assign(group["id"].as<std::string_view>(),
+                group["name"].isNull() ? std::nullopt
+                                       : std::optional(group["name"].as<std::string_view>()));
+    for (JsonVariantConst speaker : group["speakers"].as<JsonArrayConst>()) {
+        out->add_channel(speaker["channel"].as<std::string_view>());
+    }
 }
 
 MetadataTextOutcome metadata_text_from_wire(JsonVariantConst var, const char* name, size_t cap,
@@ -1258,6 +1383,19 @@ void build_client_state_message(const ClientStateMessage* msg, JsonDocument& doc
         JsonArray commands_list = root["payload"]["player"]["supported_commands"].to<JsonArray>();
         player_state.supported_commands.for_each(
             [&commands_list](SendspinPlayerCommand cmd) { commands_list.add(to_cstr(cmd)); });
+        if (player_state.multichannel_group.has_value()) {
+            const MultichannelGroupState& group = player_state.multichannel_group.value();
+            JsonObject group_json =
+                root["payload"]["player"]["multichannel_group"].to<JsonObject>();
+            group_json["id"] = group.id.view();
+            if (group.name.has_value()) {
+                group_json["name"] = group.name->view();
+            }
+            JsonArray speakers = group_json["speakers"].to<JsonArray>();
+            for (const auto& channel : group.channels) {
+                speakers.add<JsonObject>()["channel"] = channel.view();
+            }
+        }
     }
 
     if (msg->artwork.has_value()) {

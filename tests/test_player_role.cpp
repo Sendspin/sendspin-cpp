@@ -22,7 +22,9 @@
 /// never start the client, so they publish and adopt each client/state snapshot and dispatch the
 /// message themselves, reaching SendspinClient's protocol_task_, build_client_state(),
 /// adopt_client_state(), connection_manager_ (its install_admitted()) and
-/// process_binary_message().
+/// process_binary_message(). The multichannel group tests that start the client stop its
+/// protocol_task_ and hand a server's group to the role as the dispatch would
+/// (impl_->handle_set_multichannel_group()): only the protocol task writes that slot.
 
 #include "connection.h"
 #include "connection_manager.h"
@@ -473,9 +475,7 @@ TEST(PlayerRoleAvailability, AudioIsDiscardedWhileUnavailableOrWithoutPlayback) 
         bind_items(impl, ring);
         auto adopt_snapshot = [&client] {
             client.protocol_task_->publish_state(client.build_client_state());
-            ClientStateMessage snapshot;
-            ASSERT_TRUE(client.protocol_task_->take_state(snapshot));
-            client.adopt_client_state(snapshot);
+            client.adopt_client_state();
         };
 
         client.set_available(row.available_when_adopted);
@@ -574,9 +574,7 @@ TEST(BinaryMessageLength, AShortMessageForAnActiveRoleClosesTheConnection) {
         }
         client.set_available(row.available);
         client.protocol_task_->publish_state(client.build_client_state());
-        ClientStateMessage snapshot;
-        ASSERT_TRUE(client.protocol_task_->take_state(snapshot));
-        client.adopt_client_state(snapshot);
+        client.adopt_client_state();
 
         // An active role is the connection's alone; an inactive one leaves it owning nothing.
         auto conn = std::make_shared<AdmittedTestConnection>();
@@ -1379,6 +1377,693 @@ TEST(PlayerRoleOutputDelay, PersistedValueIsLoadedOnlyWithinTheSpecRange) {
 
         DelayClient fixture(provider, /*initial_delay_ms=*/77);
         EXPECT_EQ(fixture.player->get_output_delay_ms(), row.expected_delay_ms);
+    }
+}
+
+// ============================================================================
+// Multichannel group (roles/player/v1.md "Multichannel Groups")
+// ============================================================================
+
+namespace {
+
+constexpr std::string_view GROUP_ID = "dkq0o1sWbDR216UH6JWUM70eQpyjPgJqPaGo-PGWC88";
+
+/// A multichannel group with its text owned, to build a MultichannelGroup from and to compare one
+/// with after the views it was built from are gone.
+struct GroupCopy {
+    std::string id;
+    std::optional<std::string> name;
+    std::vector<std::string> channels;
+
+    bool operator==(const GroupCopy&) const = default;
+};
+
+std::optional<GroupCopy> copy_of(const std::optional<MultichannelGroup>& group) {
+    if (!group.has_value()) {
+        return std::nullopt;
+    }
+    GroupCopy copy{.id = std::string(group->id), .name = std::nullopt, .channels = {}};
+    if (group->name.has_value()) {
+        copy.name = std::string(group->name.value());
+    }
+    for (const MultichannelSpeaker& speaker : group->speakers) {
+        copy.channels.emplace_back(speaker.channel);
+    }
+    return copy;
+}
+
+/// A network that never comes up: the client starts, and opens no socket.
+class OfflineNetworkProvider : public SendspinNetworkProvider {
+public:
+    bool is_network_ready() override {
+        return false;
+    }
+};
+
+/// Records each group on_multichannel_group_changed() reports.
+class GroupRecordingListener : public PlayerRoleListener {
+public:
+    size_t on_audio_output(std::span<const uint8_t> pcm, const AudioFormat& /*format*/,
+                           uint32_t /*timeout_ms*/) override {
+        return pcm.size();
+    }
+    void on_multichannel_group_changed(std::optional<MultichannelGroup> group) override {
+        this->groups.push_back(copy_of(group));
+    }
+
+    std::vector<std::optional<GroupCopy>> groups;
+};
+
+/// Hands `group` to update_multichannel_group() through views that are gone once it returns.
+bool update_group(PlayerRole& player, const std::optional<GroupCopy>& group) {
+    if (!group.has_value()) {
+        return player.update_multichannel_group(std::nullopt);
+    }
+    const GroupCopy storage = group.value();
+    std::vector<MultichannelSpeaker> speakers;
+    for (const std::string& channel : storage.channels) {
+        speakers.push_back({.channel = channel});
+    }
+    return player.update_multichannel_group(MultichannelGroup{
+        .id = storage.id,
+        .name = storage.name.has_value() ? std::optional<std::string_view>(storage.name.value())
+                                         : std::nullopt,
+        .speakers = speakers});
+}
+
+/// The group as the player holds it, for the blob codec
+MultichannelGroupState state_of(const GroupCopy& group) {
+    MultichannelGroupState state;
+    EXPECT_TRUE(state.id.assign(group.id));
+    if (group.name.has_value()) {
+        EXPECT_TRUE(state.name.emplace().assign(group.name.value()));
+    }
+    for (const std::string& channel : group.channels) {
+        InlineText<MAX_CHANNEL_BYTES> text;
+        EXPECT_TRUE(text.assign(channel));
+        state.channels.push_back(text);
+    }
+    return state;
+}
+
+const GroupCopy LIVING_ROOM{.id = std::string(GROUP_ID), .name = "Living room", .channels = {"front_left"}};
+const GroupCopy SURROUND{.id = std::string(GROUP_ID),
+                         .name = std::nullopt,
+                         .channels = {"front_left", "front_right", "lfe"}};
+
+/// A started client whose player has the multichannel group adjustable or not, on `provider`, with
+/// `listener` (which must outlive it) set when given.
+struct GroupClient {
+    GroupClient(InMemoryPersistenceProvider& provider, bool adjustable,
+                PlayerRoleListener* listener = nullptr)
+        : client(make_client_config("player-multichannel-group")) {
+        this->client.set_network_provider(&this->network);
+        this->client.set_persistence_provider(&provider);
+        PlayerRoleConfig config;
+        config.audio_formats = {{SendspinCodecFormat::PCM, 2, 44100, 16}};
+        config.multichannel_group_adjustable = adjustable;
+        this->player = &this->client.add_player(std::move(config));
+        if (listener != nullptr) {
+            this->player->set_listener(listener);
+        }
+        EXPECT_TRUE(this->client.start());
+    }
+    ~GroupClient() {
+        this->client.stop();
+    }
+
+    // Declared before the client, which it outlives
+    OfflineNetworkProvider network;
+    SendspinClient client;
+    PlayerRole* player{nullptr};
+};
+
+std::vector<uint8_t> group_blob(const std::optional<GroupCopy>& group) {
+    PlayerRole::Impl::PersistedMultichannelGroup blob{};
+    PlayerRole::Impl::encode_multichannel_group(
+        group.has_value() ? std::optional(state_of(group.value())) : std::nullopt, blob);
+    return {blob.begin(), blob.end()};
+}
+
+}  // namespace
+
+// roles/player/v1.md "client/state player object": a group the device reports keeps the limits a
+// server's must, and its name and channels must be sendable (is_sendable_text()); one that breaks
+// either is refused and the group held before stays. The role keeps its own copy, so the views
+// handed in need not outlive the call.
+TEST(PlayerMultichannelGroup, UpdateTakesOnlyAGroupWithinTheSpecLimits) {
+    const auto with = [](std::string id, std::optional<std::string> name,
+                         std::vector<std::string> channels) {
+        return GroupCopy{.id = std::move(id), .name = std::move(name), .channels = std::move(channels)};
+    };
+    const std::string id(GROUP_ID);
+    struct Row {
+        const char* name;
+        std::optional<GroupCopy> group;
+        bool accepted;
+    };
+    const Row rows[] = {
+        {"Control: one speaker", with(id, std::nullopt, {"front_left"}), true},
+        {"eight speakers, a 64-byte name and 32-byte channels",
+         with(id, std::string(64, 'n'), std::vector<std::string>(8, std::string(32, 'c'))), true},
+        {"no group", std::nullopt, true},
+        {"an id of 42 characters", with(id.substr(1), std::nullopt, {"lfe"}), false},
+        {"an id that is not base64url", with(id.substr(1) + "+", std::nullopt, {"lfe"}), false},
+        {"a name over 64 bytes", with(id, std::string(65, 'n'), {"lfe"}), false},
+        {"no speakers", with(id, std::nullopt, {}), false},
+        {"nine speakers", with(id, std::nullopt, std::vector<std::string>(9, "lfe")), false},
+        {"a channel over 32 bytes", with(id, std::nullopt, {std::string(33, 'c')}), false},
+        {"a name with a tab", with(id, "Living\troom", {"lfe"}), true},
+        {"a name with a control character JSON has no short escape for",
+         with(id,
+              "Living\x01"
+              "room",
+              {"lfe"}),
+         false},
+        {"a channel that is not UTF-8", with(id, std::nullopt, {"front\xC3"}), false},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        InMemoryPersistenceProvider provider;
+        GroupClient fixture(provider, /*adjustable=*/false);
+        ASSERT_TRUE(update_group(*fixture.player, LIVING_ROOM));
+
+        EXPECT_EQ(update_group(*fixture.player, row.group), row.accepted);
+        EXPECT_EQ(copy_of(fixture.player->multichannel_group()),
+                  row.accepted ? row.group : std::optional(LIVING_ROOM));
+    }
+}
+
+// roles/player/v1.md "Supported commands": the player lists set_multichannel_group only while the
+// group is adjustable, and reports a group it holds either way, such as one set up in firmware.
+TEST(PlayerMultichannelGroup, ClientStateReportsTheGroupAndListsTheCommandOnlyWhileAdjustable) {
+    struct Row {
+        const char* name;
+        bool adjustable;
+        bool grouped;
+    };
+    const Row rows[] = {
+        {"Control: adjustable, in a group", true, true},
+        {"adjustable, in no group", true, false},
+        {"not adjustable, in a group", false, true},
+        {"not adjustable, in no group", false, false},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        InMemoryPersistenceProvider provider;
+        GroupClient fixture(provider, row.adjustable);
+        if (row.grouped) {
+            ASSERT_TRUE(update_group(*fixture.player, SURROUND));
+        }
+        const ClientPlayerStateObject state = build_player_state(*fixture.player);
+        EXPECT_EQ(state.supported_commands.contains(SendspinPlayerCommand::SET_MULTICHANNEL_GROUP),
+                  row.adjustable);
+        ASSERT_EQ(state.multichannel_group.has_value(), row.grouped);
+        if (row.grouped) {
+            EXPECT_EQ(state.multichannel_group.value(), state_of(SURROUND));
+        }
+    }
+}
+
+// The stored blob (persistence_keys::MULTICHANNEL_GROUP) gives back the group it was written
+// from, no group included.
+TEST(PlayerMultichannelGroup, AStoredGroupDecodesToTheOneEncoded) {
+    const GroupCopy longest{.id = std::string(GROUP_ID),
+                            .name = std::string(64, 'n'),
+                            .channels = std::vector<std::string>(8, std::string(32, 'c'))};
+    const std::optional<GroupCopy> rows[] = {LIVING_ROOM, SURROUND, longest, std::nullopt};
+    for (const std::optional<GroupCopy>& group : rows) {
+        SCOPED_TRACE(group.has_value() ? group->id + " " + std::to_string(group->channels.size())
+                                       : std::string("no group"));
+        const std::optional<MultichannelGroupState> state =
+            group.has_value() ? std::optional(state_of(group.value())) : std::nullopt;
+        std::optional<MultichannelGroupState> decoded = state_of(LIVING_ROOM);
+        PlayerRole::Impl::PersistedMultichannelGroup blob{};
+        blob.fill(0xFF);  // encode_multichannel_group() writes every byte
+        PlayerRole::Impl::encode_multichannel_group(state, blob);
+        ASSERT_TRUE(PlayerRole::Impl::decode_multichannel_group(blob, decoded));
+        EXPECT_EQ(decoded, state);
+        EXPECT_TRUE(PlayerRole::Impl::holds_multichannel_group(blob, state));
+    }
+}
+
+// holds_multichannel_group(): a stored blob holds only the group it was written from, so start()
+// writes a group the device set while stopped unless the provider already stores that one.
+TEST(PlayerMultichannelGroup, AStoredBlobHoldsOnlyTheGroupItWasWrittenFrom) {
+    const GroupCopy other_id{
+        .id = std::string(GROUP_ID).replace(0, 1, "e"), .name = "Living room", .channels = {"front_left"}};
+    const GroupCopy other_name{
+        .id = std::string(GROUP_ID), .name = "Living room 2", .channels = {"front_left"}};
+    const GroupCopy no_name{.id = std::string(GROUP_ID), .name = std::nullopt, .channels = {"front_left"}};
+    const GroupCopy other_channel{
+        .id = std::string(GROUP_ID), .name = "Living room", .channels = {"front_right"}};
+    const GroupCopy longer_channel{
+        .id = std::string(GROUP_ID), .name = "Living room", .channels = {"front_left_2"}};
+    const GroupCopy two_speakers{
+        .id = std::string(GROUP_ID), .name = "Living room", .channels = {"front_left", "lfe"}};
+    const GroupCopy shorter_name{
+        .id = std::string(GROUP_ID), .name = "Living", .channels = {"front_left"}};
+    const GroupCopy same_length_channel{
+        .id = std::string(GROUP_ID), .name = "Living room", .channels = {"side_right"}};
+    const GroupCopy shorter_channel{
+        .id = std::string(GROUP_ID), .name = "Living room", .channels = {"front"}};
+    struct Row {
+        const char* name;
+        std::optional<GroupCopy> compared;
+        bool held;
+    };
+    const Row rows[] = {
+        {"Control: the group written", LIVING_ROOM, true},
+        {"another id", other_id, false},
+        {"another name", other_name, false},
+        {"a name the stored one starts with", shorter_name, false},
+        {"no name", no_name, false},
+        {"another channel", other_channel, false},
+        {"a longer channel", longer_channel, false},
+        {"another channel of the same length", same_length_channel, false},
+        {"a channel the stored one starts with", shorter_channel, false},
+        {"one speaker more", two_speakers, false},
+        {"no group", std::nullopt, false},
+    };
+    PlayerRole::Impl::PersistedMultichannelGroup blob{};
+    PlayerRole::Impl::encode_multichannel_group(state_of(LIVING_ROOM), blob);
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        EXPECT_EQ(PlayerRole::Impl::holds_multichannel_group(
+                      blob, row.compared.has_value() ? std::optional(state_of(row.compared.value()))
+                                                     : std::nullopt),
+                  row.held);
+    }
+    PlayerRole::Impl::encode_multichannel_group(std::nullopt, blob);
+    EXPECT_TRUE(PlayerRole::Impl::holds_multichannel_group(blob, std::nullopt))
+        << "a blob written for no group";
+    EXPECT_FALSE(PlayerRole::Impl::holds_multichannel_group(blob, state_of(LIVING_ROOM)));
+}
+
+// persistence_keys::MULTICHANNEL_GROUP's published layout, assembled by hand rather than by the
+// encoder under test: the speaker count, the 43 id characters, the name's length byte (255 for
+// none) and 64 name bytes, then each speaker's channel length byte and 32 channel bytes, unused
+// bytes zero. One group with a name and one without.
+TEST(PlayerMultichannelGroup, TheStoredBlobFollowsThePublishedLayout) {
+    const auto by_hand = [](const GroupCopy& group) {
+        std::vector<uint8_t> blob(373, 0);
+        blob[0] = static_cast<uint8_t>(group.channels.size());
+        std::copy(group.id.begin(), group.id.end(), blob.begin() + 1);
+        blob[44] = group.name.has_value() ? static_cast<uint8_t>(group.name->size()) : 255;
+        if (group.name.has_value()) {
+            std::copy(group.name->begin(), group.name->end(), blob.begin() + 45);
+        }
+        for (size_t i = 0; i < group.channels.size(); ++i) {
+            const auto offset = static_cast<std::ptrdiff_t>(109 + (i * 33));
+            blob[offset] = static_cast<uint8_t>(group.channels[i].size());
+            std::copy(group.channels[i].begin(), group.channels[i].end(),
+                      blob.begin() + offset + 1);
+        }
+        return blob;
+    };
+    ASSERT_EQ(persistence_keys::MULTICHANNEL_GROUP_SIZE, 373U);
+    for (const GroupCopy& group : {LIVING_ROOM, SURROUND}) {
+        SCOPED_TRACE(group.name.value_or("no name"));
+        EXPECT_EQ(group_blob(group), by_hand(group));
+    }
+}
+
+// A stored blob whose count, id, name length or a channel length is out of bounds, or whose name or
+// a channel is not sendable (is_sendable_text()), is not loaded, and the group held before stays.
+TEST(PlayerMultichannelGroup, AMalformedStoredGroupIsNotLoaded) {
+    // Byte offsets in the blob: the speaker count, the id, the name length, the first channel's
+    // length.
+    struct Row {
+        const char* name;
+        size_t offset;
+        uint8_t value;
+        bool loaded;
+    };
+    const Row rows[] = {
+        {"Control: the blob as written", 0, 1, true},
+        {"nine speakers", 0, 9, false},
+        {"an id that is not base64url", 1, '+', false},
+        {"a name length over 64", 44, 65, false},
+        {"a channel length over 32", 109, 33, false},
+        {"a speaker count of 255", 0, 255, false},
+        {"a channel length of 255", 109, 255, false},
+        {"a name with a control character JSON has no short escape for", 45, 0x01, false},
+        {"a name ending in a lone lead byte", 55, 0xC3, false},
+        {"a channel with a control character JSON has no short escape for", 110, 0x01, false},
+        {"a channel ending in a lone lead byte", 119, 0xC3, false},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        PlayerRole::Impl::PersistedMultichannelGroup blob{};
+        PlayerRole::Impl::encode_multichannel_group(state_of(LIVING_ROOM), blob);
+        blob[row.offset] = row.value;
+        std::optional<MultichannelGroupState> decoded = state_of(SURROUND);
+        EXPECT_EQ(PlayerRole::Impl::decode_multichannel_group(blob, decoded), row.loaded);
+        EXPECT_EQ(decoded, row.loaded ? state_of(LIVING_ROOM) : state_of(SURROUND));
+    }
+}
+
+// roles/player/v1.md "Multichannel Groups": a group the player may be told to change is persisted
+// and loaded at start, and a change to the group it already holds costs no write. A group that is
+// not adjustable never reads or writes the key: a platform provider that knows no such key warns
+// on every access.
+TEST(PlayerMultichannelGroup, TheGroupIsPersistedOnlyWhileItIsAdjustable) {
+    struct Row {
+        const char* name;
+        bool adjustable;
+    };
+    const Row rows[] = {
+        {"Control: adjustable", true},
+        {"not adjustable", false},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        InMemoryPersistenceProvider provider;
+        provider.seed_blob(persistence_keys::MULTICHANNEL_GROUP, group_blob(LIVING_ROOM));
+        GroupClient fixture(provider, row.adjustable);
+        EXPECT_EQ(copy_of(fixture.player->multichannel_group()),
+                  row.adjustable ? std::optional(LIVING_ROOM) : std::nullopt);
+
+        ASSERT_TRUE(update_group(*fixture.player, SURROUND));
+        ASSERT_TRUE(update_group(*fixture.player, SURROUND));
+        ASSERT_TRUE(update_group(*fixture.player, std::nullopt));
+        if (row.adjustable) {
+            EXPECT_EQ(provider.load_attempts(persistence_keys::MULTICHANNEL_GROUP), 1);
+            EXPECT_EQ(provider.save_attempts(persistence_keys::MULTICHANNEL_GROUP), 2)
+                << "one write for the new group and one for its removal";
+            EXPECT_EQ(provider.blob(persistence_keys::MULTICHANNEL_GROUP),
+                      group_blob(std::nullopt));
+        } else {
+            EXPECT_EQ(provider.load_attempts(persistence_keys::MULTICHANNEL_GROUP), 0);
+            EXPECT_EQ(provider.save_attempts(persistence_keys::MULTICHANNEL_GROUP), 0);
+        }
+    }
+}
+
+namespace {
+
+/// A server's set_multichannel_group group, as the dispatch hands it to the role
+JsonDocument server_group_json(const GroupCopy& group) {
+    std::string json = R"({"id":")" + group.id + '"';
+    if (group.name.has_value()) {
+        json += R"(,"name":")" + group.name.value() + '"';
+    }
+    json += R"(,"speakers":[)";
+    for (size_t i = 0; i < group.channels.size(); ++i) {
+        json += (i == 0 ? "" : ",") + std::string(R"({"channel":")") + group.channels[i] + R"("})";
+    }
+    JsonDocument doc;
+    EXPECT_FALSE(deserializeJson(doc, json + "]}"));
+    return doc;
+}
+
+}  // namespace
+
+// A listener that sets a group from inside on_multichannel_group_changed() keeps the server's group
+// it was given, unchanged, for the whole call; the group it set is the one the player holds after.
+// The client is never started: its inbox is bound by add_player(), and the test hands the server's
+// group to the role and drains it as the protocol task and the main loop would.
+TEST(PlayerMultichannelGroup, AGroupSetFromInsideTheCallbackLeavesTheOneGiven) {
+    // Sets `replacement`, when there is one, then keeps the group it was given
+    class ReplacingListener : public PlayerRoleListener {
+    public:
+        size_t on_audio_output(std::span<const uint8_t> pcm, const AudioFormat& /*format*/,
+                               uint32_t /*timeout_ms*/) override {
+            return pcm.size();
+        }
+        void on_multichannel_group_changed(std::optional<MultichannelGroup> group) override {
+            if (this->replacement.has_value()) {
+                EXPECT_TRUE(update_group(*this->player, this->replacement));
+            }
+            this->given.push_back(copy_of(group));
+        }
+
+        PlayerRole* player{nullptr};
+        std::optional<GroupCopy> replacement;
+        std::vector<std::optional<GroupCopy>> given;
+    };
+    const GroupCopy kitchen{.id = "Xkq0o1sWbDR216UH6JWUM70eQpyjPgJqPaGo-PGWC8X",
+                            .name = "Kitchen",
+                            .channels = {"lfe", "front_right"}};
+    struct Row {
+        const char* name;
+        std::optional<GroupCopy> replacement;
+    };
+    const Row rows[] = {
+        {"Control: the listener sets no group", std::nullopt},
+        {"the listener sets another group", kitchen},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        ReplacingListener listener;  // Outlives the role that holds it
+        SendspinClient client(make_client_config("player-group-reentry"));
+        PlayerRoleConfig config;
+        config.audio_formats = {{SendspinCodecFormat::PCM, 2, 44100, 16}};
+        config.multichannel_group_adjustable = true;
+        PlayerRole& player = client.add_player(std::move(config));
+        player.set_listener(&listener);
+        listener.player = &player;
+        listener.replacement = row.replacement;
+
+        const JsonDocument doc = server_group_json(LIVING_ROOM);
+        player.impl_->handle_set_multichannel_group(doc.as<JsonVariantConst>());
+        player.impl_->drain_events();
+
+        ASSERT_EQ(listener.given.size(), 1U);
+        EXPECT_EQ(listener.given[0], LIVING_ROOM);
+        EXPECT_EQ(copy_of(player.multichannel_group()),
+                  row.replacement.has_value() ? row.replacement : std::optional(LIVING_ROOM));
+    }
+}
+
+// A group the device sets while the client is stopped wins over the stored one: start() keeps it
+// and stores it in its place, a removal included, whether the provider was set before or after
+// add_player(). A group the provider already stores costs no write, its text compared byte for
+// byte, UTF-8 above ASCII included.
+TEST(PlayerMultichannelGroup, AGroupSetBeforeStartWinsOverTheStoredOne) {
+    const GroupCopy non_ascii_name{
+        .id = std::string(GROUP_ID), .name = "K\xC3\xBC" "che", .channels = {"front_left"}};
+    const GroupCopy non_ascii_channel{
+        .id = std::string(GROUP_ID), .name = std::nullopt, .channels = {"h\xC3\xB6he_links"}};
+    struct Row {
+        const char* name;
+        bool provider_before_add;
+        std::optional<GroupCopy> stored;
+        std::optional<GroupCopy> set;
+        int writes;
+    };
+    const Row rows[] = {
+        {"Control: a group, the provider set before add_player()", true, LIVING_ROOM, SURROUND, 1},
+        {"a group, the provider set after add_player()", false, LIVING_ROOM, SURROUND, 1},
+        {"a removal, the provider set before add_player()", true, LIVING_ROOM, std::nullopt, 1},
+        {"a removal, the provider set after add_player()", false, LIVING_ROOM, std::nullopt, 1},
+        {"the stored group", true, LIVING_ROOM, LIVING_ROOM, 0},
+        {"the stored group, its name not ASCII", true, non_ascii_name, non_ascii_name, 0},
+        {"the stored group, a channel not ASCII", true, non_ascii_channel, non_ascii_channel, 0},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        InMemoryPersistenceProvider provider;
+        provider.seed_blob(persistence_keys::MULTICHANNEL_GROUP, group_blob(row.stored));
+        OfflineNetworkProvider network;
+        SendspinClient client(make_client_config("player-group-before-start"));
+        client.set_network_provider(&network);
+        if (row.provider_before_add) {
+            client.set_persistence_provider(&provider);
+        }
+        PlayerRoleConfig config;
+        config.audio_formats = {{SendspinCodecFormat::PCM, 2, 44100, 16}};
+        config.multichannel_group_adjustable = true;
+        PlayerRole& player = client.add_player(std::move(config));
+        if (!row.provider_before_add) {
+            client.set_persistence_provider(&provider);
+        }
+        EXPECT_TRUE(update_group(player, row.set));
+        ASSERT_TRUE(client.start());
+        EXPECT_EQ(copy_of(player.multichannel_group()), row.set);
+        EXPECT_EQ(provider.blob(persistence_keys::MULTICHANNEL_GROUP), group_blob(row.set));
+        EXPECT_EQ(provider.save_attempts(persistence_keys::MULTICHANNEL_GROUP), row.writes);
+        client.stop();
+    }
+}
+
+// A group set while the client is stopped is written nowhere: the provider the client ran with may
+// have been removed or replaced since. The next start() stores it once, through the provider set
+// then.
+TEST(PlayerMultichannelGroup, AGroupSetWhileStoppedIsStoredOnlyThroughTheNextProvider) {
+    struct Row {
+        const char* name;
+        bool replaced;  // otherwise removed, the new provider set only just before start()
+    };
+    const Row rows[] = {
+        {"the provider removed", false},
+        {"the provider replaced", true},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        InMemoryPersistenceProvider earlier;
+        InMemoryPersistenceProvider later;
+        OfflineNetworkProvider network;
+        SendspinClient client(make_client_config("player-group-provider-swap"));
+        client.set_network_provider(&network);
+        client.set_persistence_provider(&earlier);
+        PlayerRoleConfig config;
+        config.audio_formats = {{SendspinCodecFormat::PCM, 2, 44100, 16}};
+        config.multichannel_group_adjustable = true;
+        PlayerRole& player = client.add_player(std::move(config));
+        ASSERT_TRUE(client.start());
+        client.stop();
+        const int earlier_writes = earlier.save_attempts(persistence_keys::MULTICHANNEL_GROUP);
+
+        client.set_persistence_provider(row.replaced ? &later : nullptr);
+        EXPECT_TRUE(update_group(player, SURROUND));
+        EXPECT_EQ(earlier.save_attempts(persistence_keys::MULTICHANNEL_GROUP), earlier_writes);
+        EXPECT_EQ(later.save_attempts(persistence_keys::MULTICHANNEL_GROUP), 0);
+
+        client.set_persistence_provider(&later);
+        ASSERT_TRUE(client.start());
+        EXPECT_EQ(later.save_attempts(persistence_keys::MULTICHANNEL_GROUP), 1);
+        EXPECT_EQ(later.blob(persistence_keys::MULTICHANNEL_GROUP), group_blob(SURROUND));
+        EXPECT_EQ(earlier.save_attempts(persistence_keys::MULTICHANNEL_GROUP), earlier_writes);
+        client.stop();
+    }
+}
+
+// docs/conventions.md "Persistence writes are coalesced and deferred": the groups a server sets
+// between two drains cost one write, of the last one, and stop() writes a group still pending. The
+// test thread plays the protocol task (protocol_task_ stopped) and hands each group to the role as
+// the dispatch would.
+TEST(PlayerMultichannelGroup, GroupsSetBetweenTwoDrainsCostOneWrite) {
+    const GroupCopy kitchen{.id = std::string(GROUP_ID), .name = "Kitchen", .channels = {"lfe"}};
+    // The player starts with LIVING_ROOM, loaded from the provider.
+    struct Row {
+        const char* name;
+        std::vector<GroupCopy> sent;
+        std::vector<std::optional<GroupCopy>> reported;
+    };
+    const Row rows[] = {
+        {"Control: three groups", {kitchen, LIVING_ROOM, SURROUND}, {SURROUND}},
+        {"the group the player has", {LIVING_ROOM}, {}},
+        {"a group, another, then the first again", {LIVING_ROOM, SURROUND, LIVING_ROOM}, {}},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        InMemoryPersistenceProvider provider;
+        provider.seed_blob(persistence_keys::MULTICHANNEL_GROUP, group_blob(LIVING_ROOM));
+        GroupRecordingListener listener;  // Outlives the role that holds it
+        GroupClient fixture(provider, /*adjustable=*/true, &listener);
+        fixture.client.protocol_task_->stop();
+        for (const GroupCopy& group : row.sent) {
+            const JsonDocument doc = server_group_json(group);
+            fixture.player->impl_->handle_set_multichannel_group(doc.as<JsonVariantConst>());
+        }
+        fixture.client.loop();
+        EXPECT_EQ(copy_of(fixture.player->multichannel_group()), row.sent.back());
+        EXPECT_EQ(listener.groups, row.reported);
+        EXPECT_EQ(provider.save_attempts(persistence_keys::MULTICHANNEL_GROUP),
+                  static_cast<int>(row.reported.size()));
+        if (!row.reported.empty()) {
+            EXPECT_EQ(provider.blob(persistence_keys::MULTICHANNEL_GROUP),
+                      group_blob(row.reported.back()));
+        }
+
+        const JsonDocument doc = server_group_json(kitchen);
+        fixture.player->impl_->handle_set_multichannel_group(doc.as<JsonVariantConst>());
+        fixture.client.stop();
+        EXPECT_EQ(provider.save_attempts(persistence_keys::MULTICHANNEL_GROUP),
+                  static_cast<int>(row.reported.size()) + 1);
+        EXPECT_EQ(provider.blob(persistence_keys::MULTICHANNEL_GROUP), group_blob(kitchen));
+    }
+}
+
+// SendspinPersistenceProvider::write_blob(): the role's RAM stays authoritative for the boot, so a
+// restart keeps a group whose write was rejected rather than loading the stored one again.
+TEST(PlayerMultichannelGroup, ARestartKeepsAGroupWhoseWriteWasRejected) {
+    InMemoryPersistenceProvider provider;
+    provider.seed_blob(persistence_keys::MULTICHANNEL_GROUP, group_blob(LIVING_ROOM));
+    provider.reject_save_keys.insert(persistence_keys::MULTICHANNEL_GROUP);
+    GroupClient fixture(provider, /*adjustable=*/true);
+    ASSERT_EQ(copy_of(fixture.player->multichannel_group()), LIVING_ROOM);
+    ASSERT_TRUE(update_group(*fixture.player, SURROUND));
+    ASSERT_EQ(provider.blob(persistence_keys::MULTICHANNEL_GROUP), group_blob(LIVING_ROOM))
+        << "the write was rejected";
+
+    fixture.client.stop();
+    ASSERT_TRUE(fixture.client.start());
+    EXPECT_EQ(copy_of(fixture.player->multichannel_group()), SURROUND);
+}
+
+// A group a server set after the last loop() tick is still stored when a running client is
+// destroyed, though no listener hears of it. The test thread plays the protocol task.
+TEST(PlayerMultichannelGroup, DestroyingARunningClientStoresAPendingGroup) {
+    class CountingListener : public PlayerRoleListener {
+    public:
+        size_t on_audio_output(std::span<const uint8_t> pcm, const AudioFormat& /*format*/,
+                               uint32_t /*timeout_ms*/) override {
+            return pcm.size();
+        }
+        void on_multichannel_group_changed(std::optional<MultichannelGroup> /*group*/) override {
+            ++this->changes;
+        }
+
+        int changes{0};
+    };
+    InMemoryPersistenceProvider provider;
+    CountingListener listener;  // Outlives the role that holds it
+    OfflineNetworkProvider network;
+    auto client = std::make_unique<SendspinClient>(make_client_config("player-group-destroyed"));
+    client->set_network_provider(&network);
+    client->set_persistence_provider(&provider);
+    PlayerRoleConfig config;
+    config.audio_formats = {{SendspinCodecFormat::PCM, 2, 44100, 16}};
+    config.multichannel_group_adjustable = true;
+    PlayerRole& player = client->add_player(std::move(config));
+    player.set_listener(&listener);
+    ASSERT_TRUE(client->start());
+    client->protocol_task_->stop();
+    const JsonDocument doc = server_group_json(SURROUND);
+    player.impl_->handle_set_multichannel_group(doc.as<JsonVariantConst>());
+    client.reset();
+    EXPECT_EQ(provider.save_attempts(persistence_keys::MULTICHANNEL_GROUP), 1);
+    EXPECT_EQ(provider.blob(persistence_keys::MULTICHANNEL_GROUP), group_blob(SURROUND));
+    EXPECT_EQ(listener.changes, 0);
+}
+
+// SendspinPersistenceProvider::write_blob(): the role's RAM stays authoritative for the boot. A
+// start() with a provider it has not read yet loads the group stored there, or stores the player's
+// group in one that holds none.
+TEST(PlayerMultichannelGroup, ANewPersistenceProviderLoadsItsGroupOrIsGivenTheCurrentOne) {
+    struct Row {
+        const char* name;
+        bool grouped;
+        std::optional<GroupCopy> stored;
+        std::optional<GroupCopy> expected;
+        int writes;
+    };
+    const Row rows[] = {
+        {"Control: the new provider holds a group", true, LIVING_ROOM, LIVING_ROOM, 0},
+        {"the new provider holds none", true, std::nullopt, SURROUND, 1},
+        {"no group, the new provider holds none", false, std::nullopt, std::nullopt, 0},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        InMemoryPersistenceProvider earlier;
+        InMemoryPersistenceProvider later;
+        if (row.stored.has_value()) {
+            later.seed_blob(persistence_keys::MULTICHANNEL_GROUP, group_blob(row.stored));
+        }
+        GroupClient fixture(earlier, /*adjustable=*/true);
+        if (row.grouped) {
+            ASSERT_TRUE(update_group(*fixture.player, SURROUND));
+        }
+        fixture.client.stop();
+        fixture.client.set_persistence_provider(&later);
+        ASSERT_TRUE(fixture.client.start());
+        EXPECT_EQ(copy_of(fixture.player->multichannel_group()), row.expected);
+        EXPECT_EQ(later.save_attempts(persistence_keys::MULTICHANNEL_GROUP), row.writes);
+        if (row.writes > 0) {
+            EXPECT_EQ(later.blob(persistence_keys::MULTICHANNEL_GROUP), group_blob(SURROUND));
+        }
     }
 }
 

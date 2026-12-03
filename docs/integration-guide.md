@@ -314,6 +314,11 @@ struct MyPlayerListener : PlayerRoleListener {
     // Optional: Called when the server changes the output delay.
     void on_output_delay_changed(uint16_t delay_ms) override { }
 
+    // Optional: Called when a server set the multichannel group, or removed it (nullopt), with
+    // PlayerRoleConfig::multichannel_group_adjustable on. The player keeps playing the stream the
+    // server sends; it never selects or remaps channels itself.
+    void on_multichannel_group_changed(std::optional<MultichannelGroup> group) override { }
+
     AudioFormat output_format;  // Sync task thread only
 };
 ```
@@ -630,7 +635,10 @@ Provisioning writes from inside `start()` rather than in response to a runtime e
 `write_blob(persistence_keys::PAIRING_PSK, ...)` when no Pairing PSK is stored and none is
 configured. `start()` also writes the current value of a setting it keeps into a provider that
 differs from the previous `start()`'s and holds none: `write_blob(persistence_keys::CLIENT_NAME,
-...)` after a server renamed the client.
+...)` after a server renamed the client, and, with `PlayerRoleConfig::multichannel_group_adjustable`
+on, `write_blob(persistence_keys::MULTICHANNEL_GROUP, ...)` while the player has a group. With that
+setting on, it writes `MULTICHANNEL_GROUP` too when `update_multichannel_group()` set a group while
+the client was stopped that the provider does not already store.
 
 #### Keyspace
 
@@ -655,6 +663,7 @@ byte order: a blob is only ever read back by the device that wrote it.
 | `persistence_keys::LAST_PLAYED` | `LAST_PLAYED_SIZE` (32) | The X25519 public key of the last-playback server, the key its base64url `server_id` encodes. |
 | `persistence_keys::OUTPUT_DELAY` | `OUTPUT_DELAY_SIZE` (2) | A `uint16_t`: the player's output delay in milliseconds. |
 | `persistence_keys::CLIENT_NAME` | `CLIENT_NAME_SIZE` (65) | The client's name as a server set it: a length byte, then that many bytes of UTF-8, zero padded. Read and written only with `SendspinClientConfig::name_adjustable` set. |
+| `persistence_keys::MULTICHANNEL_GROUP` | `MULTICHANNEL_GROUP_SIZE` (373) | The player's multichannel group: its speaker count (0 for none), the 43 characters of its id, its name's length byte (255 for none) and 64 name bytes, then each of 8 speakers' channel length byte and 32 channel bytes, unused bytes zero. Read and written only with `PlayerRoleConfig::multichannel_group_adjustable` set. |
 
 `sendspin/persistence_codec.h` is public so a custom provider (or a test) can inspect or seed
 the record slot / `PAIRING_PSK` content in exactly the format the library itself
@@ -686,7 +695,7 @@ recency writes only the order.
 - `commit()` makes every accepted write durable. The library calls it once after a batch of
   accepted writes that holds pairing material (`KEYPAIR`, `PAIRING_PSK`, or a record slot) and,
   for a pairing, does so before `on_paired` fires. Writes to `RECORD_ORDER`,
-  `LAST_PLAYED`, `OUTPUT_DELAY` and `CLIENT_NAME` never trigger it, so a provider that queues its writes may
+  `LAST_PLAYED`, `OUTPUT_DELAY`, `CLIENT_NAME` and `MULTICHANNEL_GROUP` never trigger it, so a provider that queues its writes may
   batch those on its own schedule. A provider that writes through in `write_blob()` keeps the
   default, which returns `true`. A `false` return is logged like a rejected write and not
   retried.
@@ -1098,7 +1107,8 @@ post-pairing rekey completes. Read it before `is_connected()`: between a re-hand
 reads `false`, and a `true` `is_connected()` read after it means that session is activated.
 
 A client that holds a pairing record offers the commands that change a setting it keeps only on
-paired sessions: `set_output_delay` (roles/player/v1.md "Output delay") and `set_name`
+paired sessions: `set_output_delay` (roles/player/v1.md "Output delay"),
+`set_multichannel_group` (roles/player/v1.md "client/state player object") and `set_name`
 (messaging.md "server/command" "Name"). On an unpaired session its `client/state` leaves them out
 and the library ignores them. A client that holds no record offers them on every session.
 
@@ -1211,6 +1221,17 @@ player.update_output_delay(50);  // User-adjustable delay in ms
 // is not applied to sync timing and is reported as 0 in client state.
 player.set_output_delay_adjustable(true);
 
+// A multichannel group the device holds itself, such as one set up in firmware: reported in
+// client state, and persisted only with PlayerRoleConfig::multichannel_group_adjustable on. The
+// player copies it; false means it was refused: it breaks the spec's limits, or its name or a
+// channel is not UTF-8 or holds a control character other than \b, \f, \n, \r and \t.
+// The id below is only an illustration. A real one is 32 bytes from a cryptographically secure
+// generator, base64url encoded, made once by whoever forms the group, stored, and shared only by
+// that group's members: two installations that copy one id are treated as one group.
+const MultichannelSpeaker speakers[] = {{.channel = "front_left"}};
+player.update_multichannel_group(MultichannelGroup{
+    .id = "dkq0o1sWbDR216UH6JWUM70eQpyjPgJqPaGo-PGWC88", .name = "Living room", .speakers = speakers});
+
 // Volume and mute are server-adjustable by default. Disable either for a fixed-level output
 // (e.g. line out to an amplifier): client state omits its value and the server's command is ignored.
 player.set_volume_adjustable(false);
@@ -1283,6 +1304,8 @@ uint8_t vol = player.get_volume();
 bool muted = player.get_muted();
 uint16_t delay = player.get_output_delay_ms();
 auto stream = player.stream_info();             // Main loop only; nullopt while no stream is active
+auto multichannel_group = player.multichannel_group();  // Main loop only; nullopt in no
+                                                        // multichannel group
 
 // Controller state
 auto& ctrl = controller.get_controller_state();  // volume, muted, repeat, shuffle, supported_commands, seek_max_ms
@@ -1537,6 +1560,7 @@ Configuration passed to `client.add_player()`.
 | `audio_buffer_capacity` | `size_t` | `1000000` | Bytes of the shared inbound ring the player may hold as encoded audio (its quota; the ring is sized to include it). Each chunk is charged its stored size, so the client advertises the share that holds encoded frames at the smallest chunk size (2/3 of it) to the server; a server filling that share with frames under 144 bytes overruns the quota, and the excess is dropped with a warning. The advertised value is at most the ring's largest item so that any single chunk the server may send fits (623,808 bytes with the default ring, below the 666,666-byte share). The ring also holds the traffic that arrives while the oldest chunk is held (`derive_inbound_ring_bytes()` in `src/inbound_ring.h`), so the default quota yields a 1,247,696-byte ring; a visualizer's frame rate and the artwork channels' images add to it (1,646,768 bytes with one 128 KB artwork channel). Larger buffers absorb more jitter at the cost of memory. While the oldest chunk is held, the control messages and time replies have only that pass-through allowance; a sync task stalled in `on_audio_output()` or a server far over the advertised buffer can exhaust it, and an exhausted ring closes the connection with "ring pinned behind held items" ([The Inbound Ring](internals.md#the-inbound-ring)). |
 | `fixed_delay_us` | `int32_t` | `0` | Fixed platform-level delay offset in microseconds (e.g., a known I2S pipeline delay). Applied on top of the user-adjustable output delay. |
 | `initial_output_delay_ms` | `uint16_t` | `0` | Initial value for the user-adjustable output delay in milliseconds. Overridden by the persisted value if a `SendspinPersistenceProvider` is set. A value over 5000 is clamped to 5000, as `update_output_delay()` does. |
+| `multichannel_group_adjustable` | `bool` | `false` | Lets servers set the player's multichannel group with `set_multichannel_group` (roles/player/v1.md "Multichannel Groups"). The player must keep the group across reboots, so the command is offered only while a persistence provider is set. The group is then persisted under `persistence_keys::MULTICHANNEL_GROUP`. A `start()` whose persistence provider differs from the previous `start()`'s reads the group stored there, where a stored removal (no speakers) removes the group, or stores the current group in a provider that holds none; a `start()` with the same provider as the previous one keeps the current group, also when its write was rejected; a group `update_multichannel_group()` sets while the client is stopped wins over the stored one. It is reported in `client/state`; `on_multichannel_group_changed()` reports a server's change after the attempt to persist it, and of the groups servers set between two `loop()` calls only the last is written, `stop()` writing one still pending, as does destroying a running client, which reports it to no listener. The command is offered only where the player role is active, and a client that holds a pairing record offers it only to paired servers; a `set_multichannel_group` is taken only from a connection whose latest `client/state` listed it and that is still offered it, and any other is ignored unread. A taken one closes the connection on an id that is not 43 base64url characters or a value outside its limits anywhere in the group, and is otherwise ignored when it is malformed or its name or a channel is not UTF-8 or holds a control character other than `\b`, `\f`, `\n`, `\r` and `\t`; a stored group that fails those checks counts as none stored, so the player keeps the group it has and stores it there. Off, the player reports only a group `update_multichannel_group()` sets, and `MULTICHANNEL_GROUP` is never read or written. |
 | `extra_startup_silence_ms` | `uint16_t` | `50` | Extra silence inserted at stream start, after the first playback notification and before the first decoded chunk reaches the sink. Added on top of the initial-sync priming silence to give the decode pipeline more slack to stay ahead of the sink, preventing the initial-playback stutter caused by the decoder briefly falling behind. Larger values trade a longer startup delay for more underflow protection; set to `0` to disable. |
 | `required_lead_time_ms` | `std::optional<uint16_t>` | unset (`150` with the default startup silence) | Startup lead in milliseconds reported to the server as `required_lead_time_ms`, measured from the server's transmission of a `stream/start` or `stream/clear` to the playback timestamp of the first chunk that can be played in full. Unset reports what the pipeline itself spends: the sync task's 25 ms priming silence, the configured `extra_startup_silence_ms`, and a 75 ms allowance for codec init, the first decode and the audio backend. Set it for an output with more startup latency than that allowance; a value below what the pipeline spends is raised to it. The server treats it as a hint and may give less lead, except for a `stream/clear` with `from_timestamp`. While a stream runs it must also cover the audio the output buffers past `on_audio_output()`, which such a clear cannot recall (roles/player/v1.md "Timing parameters"). |
 | `min_buffer_ms` | `uint16_t` | `500` | Ongoing buffer duration in milliseconds reported to the server as `min_buffer_ms`: how much audio the player wants held ahead of playback during a stream to absorb network jitter and decode timing variance. Mostly relevant for live streams. The audio it represents must fit `audio_buffer_capacity` at the highest-bitrate entry in `audio_formats`. At most 5000 (roles/player/v1.md "client/state player object"); `start()` fails and logs over it. |
@@ -1722,8 +1746,9 @@ format arrives as the `format` argument of `on_pairing_code`.
 | `VOLUME` | Volume adjustment from the server |
 | `MUTE` | Mute state change from the server |
 | `SET_OUTPUT_DELAY` | Output delay adjustment from the server |
+| `SET_MULTICHANNEL_GROUP` | Multichannel group set or removed by the server |
 
-These represent commands the server can send to the player. The player advertises which commands it supports. `VOLUME` and `MUTE` are advertised unless disabled with `player.set_volume_adjustable(false)` / `player.set_mute_adjustable(false)`; enable `SET_OUTPUT_DELAY` with `player.set_output_delay_adjustable(true)`. An unpaired session is not offered `SET_OUTPUT_DELAY` while the client holds a pairing record.
+These represent commands the server can send to the player. The player advertises which commands it supports. `VOLUME` and `MUTE` are advertised unless disabled with `player.set_volume_adjustable(false)` / `player.set_mute_adjustable(false)`; enable `SET_OUTPUT_DELAY` with `player.set_output_delay_adjustable(true)`, and `SET_MULTICHANNEL_GROUP` with `PlayerRoleConfig::multichannel_group_adjustable`, offered only while a persistence provider is set. An unpaired session is offered neither while the client holds a pairing record.
 
 ### SendspinGoodbyeReason
 

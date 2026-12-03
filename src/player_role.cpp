@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "audio_types.h"
+#include "inline_text.h"
 #include "platform/compiler.h"
 #include "platform/logging.h"
 #include "player_role_impl.h"
@@ -99,6 +100,44 @@ static constexpr bool OPUS_DECODER_ENABLED = true;
 #else
 static constexpr bool OPUS_DECODER_ENABLED = false;
 #endif
+
+// The persistence_keys::MULTICHANNEL_GROUP layout: the speaker count, the id, the name's length
+// byte (GROUP_BLOB_NO_NAME for none) and its bytes, then each speaker's channel length and bytes
+static constexpr size_t GROUP_BLOB_ID = 1;
+static constexpr size_t GROUP_BLOB_NAME_LENGTH = GROUP_BLOB_ID + sendspin::PEER_ID_SIZE;
+static constexpr size_t GROUP_BLOB_NAME = GROUP_BLOB_NAME_LENGTH + 1;
+static constexpr size_t GROUP_BLOB_SPEAKERS = GROUP_BLOB_NAME + sendspin::MAX_FRIENDLY_NAME_BYTES;
+static constexpr size_t GROUP_BLOB_SPEAKER_SIZE = 1 + sendspin::MAX_CHANNEL_BYTES;
+static constexpr uint8_t GROUP_BLOB_NO_NAME = 255;
+static_assert(GROUP_BLOB_SPEAKERS + sendspin::MAX_MULTICHANNEL_SPEAKERS * GROUP_BLOB_SPEAKER_SIZE ==
+                  sendspin::persistence_keys::MULTICHANNEL_GROUP_SIZE,
+              "the blob holds the longest group");
+
+/// @brief Whether `group` passes the checks every path applies to a multichannel group
+/// (roles/player/v1.md "client/state player object")
+static bool is_valid_multichannel_group(const sendspin::MultichannelGroup& group) {
+    const auto passes = [](std::string_view text, size_t max_bytes) {
+        return sendspin::check_multichannel_group_text(text, max_bytes) ==
+               sendspin::MultichannelGroupOutcome::SET;
+    };
+    return sendspin::is_base64url_id(group.id) &&
+           (!group.name.has_value() ||
+            passes(group.name.value(), sendspin::MAX_FRIENDLY_NAME_BYTES)) &&
+           sendspin::is_multichannel_group_size(group.speakers.size()) &&
+           std::all_of(group.speakers.begin(), group.speakers.end(),
+                       [&passes](const sendspin::MultichannelSpeaker& speaker) {
+                           return passes(speaker.channel, sendspin::MAX_CHANNEL_BYTES);
+                       });
+}
+
+/// @brief Makes `state` the group `group` describes, one is_valid_multichannel_group() passed
+static void assign_multichannel_group(sendspin::MultichannelGroupState& state,
+                                      const sendspin::MultichannelGroup& group) {
+    state.assign(group.id, group.name);
+    for (const sendspin::MultichannelSpeaker& speaker : group.speakers) {
+        state.add_channel(speaker.channel);
+    }
+}
 
 namespace sendspin {
 
@@ -220,6 +259,10 @@ void PlayerRole::set_output_delay_adjustable(bool adjustable) {
     this->impl_->client->publish_state();
 }
 
+bool PlayerRole::update_multichannel_group(std::optional<MultichannelGroup> group) {
+    return this->impl_->update_multichannel_group(group);
+}
+
 void PlayerRole::set_volume_adjustable(bool adjustable) {
     this->impl_->volume_adjustable = adjustable;
     this->impl_->client->publish_state();
@@ -249,6 +292,10 @@ uint8_t PlayerRole::get_volume() const {
     return this->impl_->volume;
 }
 
+std::optional<MultichannelGroup> PlayerRole::multichannel_group() const {
+    return this->impl_->multichannel_group_view();
+}
+
 // ============================================================================
 // Impl: State updates
 // ============================================================================
@@ -261,6 +308,25 @@ void PlayerRole::Impl::update_volume(uint8_t volume) {
 void PlayerRole::Impl::update_muted(bool muted) {
     this->muted = muted;
     this->client->publish_state();
+}
+
+bool PlayerRole::Impl::update_multichannel_group(std::optional<MultichannelGroup> group) {
+    if (group.has_value() && !is_valid_multichannel_group(group.value())) {
+        SS_LOGE(TAG, "Rejecting multichannel group: its id, name, speakers or a channel break "
+                     "roles/player/v1.md's limits");
+        return false;
+    }
+    std::optional<MultichannelGroupState>& received = this->received_multichannel_group;
+    received.reset();
+    if (group.has_value()) {
+        assign_multichannel_group(received.emplace(), group.value());
+    }
+    if (!this->client->is_started()) {
+        // Kept over the stored group at start(), which stores it in its place
+        this->multichannel_group_set_while_stopped = true;
+    }
+    this->apply_received_multichannel_group(false);
+    return true;
 }
 
 void PlayerRole::Impl::update_output_delay(uint16_t delay_ms) {
@@ -285,6 +351,7 @@ void PlayerRole::Impl::attach_inbox(Inbox& inbox) {
     this->event_state->stream_params_slot.bind(inbox, INBOX_TOPIC_PLAYER_STREAM_PARAMS);
     this->event_state->command_slot.bind(inbox, INBOX_TOPIC_PLAYER_COMMAND);
     this->event_state->sync_idle_slot.bind(inbox, INBOX_TOPIC_PLAYER_SYNC_IDLE);
+    this->event_state->multichannel_group_slot.bind(inbox, INBOX_TOPIC_PLAYER_MULTICHANNEL_GROUP);
 }
 
 bool PlayerRole::Impl::start(SendspinPersistenceProvider* persistence, InboundRing* ring) {
@@ -300,6 +367,17 @@ bool PlayerRole::Impl::start(SendspinPersistenceProvider* persistence, InboundRi
     this->persistence = persistence;
     this->largest_ring_item_bytes = ring->max_item_message_bytes();
     this->load_output_delay();
+    // Read when the provider differs from the previous start's, as the client's record store is: a
+    // group set this boot stays across a restart, its write rejected or not
+    // (SendspinPersistenceProvider::write_blob()). A group the device set while the client was
+    // stopped wins over the stored one, and is stored instead.
+    if (this->multichannel_group_set_while_stopped) {
+        this->store_multichannel_group_if_changed();
+    } else if (this->multichannel_group_loaded_from != persistence) {
+        this->load_multichannel_group();
+    }
+    this->multichannel_group_loaded_from = persistence;
+    this->multichannel_group_set_while_stopped = false;
 
     // A player with no listener has nowhere to write audio, so the sync task is not started and
     // the role reports state and takes commands without ever playing. Unlike a format list no
@@ -353,7 +431,7 @@ size_t PlayerRole::Impl::advertised_buffer_capacity() const {
 }
 
 void PlayerRole::Impl::build_state_fields(ClientStateMessage& msg) const {
-    ClientPlayerStateObject player_state{};
+    ClientPlayerStateObject& player_state = msg.player.emplace();
     bool adjustable = this->output_delay_adjustable.load(std::memory_order_relaxed);
     player_state.output_delay_ms =
         adjustable ? this->output_delay_ms.load(std::memory_order_relaxed) : 0;
@@ -377,7 +455,12 @@ void PlayerRole::Impl::build_state_fields(ClientStateMessage& msg) const {
     if (adjustable) {
         player_state.supported_commands.insert(SendspinPlayerCommand::SET_OUTPUT_DELAY);
     }
-    msg.player = player_state;
+    // roles/player/v1.md "Supported commands": a player may report a multichannel group without
+    // offering the command, such as one set up in its firmware.
+    if (this->config.multichannel_group_adjustable) {
+        player_state.supported_commands.insert(SendspinPlayerCommand::SET_MULTICHANNEL_GROUP);
+    }
+    player_state.multichannel_group = this->multichannel_group;
 }
 
 std::optional<AudioChunk> PlayerRole::Impl::parse_audio_chunk(const uint8_t* data, size_t len) {
@@ -592,6 +675,18 @@ void PlayerRole::Impl::handle_server_command(const ServerCommandMessage& cmd) co
         ServerCommandMessage{cmd}, generation);
 }
 
+void PlayerRole::Impl::handle_set_multichannel_group(JsonVariantConst group) const {
+    // Filled in place under the Inbox mutex, so the group is never copied on the protocol task
+    this->event_state->multichannel_group_slot.update(
+        [group](std::optional<MultichannelGroupState>& slot) {
+            if (group.isNull()) {
+                slot.reset();
+            } else {
+                read_multichannel_group(group, &slot.emplace());
+            }
+        });
+}
+
 void PlayerRole::Impl::on_stream_ring_event(const InboxEvent& event) {
     this->awaiting_sync_idle_events.push_back(event);
 }
@@ -641,6 +736,11 @@ void PlayerRole::Impl::drain_events() {
                     this->output_delay_ms.load(std::memory_order_relaxed));
             }
         }
+    }
+
+    // --- A server's set_multichannel_group ---
+    if (this->event_state->multichannel_group_slot.take(this->received_multichannel_group)) {
+        this->apply_received_multichannel_group(true);
     }
 
     // --- Process awaiting sync idle events ---
@@ -802,6 +902,200 @@ uint16_t PlayerRole::Impl::get_effective_output_delay_ms() const {
     return this->output_delay_adjustable.load(std::memory_order_relaxed)
                ? this->output_delay_ms.load(std::memory_order_relaxed)
                : 0;
+}
+
+void PlayerRole::Impl::load_multichannel_group() {
+    if (!this->config.multichannel_group_adjustable || this->persistence == nullptr) {
+        return;
+    }
+    if (this->persistence->read_blob(persistence_keys::MULTICHANNEL_GROUP,
+                                     this->multichannel_group_blob) ==
+        persistence_keys::MULTICHANNEL_GROUP_SIZE) {
+        if (decode_multichannel_group(this->multichannel_group_blob, this->multichannel_group)) {
+            return;
+        }
+        SS_LOGW(TAG, "Persisted multichannel group is malformed, ignoring");
+    }
+    // RAM is authoritative for this boot (SendspinPersistenceProvider::write_blob()), so a
+    // provider that holds no group is given the one the player has.
+    if (this->multichannel_group.has_value()) {
+        this->persist_multichannel_group();
+    }
+}
+
+bool PlayerRole::Impl::adopt_received_multichannel_group() {
+    // roles/player/v1.md "Multichannel Groups": a group the player already holds costs no flash
+    // write.
+    if (this->received_multichannel_group == this->multichannel_group) {
+        return false;
+    }
+    this->multichannel_group = this->received_multichannel_group;
+    // While the client is stopped the role may hold a provider the platform has since removed or
+    // replaced, so a group set then stays in RAM until start() stores it through the one selected.
+    if (!this->multichannel_group_set_while_stopped) {
+        this->persist_multichannel_group();
+    }
+    return true;
+}
+
+void PlayerRole::Impl::store_pending_multichannel_group() {
+    if (this->event_state->multichannel_group_slot.take(this->received_multichannel_group)) {
+        (void)this->adopt_received_multichannel_group();
+    }
+}
+
+void PlayerRole::Impl::apply_received_multichannel_group(bool from_server) {
+    // roles/player/v1.md "Multichannel Groups": persisted, then reported
+    if (!this->adopt_received_multichannel_group()) {
+        return;
+    }
+    this->client->publish_state();
+    if (from_server && this->listener != nullptr) {
+        // A role-owned copy rather than one on the main loop's stack (docs/conventions.md
+        // "Embedded resource discipline"): a group the listener sets from inside the call takes
+        // the setter's path, which never writes it.
+        this->reported_multichannel_group = this->multichannel_group;
+        this->listener->on_multichannel_group_changed(
+            view_of(this->reported_multichannel_group, this->reported_speaker_views));
+    }
+}
+
+void PlayerRole::Impl::persist_multichannel_group() {
+    if (!this->config.multichannel_group_adjustable || this->persistence == nullptr) {
+        return;
+    }
+    encode_multichannel_group(this->multichannel_group, this->multichannel_group_blob);
+    if (!this->persistence->write_blob(persistence_keys::MULTICHANNEL_GROUP,
+                                       this->multichannel_group_blob)) {
+        SS_LOGW(TAG,
+                "Failed to persist the multichannel group; the previous one returns at reboot");
+    }
+}
+
+void PlayerRole::Impl::store_multichannel_group_if_changed() {
+    if (!this->config.multichannel_group_adjustable || this->persistence == nullptr) {
+        return;
+    }
+    if (this->persistence->read_blob(persistence_keys::MULTICHANNEL_GROUP,
+                                     this->multichannel_group_blob) ==
+            persistence_keys::MULTICHANNEL_GROUP_SIZE &&
+        holds_multichannel_group(this->multichannel_group_blob, this->multichannel_group)) {
+        return;
+    }
+    this->persist_multichannel_group();
+}
+
+std::optional<MultichannelGroup> PlayerRole::Impl::view_of(
+    const std::optional<MultichannelGroupState>& group, SpeakerViews& speakers) {
+    if (!group.has_value()) {
+        return std::nullopt;
+    }
+    const auto& channels = group->channels;
+    for (size_t i = 0; i < channels.size(); ++i) {
+        speakers[i] = MultichannelSpeaker{.channel = channels[i].view()};
+    }
+    return MultichannelGroup{.id = group->id.view(),
+                             .name = optional_view(group->name),
+                             .speakers = std::span(speakers.data(), channels.size())};
+}
+
+std::optional<MultichannelGroup> PlayerRole::Impl::multichannel_group_view() {
+    return view_of(this->multichannel_group, this->speaker_views);
+}
+
+void PlayerRole::Impl::encode_multichannel_group(const std::optional<MultichannelGroupState>& group,
+                                                 PersistedMultichannelGroup& blob) {
+    blob.fill(0);
+    if (!group.has_value()) {
+        return;
+    }
+    const auto put = [&blob](size_t offset, std::string_view text) {
+        std::copy(text.begin(), text.end(), blob.begin() + static_cast<std::ptrdiff_t>(offset));
+    };
+    blob[0] = static_cast<uint8_t>(group->channels.size());
+    put(GROUP_BLOB_ID, group->id.view());
+    blob[GROUP_BLOB_NAME_LENGTH] = GROUP_BLOB_NO_NAME;
+    if (group->name.has_value()) {
+        blob[GROUP_BLOB_NAME_LENGTH] = static_cast<uint8_t>(group->name->view().size());
+        put(GROUP_BLOB_NAME, group->name->view());
+    }
+    for (size_t i = 0; i < group->channels.size(); ++i) {
+        const size_t offset = GROUP_BLOB_SPEAKERS + (i * GROUP_BLOB_SPEAKER_SIZE);
+        blob[offset] = static_cast<uint8_t>(group->channels[i].view().size());
+        put(offset + 1, group->channels[i].view());
+    }
+}
+
+bool PlayerRole::Impl::holds_multichannel_group(
+    const PersistedMultichannelGroup& blob, const std::optional<MultichannelGroupState>& group) {
+    if (!group.has_value()) {
+        return blob[0] == 0;
+    }
+    // Each length byte is compared before the text it bounds, so no view reaches past its field
+    // Compared as bytes: a char above 0x7f is negative where char is signed
+    const auto holds = [&blob](size_t offset, std::string_view text) {
+        return std::equal(text.begin(), text.end(),
+                          blob.begin() + static_cast<std::ptrdiff_t>(offset),
+                          [](char text_byte, uint8_t blob_byte) {
+                              return static_cast<uint8_t>(text_byte) == blob_byte;
+                          });
+    };
+    if (blob[0] != group->channels.size() || !holds(GROUP_BLOB_ID, group->id.view())) {
+        return false;
+    }
+    if (!group->name.has_value()) {
+        if (blob[GROUP_BLOB_NAME_LENGTH] != GROUP_BLOB_NO_NAME) {
+            return false;
+        }
+    } else if (blob[GROUP_BLOB_NAME_LENGTH] != group->name->view().size() ||
+               !holds(GROUP_BLOB_NAME, group->name->view())) {
+        return false;
+    }
+    for (size_t i = 0; i < group->channels.size(); ++i) {
+        const size_t offset = GROUP_BLOB_SPEAKERS + (i * GROUP_BLOB_SPEAKER_SIZE);
+        if (blob[offset] != group->channels[i].view().size() ||
+            !holds(offset + 1, group->channels[i].view())) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool PlayerRole::Impl::decode_multichannel_group(const PersistedMultichannelGroup& blob,
+                                                 std::optional<MultichannelGroupState>& out) {
+    const auto text = [&blob](size_t offset, size_t length) {
+        return std::string_view(reinterpret_cast<const char*>(blob.data() + offset), length);
+    };
+    const size_t speakers = blob[0];
+    if (speakers == 0) {
+        out.reset();
+        return true;
+    }
+    // The blob's own bounds first, so no view reaches past its field
+    const uint8_t name_length = blob[GROUP_BLOB_NAME_LENGTH];
+    if (speakers > MAX_MULTICHANNEL_SPEAKERS ||
+        (name_length != GROUP_BLOB_NO_NAME && name_length > MAX_FRIENDLY_NAME_BYTES)) {
+        return false;
+    }
+    SpeakerViews speaker_views{};
+    for (size_t i = 0; i < speakers; ++i) {
+        const size_t offset = GROUP_BLOB_SPEAKERS + (i * GROUP_BLOB_SPEAKER_SIZE);
+        if (blob[offset] > MAX_CHANNEL_BYTES) {
+            return false;
+        }
+        speaker_views[i] = MultichannelSpeaker{.channel = text(offset + 1, blob[offset])};
+    }
+    const MultichannelGroup group{.id = text(GROUP_BLOB_ID, PEER_ID_SIZE),
+                                  .name = name_length == GROUP_BLOB_NO_NAME
+                                              ? std::nullopt
+                                              : std::optional(text(GROUP_BLOB_NAME, name_length)),
+                                  .speakers = std::span(speaker_views.data(), speakers)};
+    // The rules update_multichannel_group() holds a group to
+    if (!is_valid_multichannel_group(group)) {
+        return false;
+    }
+    assign_multichannel_group(out.emplace(), group);
+    return true;
 }
 
 void PlayerRole::Impl::persist_output_delay() const {

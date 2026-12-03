@@ -193,7 +193,11 @@ public:
 /// runtime event: `KEYPAIR` when none is stored, and `PAIRING_PSK` when none is stored and
 /// `SendspinClientConfig::pairing_psk` is unset. `start()` also writes the current value of a
 /// setting it keeps into a provider that differs from the previous `start()`'s and holds none:
-/// `CLIENT_NAME`, after a server renamed the client.
+/// `CLIENT_NAME`, after a server renamed the client, and, with
+/// PlayerRoleConfig::multichannel_group_adjustable on, `MULTICHANNEL_GROUP`, while the player has
+/// a group. With that setting on, it writes `MULTICHANNEL_GROUP` too when
+/// PlayerRole::update_multichannel_group() set a group while the client was stopped that the
+/// provider does not already store.
 ///
 /// Re-entrancy: implementations must not call back into the library from inside
 /// read_blob/write_blob/commit. Every call is made from the middle of a library step that is
@@ -921,7 +925,8 @@ private:
     /// @brief Builds the client/state snapshot publish_state() hands the protocol task: the
     /// availability, the client object and every role's state object. Main loop only, where that
     /// state lives.
-    ClientStateMessage build_client_state() const;
+    /// @return The snapshot, valid until the next call.
+    const ClientStateMessage& build_client_state();
 
     // ========================================
     // Message processing
@@ -958,10 +963,11 @@ private:
     /// the first measurement.
     void publish_client_state(SendspinConnection* conn);
 
-    /// @brief Makes `snapshot` the client/state every admitted connection's is built from, and
-    /// sends each admitted connection its copy (publish_client_state()). An unavailable snapshot
-    /// first ends the source's input stream. Protocol task only.
-    void adopt_client_state(const ClientStateMessage& snapshot);
+    /// @brief Takes the newest client/state snapshot the main loop published, if one is waiting,
+    /// as the one every admitted connection's client/state is built from, and sends each admitted
+    /// connection its copy (publish_client_state()). An unavailable snapshot first ends the
+    /// source's input stream. Protocol task only.
+    void adopt_client_state();
 
     /// @brief Whether the adopted client/state snapshot reports the client available; false before
     /// the first is adopted (adopt_client_state()). Protocol task only.
@@ -973,7 +979,7 @@ private:
 
     /// @brief Resends client/state to each unpaired connection whose paired-only commands change
     /// when whether the client holds a pairing record changed: one that owns the active player
-    /// (set_output_delay), or whose listing no longer matches its offer (listing_stale()).
+    /// (its paired-only commands), or whose listing no longer matches its offer (listing_stale()).
     /// Protocol task only.
     /// @param had_records Whether the record store held a record before the change.
     void note_records_changed(bool had_records);
@@ -1000,12 +1006,26 @@ private:
     bool takes_set_name(const SendspinConnection& conn) const;
 
     /// @brief Whether what the last client/state sent to `conn` listed differs from what it is
-    /// offered now (offers_set_name()). Protocol task only.
+    /// offered now (offers_set_name(), offers_multichannel_group()). Protocol task only.
     bool listing_stale(const SendspinConnection& conn) const;
 
     /// @brief Whether `conn` has a role active that this client supports: one it has added, or
     /// one of SendspinClientConfig::application_roles. Protocol task only.
     bool has_supported_role_active(const SendspinConnection& conn) const;
+
+#ifdef SENDSPIN_ENABLE_PLAYER
+    /// @brief Whether `conn` is offered set_multichannel_group now (roles/player/v1.md
+    /// "client/state player object"): the group is adjustable with a persistence provider set,
+    /// `conn` owns the active player role, and it does not withhold paired-only commands
+    /// (withholds_paired_only_commands()). Each client/state sent to `conn` lists the command
+    /// exactly then (publish_client_state()). Protocol task only.
+    bool offers_multichannel_group(const SendspinConnection& conn) const;
+
+    /// @brief Whether a set_multichannel_group from `conn` is read: the last client/state sent to
+    /// it listed the command, and it is still offered (offers_multichannel_group()). Protocol task
+    /// only.
+    bool takes_multichannel_group(const SendspinConnection& conn) const;
+#endif
 
     /// @brief Hands the name of a set_name the dispatch took from a connection to the main loop,
     /// which persists, reports and publishes it. Called only for a connection that takes set_name
