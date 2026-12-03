@@ -3173,6 +3173,35 @@ TEST_F(PairingStateMachineTest, FinalizedPairingIsNotEvictedByRankZeroLastPlayba
         << "a finalized pairing must stop blocking a higher-ranked incoming connection";
 }
 
+// A pairing held back by client/pair-pending has not started its attempt (pairing.md "Entering and
+// leaving pairing"), so it does not shield its connection: a server that pairs while no window is
+// open, and never cancels, must not keep every playback server off the client. Once the gesture
+// lets the attempt start, the shield holds.
+TEST_F(PairingStateMachineTest, PendingPairingDoesNotShieldFromPlayback) {
+    this->configure_static_pairing_code("13572468");
+    FakeConnection* current =
+        this->inject_current_connection("pending-server", SendspinPairMethod::STATIC_PAIRING_CODE);
+    this->enter_pairing(current);
+    this->pump();
+    ASSERT_EQ(last_frame_type(current->sent_text_), "client/pair-pending");
+    ASSERT_FALSE(current->is_pairing_attempt_started());
+
+    auto playback = std::make_shared<FakeConnection>();
+    playback->set_noise_handshake_result(id_text("playback-server"), PskCategory::SENTINEL,
+                                         /*psk_id=*/IdText{});
+    playback->apply_server_activate({SendspinActivity::PLAYBACK}, std::nullopt, std::nullopt,
+                                    std::nullopt);
+    EXPECT_TRUE(this->would_switch_to(current, playback.get(), ""))
+        << "a pairing waiting on a gesture must not keep a playback server off the client";
+
+    this->client_->confirm_pairing_window();
+    this->pump();
+    ASSERT_EQ(last_frame_type(current->sent_text_), "client/pair-init");
+    ASSERT_TRUE(current->is_pairing_attempt_started());
+    EXPECT_FALSE(this->would_switch_to(current, playback.get(), ""))
+        << "a started pairing attempt is not displaced";
+}
+
 // ============================================================================
 // note_last_played_server() same-value dedup guard
 // ============================================================================

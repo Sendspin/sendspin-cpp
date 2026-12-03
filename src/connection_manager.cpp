@@ -1646,10 +1646,12 @@ bool ConnectionManager::should_switch_to_new_server(const SendspinConnection* ad
     // may be null (nothing to displace); the pure function's has_admitted=false path always
     // admits.
     const bool has_admitted = admitted != nullptr;
-    // An incumbent whose pair-finalize was acked still reports the pre-finalize [PAIRING] set,
-    // so tell rule 2 the pairing is no longer in flight rather than rewriting the activities
-    // (see admission.h).
-    const bool pairing_in_flight = !has_admitted || !admitted->is_pairing_finalized();
+    // An incumbent declares [PAIRING] both before its attempt starts (client/pair-pending, which
+    // waits on a gesture that may never come) and after its pair-finalize was acked, so tell
+    // rule 2 whether an attempt is actually running rather than rewriting the activities (see
+    // admission.h).
+    const bool pairing_in_flight = !has_admitted || (admitted->is_pairing_attempt_started() &&
+                                                     !admitted->is_pairing_finalized());
     return should_admit_connection(
         /*incoming_activities=*/new_conn->get_activities(),
         /*incoming_server_id=*/new_conn->get_server_id().view(),

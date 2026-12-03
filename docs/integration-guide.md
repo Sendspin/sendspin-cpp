@@ -1081,7 +1081,9 @@ performed before the activation arrives leaves the window standing open, so the 
 its lifetime proceeds without a prompt. A device that offers either pairing-code method should
 therefore implement the gesture: prompt on `on_open_pairing_window` and call
 `confirm_pairing_window()` once the operator performs it. Without that a gated attempt waits at
-`client/pair-pending` until the server's own timeout cancels it.
+`client/pair-pending` until the server's own timeout cancels it. An attempt held there has not
+started (`pairing.md` "Entering and leaving pairing"), so it does not keep another server from
+taking the client as an attempt in progress does.
 
 A device offering the dynamic code also **holds its server-driven output** (`pairing.md` "Pairing
 Window", out-channel hold): from the gesture until the window closes and the attempt it gated ends,

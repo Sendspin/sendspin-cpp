@@ -538,6 +538,13 @@ public:
         return this->pairing_in_progress_;
     }
 
+    /// @brief Returns true once client/pair-init has started a pairing attempt, which arms its
+    /// timeout, until the attempt ends. False while client/pair-pending holds it back (pairing.md
+    /// "Entering and leaving pairing"). Protocol task only.
+    bool is_pairing_attempt_started() const {
+        return this->pairing_in_progress_ && this->pairing_session_.attempt_deadline_us != 0;
+    }
+
     /// @brief Returns true if the server has acked server/pair-finalize but no fresh
     /// server/activate has arrived yet, i.e. get_activities() still reports the stale
     /// pre-finalize [PAIRING] set for an exchange that is already complete.

@@ -215,18 +215,19 @@ inline int activity_rank(ActivitySet activities) {
 ///
 /// Rules, from connection.md "Multiple servers (server-initiated)":
 ///   1. If no currently admitted connection -> admit.
-///   2. An admitted connection with an in-flight pairing, alone or alongside playback, is not
-///      displaced by incoming rank 1 or 2.
+///   2. An admitted connection with a pairing attempt in progress, alone or alongside playback, is
+///      not displaced by incoming rank 1 or 2. An attempt is in progress from client/pair-init
+///      (pairing.md "Entering and leaving pairing"): one held back by client/pair-pending is not.
 ///   3. Higher incoming rank displaces.
 ///   4. Equal non-zero rank -> admit.
 ///   5. Both rank-0 (empty activities): admit only if
 ///      incoming.server_id == last_playback_server_id && admitted.server_id != last_playback.
 ///      An empty last_playback_server_id means none, so rule 5 never admits.
 ///
-/// @param admitted_pairing_in_flight  Whether the admitted connection's pairing exchange is still
-///        in flight. True is the plain reading of rule 2. Pass false only when the admitted side
-///        declares PAIRING but has already been acked with server/pair-finalize, so rule 2 stops
-///        shielding a pairing that has finished.
+/// @param admitted_pairing_in_flight  Whether the admitted connection has a pairing attempt in
+///        progress. Pass false when the admitted side declares PAIRING but its attempt has not
+///        started (client/pair-pending holds it back) or has already been acked with
+///        server/pair-finalize, so rule 2 shields only an attempt that is running.
 /// @return true if the incoming connection should become the admitted one.
 inline bool should_admit_connection(ActivitySet incoming_activities,
                                     std::string_view incoming_server_id,
@@ -241,10 +242,11 @@ inline bool should_admit_connection(ActivitySet incoming_activities,
     const int incoming_rank = activity_rank(incoming_activities);
     const int admitted_rank = activity_rank(admitted_activities);
 
-    // An in-flight pairing is not displaced by incoming rank 1 or 2. The caller passes
-    // admitted_pairing_in_flight=false once server/pair-finalize is acked. Substituting an empty
-    // activity set instead would drop the admitted side to rank 0 and hand a rank-0 newcomer the
-    // last_playback tiebreak below, which it could never have won before.
+    // A pairing attempt in progress is not displaced by incoming rank 1 or 2. The caller passes
+    // admitted_pairing_in_flight=false before client/pair-init and once server/pair-finalize is
+    // acked. Substituting an empty activity set instead would drop the admitted side to rank 0 and
+    // hand a rank-0 newcomer the last_playback tiebreak below, which it could never have won
+    // before.
     if (admitted_pairing_in_flight && admitted_activities.contains(SendspinActivity::PAIRING) &&
         incoming_rank != 0) {
         return false;
