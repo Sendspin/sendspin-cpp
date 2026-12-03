@@ -285,6 +285,8 @@ public:
     /// - open_pairing_window() skips the round-count reset while any connection's attempt is under
     ///   way, yet still starts another connection's held-back dynamic attempt, which then runs at
     ///   the standing round limit.
+    /// - server/unpair resends no client/state to the unpaired connections when it removes the
+    ///   last pairing record (SendspinClient::note_records_changed()).
     /// - The socket budget: GRACEFUL_SOCKETS in start(), the default server_max_connections, and
     ///   the MAX_OPEN_CONNECTIONS < RecordStore::MIN_MAX_RECORDS static_assert below.
     static constexpr size_t MAX_ADMITTED = 1;

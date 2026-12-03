@@ -1651,7 +1651,7 @@ format arrives as the `format` argument of `on_pairing_code`.
 | `MUTE` | Mute state change from the server |
 | `SET_OUTPUT_DELAY` | Output delay adjustment from the server |
 
-These represent commands the server can send to the player. The player advertises which commands it supports. `VOLUME` and `MUTE` are advertised unless disabled with `player.set_volume_adjustable(false)` / `player.set_mute_adjustable(false)`; enable `SET_OUTPUT_DELAY` with `player.set_output_delay_adjustable(true)`.
+These represent commands the server can send to the player. The player advertises which commands it supports. `VOLUME` and `MUTE` are advertised unless disabled with `player.set_volume_adjustable(false)` / `player.set_mute_adjustable(false)`; enable `SET_OUTPUT_DELAY` with `player.set_output_delay_adjustable(true)`. An unpaired session is not offered `SET_OUTPUT_DELAY` while the client holds a pairing record.
 
 ### SendspinGoodbyeReason
 

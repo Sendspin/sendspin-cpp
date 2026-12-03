@@ -550,11 +550,32 @@ TEST(ClientStateForRoles, CarriesOnlyTheGivenRoles) {
     };
     for (const Row& row : rows) {
         SCOPED_TRACE(row.name);
-        const ClientStateMessage msg = client_state_for_roles(snapshot, row.roles);
+        const ClientStateMessage msg = client_state_for_roles(snapshot, row.roles, false);
         EXPECT_FALSE(msg.available) << "the availability is every connection's";
         EXPECT_EQ(msg.player.has_value(), row.player);
         EXPECT_EQ(msg.artwork.has_value(), row.artwork);
         EXPECT_EQ(msg.visualizer.has_value(), row.visualizer);
         EXPECT_EQ(msg.source.has_value(), row.source);
+    }
+}
+
+// roles/player/v1.md "Output delay": an unpaired session of a client holding a pairing record is
+// sent no 'set_output_delay'. The player's other commands and its reported delay are unaffected.
+TEST(ClientStateForRoles, WithholdsSetOutputDelayWhenAsked) {
+    ClientStateMessage snapshot;
+    ClientPlayerStateObject player;
+    player.output_delay_ms = 250;
+    player.supported_commands = {SendspinPlayerCommand::VOLUME,
+                                 SendspinPlayerCommand::SET_OUTPUT_DELAY};
+    snapshot.player = player;
+    for (const bool withhold : {false, true}) {
+        SCOPED_TRACE(withhold ? "withheld" : "Control: not withheld");
+        const ClientStateMessage msg =
+            client_state_for_roles(snapshot, bits({SendspinRole::PLAYER}), withhold);
+        ASSERT_TRUE(msg.player.has_value());
+        EXPECT_EQ(msg.player->supported_commands.contains(SendspinPlayerCommand::SET_OUTPUT_DELAY),
+                  !withhold);
+        EXPECT_TRUE(msg.player->supported_commands.contains(SendspinPlayerCommand::VOLUME));
+        EXPECT_EQ(msg.player->output_delay_ms, 250);
     }
 }

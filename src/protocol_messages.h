@@ -1105,19 +1105,24 @@ struct ClientStateMessage {
 static_assert(std::is_trivially_copyable_v<ClientStateMessage>);
 
 /// @brief The client/state one connection receives: the snapshot's availability and the role
-/// objects of the roles in `roles` only
+/// objects of the roles in `roles` only, less any withheld command
 ///
 /// messaging.md "client/state" includes a role object only while that role is active, and a
 /// role this client drives has one owner among the admitted connections, so each connection is
 /// sent the objects of the roles it owns and has active, and no other.
 /// @param snapshot Every role's state object, as the main loop built it.
 /// @param roles The receiving connection's owned, active roles, as role_mask_bit() bits.
-inline ClientStateMessage client_state_for_roles(const ClientStateMessage& snapshot,
-                                                 uint16_t roles) {
+/// @param withhold_paired_commands SendspinClient::withholds_paired_commands() for the receiving
+///        connection.
+inline ClientStateMessage client_state_for_roles(const ClientStateMessage& snapshot, uint16_t roles,
+                                                 bool withhold_paired_commands) {
     ClientStateMessage msg;
     msg.available = snapshot.available;
     if ((roles & role_mask_bit(SendspinRole::PLAYER)) != 0) {
         msg.player = snapshot.player;
+        if (withhold_paired_commands && msg.player.has_value()) {
+            msg.player->supported_commands.erase(SendspinPlayerCommand::SET_OUTPUT_DELAY);
+        }
     }
     if ((roles & role_mask_bit(SendspinRole::ARTWORK)) != 0) {
         msg.artwork = snapshot.artwork;

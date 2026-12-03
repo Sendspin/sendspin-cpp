@@ -942,6 +942,15 @@ private:
     /// the first is adopted (adopt_client_state()). Protocol task only.
     bool adopted_state_available() const;
 
+    /// @brief Whether `conn` is an unpaired session of a client holding a pairing record, which
+    /// withholds 'set_output_delay' (roles/player/v1.md "Output delay"). Protocol task only.
+    bool withholds_paired_commands(const SendspinConnection& conn) const;
+
+    /// @brief Resends client/state to every unpaired admitted connection when whether the client
+    /// holds a pairing record changed. Protocol task only.
+    /// @param had_records Whether the record store held a record before the change.
+    void note_records_changed(bool had_records);
+
     /// @brief Folds a group/update delta from the primary admitted connection into group_slot
     /// for the main loop. Protocol task only.
     void merge_group_update(const GroupUpdatePayload& delta);

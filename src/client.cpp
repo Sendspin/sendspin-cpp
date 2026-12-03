@@ -1581,7 +1581,8 @@ void SendspinClient::publish_client_state(SendspinConnection* conn) {
     // This client includes every owned, active role's object on every update, so the first state
     // after a server/activate carries them all.
     const ClientStateMessage state_msg =
-        client_state_for_roles(snapshot, entry->owned_roles & conn->get_active_role_mask());
+        client_state_for_roles(snapshot, entry->owned_roles & conn->get_active_role_mask(),
+                               this->withholds_paired_commands(*conn));
     JsonDocument json = make_json_document(*this->json_arena_);
     build_client_state_message(&state_msg, json);
     conn->send_json(json);
@@ -1604,6 +1605,24 @@ void SendspinClient::adopt_client_state(const ClientStateMessage& snapshot) {
 bool SendspinClient::adopted_state_available() const {
     const std::optional<ClientStateMessage>& client_state = this->task_state_->client_state;
     return client_state.has_value() && client_state->available;
+}
+
+bool SendspinClient::withholds_paired_commands(const SendspinConnection& conn) const {
+    // README.md "Definitions": only a session keyed by a long-term PSK is paired.
+    return conn.get_psk_category() != PskCategory::LONG_TERM && this->record_store_->has_records();
+}
+
+void SendspinClient::note_records_changed(bool had_records) {
+    if (this->record_store_->has_records() == had_records) {
+        return;
+    }
+    // roles/player/v1.md "Output delay": the commands an unpaired session lists follow whether the
+    // client holds a pairing record. A paired session's state does not change.
+    this->connection_manager_->for_each_admitted([this](AdmittedEntry& entry) {
+        if (entry.conn->get_psk_category() != PskCategory::LONG_TERM) {
+            this->publish_client_state(entry.conn.get());
+        }
+    });
 }
 
 void SendspinClient::merge_group_update(const GroupUpdatePayload& delta) {
