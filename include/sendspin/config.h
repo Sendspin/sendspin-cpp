@@ -126,8 +126,8 @@ enum class SendspinTraceDirection : uint8_t {
 
 /// @brief One protocol message as the message trace sees it (SendspinClientConfig::message_trace)
 struct SendspinTracedMessage {
-    /// Unique per connection while the process runs
-    uint64_t connection_id{0};
+    /// Identifies the connection; never 0
+    uint32_t connection_id{0};
     SendspinTraceDirection direction{SendspinTraceDirection::INBOUND};
     /// False for a cleartext text frame (the handshake, or a message sent before the transport is
     /// up); true for a transport message, type byte first. Inbound messages are traced once

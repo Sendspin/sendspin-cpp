@@ -150,17 +150,15 @@ struct SourceRole::Impl : RoleTeardown {
     SourceRoleListener* listener{nullptr};
     std::unique_ptr<SourceTask> task;
 
-    // 64-bit fields
+    // 32-bit fields
     /// Instance id of the connection a pending authorization is for; 0 for none. Protocol task,
     /// like the next two.
-    uint64_t authorized_connection_id{0};
+    uint32_t authorized_connection_id{0};
     /// Instance id of the connection the open stream belongs to; 0 while closed.
-    uint64_t open_connection_id{0};
+    uint32_t open_connection_id{0};
     /// Instance id of the connection a close inside its quiet window owes client-stream/end; 0
     /// for none.
-    uint64_t owed_end_connection_id{0};
-
-    // 32-bit fields
+    uint32_t owed_end_connection_id{0};
     /// write_audio()'s gate: SOURCE_GATE_OPEN while a stream is open, and the stream generation
     /// below it. Written by the protocol task (or the main loop in stop() once it is joined) with
     /// release; read with acquire by the capture thread and the source task, and by the protocol

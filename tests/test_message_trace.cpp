@@ -46,7 +46,7 @@ constexpr size_t AUDIO_PAYLOAD_BYTES = 1000;
 
 /// One traced message, copied out of the callback.
 struct TraceRecord {
-    uint64_t connection_id{0};
+    uint32_t connection_id{0};
     SendspinTraceDirection direction{SendspinTraceDirection::INBOUND};
     bool binary{false};
     int64_t stamp_us{0};

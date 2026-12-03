@@ -30,7 +30,7 @@ namespace sendspin {
 class MessageTracer {
 public:
     /// @brief Installs the client's trace for one connection; an empty trace leaves tracing off
-    void configure(const SendspinMessageTraceFn& trace, uint64_t connection_id) {
+    void configure(const SendspinMessageTraceFn& trace, uint32_t connection_id) {
         this->trace_ = trace;
         this->connection_id_ = connection_id;
     }
@@ -54,7 +54,7 @@ private:
     void emit_outbound(bool binary, const uint8_t* plaintext, size_t len) const;
 
     SendspinMessageTraceFn trace_;
-    uint64_t connection_id_{0};
+    uint32_t connection_id_{0};
 };
 
 }  // namespace sendspin

@@ -1000,7 +1000,7 @@ uint32_t ConnectionManager::run_time_sync() {
 void ConnectionManager::refresh_published_state() {
     AdmittedEntry* primary = this->primary();
     SendspinConnection* primary_conn = primary != nullptr ? primary->conn.get() : nullptr;
-    const uint64_t primary_id = primary_conn != nullptr ? primary_conn->get_instance_id() : 0;
+    const uint32_t primary_id = primary_conn != nullptr ? primary_conn->get_instance_id() : 0;
     // The server information changes only with the primary connection: it is complete before
     // admission (server/hello precedes it).
     const bool primary_changed = primary_id != this->published_primary_id_;

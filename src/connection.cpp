@@ -634,7 +634,7 @@ SendspinConnection::InboundTarget SendspinConnection::route_inbound_message(size
         return {nullptr, InboundRoute::CLOSE};
     }
     InboundItemHeader* header = inbound_item_header(item);
-    header->connection_id = static_cast<uint32_t>(this->instance_id);
+    header->connection_id = this->instance_id;
     header->kind = kind;
     this->inbound_item_ = item;
     return {inbound_item_bytes(item), InboundRoute::RECEIVE};

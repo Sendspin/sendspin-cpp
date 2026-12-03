@@ -4398,8 +4398,7 @@ void drain_ring_as_protocol_task(InboundRing& ring, const ConnectionList& connec
     void* item = nullptr;
     while ((item = ring.take(&len, 0)) != nullptr) {
         for (const auto& conn : connections) {
-            if (static_cast<uint32_t>(conn->get_instance_id()) ==
-                inbound_item_header(item)->connection_id) {
+            if (conn->get_instance_id() == inbound_item_header(item)->connection_id) {
                 conn->inbound_gate().note_item_taken();
             }
         }

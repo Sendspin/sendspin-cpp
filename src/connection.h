@@ -264,13 +264,12 @@ public:
     SsErr send_app_binary_lent(OutboundRing& ring, void* item, size_t message_capacity,
                                size_t plaintext_len);
 
-    /// @brief Returns this connection's process-unique instance id
-    /// @return A monotonic id assigned at construction, never reused for the lifetime of the
-    ///         process. Identifies a connection without a raw pointer, which could ABA-collide
-    ///         with a later connection allocated at the same address: an inbound ring item's
-    ///         connection_id (its low 32 bits) and ConnectionManager's published primary id.
-    ///         Ids start at 1, so 0 is a safe "no connection" sentinel.
-    uint64_t get_instance_id() const {
+    /// @brief Returns this connection's instance id
+    /// @return An id assigned at construction. Identifies a connection without a raw pointer,
+    ///         which could ABA-collide with a later connection allocated at the same address: an
+    ///         inbound ring item's connection_id, the source role's connection ids and
+    ///         ConnectionManager's published primary id. 0 never names a connection.
+    uint32_t get_instance_id() const {
         return this->instance_id;
     }
 
@@ -1001,11 +1000,18 @@ protected:
     /// Transport thread.
     void fail_inbound();
 
-    /// @brief Returns the next process-unique connection id (starts at 1, monotonic).
-    /// @note The function-local atomic gives thread-safe, ordering-independent uniqueness.
-    static uint64_t next_instance_id() {
-        static std::atomic<uint64_t> counter{1};
-        return counter.fetch_add(1, std::memory_order_relaxed);
+    /// @brief Returns the next connection id: sequential from 1, skipping 0 (the "no connection"
+    ///        sentinel) on wrap. Every holder keeps an id only for a connection's life, so an id
+    ///        repeats only if 2^32 connections pass meanwhile.
+    /// @note The function-local atomic gives thread-safe, ordering-independent uniqueness. It is
+    ///       32 bits so it is lock-free on the ESP32 family.
+    static uint32_t next_instance_id() {
+        static std::atomic<uint32_t> counter{1};
+        uint32_t id = 0;
+        while (id == 0) {
+            id = counter.fetch_add(1, std::memory_order_relaxed);
+        }
+        return id;
     }
 
     // ========================================
@@ -1086,9 +1092,6 @@ protected:
     /// began its latest re-proving window. Protocol task only. 0 = not yet set.
     int64_t provisional_time_us_{0};
 
-    /// Process-unique connection identity (see get_instance_id()). Assigned once at construction.
-    const uint64_t instance_id{next_instance_id()};
-
     // size_t fields
 
     /// Bytes of fallback_buf_ holding the message being assembled or the pending message. Written
@@ -1106,6 +1109,9 @@ protected:
     /// Low 32 bits of the receive time of the message in fallback_buf_. Same threads as
     /// fallback_len_.
     uint32_t fallback_receive_time_us_{0};
+
+    /// Connection identity (see get_instance_id()). Assigned once at construction.
+    const uint32_t instance_id{next_instance_id()};
 
     // String fields
 
