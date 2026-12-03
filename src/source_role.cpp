@@ -120,10 +120,11 @@ static bool validate_flac_config(const SourceRoleConfig& config) {
 /// or 2 channels, and 16000, 44100, or 48000 Hz (roles/source/v1.md "server/hello source@v1
 /// support object")
 static bool in_baseline_format(const SourceRoleConfig& config) {
+    static constexpr uint32_t BASELINE_SAMPLE_RATES[] = {16000, 44100, 48000};
     return (config.bit_depth == 16 || config.bit_depth == 24) &&
            (config.channels == 1 || config.channels == 2) &&
-           (config.sample_rate == 16000 || config.sample_rate == 44100 ||
-            config.sample_rate == 48000);
+           std::find(std::begin(BASELINE_SAMPLE_RATES), std::end(BASELINE_SAMPLE_RATES),
+                     config.sample_rate) != std::end(BASELINE_SAMPLE_RATES);
 }
 
 // ============================================================================
