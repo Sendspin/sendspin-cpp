@@ -409,9 +409,10 @@ public:
     /// @brief extract() through one of the protocol's process_*() parsers: fills @p out and
     /// returns whether the message was valid. The parser is a template argument so the call to
     /// it is direct, which keeps it visible to the static stack analysis (tools/stack_usage/)
-    template <auto Parser, typename T>
-    bool extract(T* out) {
-        const bool valid = Parser(this->root(), out);
+    /// @param inputs What the parser takes after @p out.
+    template <auto Parser, typename T, typename... Inputs>
+    bool extract(T* out, const Inputs&... inputs) {
+        const bool valid = Parser(this->root(), out, inputs...);
         this->release();
         return valid;
     }

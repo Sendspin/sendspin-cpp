@@ -438,7 +438,8 @@ bool process_server_hello_message(JsonObject root, ServerHelloMessage* hello_msg
     return true;
 }
 
-bool process_server_activate_message(JsonObject root, ServerActivateMessage* activate_msg) {
+bool process_server_activate_message(JsonObject root, ServerActivateMessage* activate_msg,
+                                     std::span<const SendspinApplicationRole> application_roles) {
     if (!root["payload"]["activities"].is<JsonArrayConst>()) {
         SS_LOGE(TAG, "Invalid server/activate message: missing activities array");
         return false;
@@ -471,7 +472,7 @@ bool process_server_activate_message(JsonObject root, ServerActivateMessage* act
     } else if (roles_var.is<JsonArrayConst>()) {
         ActiveRoles roles;
         for (JsonVariantConst role_var : roles_var.as<JsonArrayConst>()) {
-            roles.add(role_var | std::string_view(""));
+            roles.add(role_var | std::string_view(""), application_roles);
         }
         activate_msg->active_roles = roles;
     } else {
@@ -680,6 +681,51 @@ bool process_server_command_source(JsonObject root, ServerSourceCommandObject* s
                 .value_or(false);
     }
     return true;
+}
+
+bool is_sendable_text(std::string_view text) {
+    // The JSON writer escapes these; it passes every other control character through raw, which
+    // is not valid JSON.
+    static constexpr std::string_view SHORT_ESCAPED = "\b\f\n\r\t";
+    static constexpr unsigned char FIRST_PRINTABLE = 0x20;
+    for (const char c : text) {
+        if (static_cast<unsigned char>(c) < FIRST_PRINTABLE &&
+            SHORT_ESCAPED.find(c) == std::string_view::npos) {
+            return false;
+        }
+    }
+    return is_valid_utf8(text);
+}
+
+// A standalone section parser, like process_server_command_source(): a client object that is
+// malformed or names an unknown command leaves the role objects beside it.
+ClientCommandOutcome process_server_command_client(JsonObject root, FriendlyName* name) {
+    if (!root["payload"]["client"].is<JsonObject>()) {
+        return ClientCommandOutcome::NONE;
+    }
+    JsonObject client = root["payload"]["client"];
+    // messaging.md "server/command": command is required, and set_name requires its name.
+    if (!read_enum_field(client["command"], "command", client_command_from_string)) {
+        SS_LOGW(TAG, "Rejecting server/command client object: missing or invalid 'command'");
+        return ClientCommandOutcome::NONE;
+    }
+    JsonVariantConst name_var = client["name"];
+    if (!name_var.is<const char*>()) {
+        SS_LOGW(TAG, "Rejecting set_name: 'name' is missing or not a string");
+        return ClientCommandOutcome::NONE;
+    }
+    // messaging.md "Out-of-range values": a name over its 64 bytes closes the connection.
+    if (!name->assign(name_var.as<std::string_view>())) {
+        SS_LOGW(TAG, "Invalid set_name: name longer than %zu bytes; closing connection",
+                MAX_FRIENDLY_NAME_BYTES);
+        return ClientCommandOutcome::REJECTED;
+    }
+    // Reported back in client/state and client/hello, so a name that cannot go out is ignored
+    if (!is_sendable_text(name->view())) {
+        SS_LOGW(TAG, "Ignoring set_name: name is not UTF-8 or holds a control character");
+        return ClientCommandOutcome::NONE;
+    }
+    return ClientCommandOutcome::SET_NAME;
 }
 
 MetadataTextOutcome metadata_text_from_wire(JsonVariantConst var, const char* name, size_t cap,
@@ -1144,13 +1190,22 @@ void build_client_hello_message(const ClientHelloMessage* msg, JsonDocument& doc
     }
 }
 
-bool client_hello_fits(ClientHelloMessage& msg) {
+bool client_hello_fits(ClientHelloMessage& msg, bool name_adjustable) {
     // A MAC address as text, without its NUL
     static constexpr std::string_view LONGEST_MAC = "00:00:00:00:00:00";
     static_assert(LONGEST_MAC.size() + 1 == MAC_ADDRESS_TEXT_SIZE);
+    // A quote escapes to two bytes, the most any sendable byte takes (is_sendable_text())
+    static constexpr auto LONGEST_NAME = [] {
+        std::array<char, MAX_FRIENDLY_NAME_BYTES> name{};
+        name.fill('"');
+        return name;
+    }();
     msg.unpaired_access_enabled = false;
     if (msg.device_info.has_value() && !msg.device_info->mac_address.has_value()) {
         msg.device_info->mac_address = LONGEST_MAC;
+    }
+    if (name_adjustable) {
+        msg.name = std::string_view(LONGEST_NAME.data(), LONGEST_NAME.size());
     }
 
     // Capacity 0: every block comes from the platform allocator, wiped and freed on return
@@ -1176,6 +1231,16 @@ void build_client_state_message(const ClientStateMessage* msg, JsonDocument& doc
     root["type"] = "client/state";
     // messaging.md "External Source Handling": false means the client will not yield to Sendspin.
     root["payload"]["available"] = msg->available;
+
+    // messaging.md "client/state": supported_commands is required, empty when the client accepts
+    // no client-level command on this connection.
+    if (msg->client.has_value()) {
+        JsonObject client_json = root["payload"]["client"].to<JsonObject>();
+        JsonArray commands_list = client_json["supported_commands"].to<JsonArray>();
+        msg->client->supported_commands.for_each(
+            [&commands_list](ClientCommand cmd) { commands_list.add(to_cstr(cmd)); });
+        client_json["name"] = msg->client->name.view();
+    }
 
     if (msg->player.has_value()) {
         const ClientPlayerStateObject& player_state = msg->player.value();

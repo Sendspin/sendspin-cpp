@@ -71,6 +71,12 @@ public:
     /// with the filter's error
     virtual void on_time_sync_updated(float /*error*/) {}
 
+    /// @brief Called on the main loop when a server renamed the client
+    /// (SendspinClientConfig::name_adjustable), only for an actual change: a name the client
+    /// already has sets nothing. It comes after the persistence attempt and, while the client runs,
+    /// with the client/state update queued. The view is valid for the duration of the call.
+    virtual void on_name_changed(std::string_view /*name*/) {}
+
     /// @brief Called when the library needs high-performance networking (e.g., disable WiFi
     /// power saving)
     ///
@@ -185,7 +191,9 @@ public:
 /// Threading: every method is invoked on the main loop thread, for every key, so a provider needs
 /// no locking of its own. Provisioning writes from inside `start()` rather than in response to a
 /// runtime event: `KEYPAIR` when none is stored, and `PAIRING_PSK` when none is stored and
-/// `SendspinClientConfig::pairing_psk` is unset.
+/// `SendspinClientConfig::pairing_psk` is unset. `start()` also writes the current value of a
+/// setting it keeps into a provider that differs from the previous `start()`'s and holds none:
+/// `CLIENT_NAME`, after a server renamed the client.
 ///
 /// Re-entrancy: implementations must not call back into the library from inside
 /// read_blob/write_blob/commit. Every call is made from the middle of a library step that is
@@ -560,6 +568,12 @@ public:
         return this->client_id_;
     }
 
+    /// @brief Returns the client's name: the one a server set while
+    /// SendspinClientConfig::name_adjustable is on, otherwise SendspinClientConfig::name. Empty
+    /// until start() is called. Main loop only; the view is valid until control next returns to
+    /// loop() (from inside a callback: until the callback returns) or until stop().
+    std::string_view name() const;
+
     /// @brief Length in characters of a pairing token for a Sendspin Pairing PSK (pairing.md
     /// "Pairing Token"): "SP:", the version and the base32 body
     static constexpr size_t PAIRING_TOKEN_LENGTH = 107;
@@ -737,10 +751,11 @@ public:
 
     /// @brief Publishes the current client state to the active connections
     ///
-    /// Main loop only, like the role setters that call it: the availability and the role fields
-    /// it serializes are main-loop state. It builds a snapshot here and hands it to the protocol
-    /// task, which keeps only the newest and sends each admitted connection the role objects of
-    /// the roles that connection owns. Ignored unless the client is running.
+    /// Main loop only, like the role setters that call it: the availability, the client object and
+    /// the role fields it serializes are main-loop state. It builds a snapshot here and hands it
+    /// to the protocol task, which keeps only the newest and sends each admitted connection the
+    /// client object and the role objects of the roles that connection owns. Ignored unless the
+    /// client is running.
     void publish_state();
 
     /// @brief Acquires a ref-counted high-performance networking request. Main loop only: the
@@ -894,8 +909,9 @@ private:
     /// only.
     void process_inbound(SendspinConnection& conn, InboundMessage& message);
 
-    /// @brief Fills `msg` with the client/hello fields from config and every role, viewing them.
-    /// Protocol task, or start() before the task runs.
+    /// @brief Fills `msg` with the client/hello fields from config and every role, viewing them,
+    /// and the name of the adopted client/state snapshot (adopted_name()). Protocol task, or
+    /// start() before the task runs.
     void build_client_hello(ClientHelloMessage& msg);
 
     /// @brief Whether the longest client/hello a connection could send fits messaging.md's cap
@@ -903,7 +919,8 @@ private:
     bool hello_within_cap();
 
     /// @brief Builds the client/state snapshot publish_state() hands the protocol task: the
-    /// availability and every role's state object. Main loop only, where that state lives.
+    /// availability, the client object and every role's state object. Main loop only, where that
+    /// state lives.
     ClientStateMessage build_client_state() const;
 
     // ========================================
@@ -954,10 +971,47 @@ private:
     /// withholds the paired-only commands (withhold_paired_only_commands()). Protocol task only.
     bool withholds_paired_only_commands(const SendspinConnection& conn) const;
 
-    /// @brief Resends client/state to the unpaired connection that owns an active player when
-    /// whether the client holds a pairing record changed. Protocol task only.
+    /// @brief Resends client/state to each unpaired connection whose paired-only commands change
+    /// when whether the client holds a pairing record changed: one that owns the active player
+    /// (set_output_delay), or whose listing no longer matches its offer (listing_stale()).
+    /// Protocol task only.
     /// @param had_records Whether the record store held a record before the change.
     void note_records_changed(bool had_records);
+
+    /// @brief The name client/hello sends: the one the adopted client/state snapshot carries in
+    /// its client object, or SendspinClientConfig::name while no adopted snapshot has one (before
+    /// the first is adopted, as in start()'s size check, or while name_settable() is false).
+    /// Protocol task, or start() before the task runs.
+    std::string_view adopted_name() const;
+
+    /// @brief Whether `conn` is offered set_name now (messaging.md "server/command" "Name"): the
+    /// client offers it at all (name_settable()), `conn` is admitted with a role active
+    /// (has_supported_role_active()), and it does not withhold paired-only commands
+    /// (withholds_paired_only_commands()). Each client/state sent to `conn` lists set_name exactly
+    /// then (publish_client_state()). Protocol task only.
+    bool offers_set_name(const SendspinConnection& conn) const;
+
+    /// @brief Whether this run offers set_name at all: SendspinClientConfig::name_adjustable with
+    /// a persistence provider set. Fixed from start() to stop().
+    bool name_settable() const;
+
+    /// @brief Whether a set_name from `conn` is taken: the last client/state sent to it listed
+    /// set_name, and it is still offered (offers_set_name()). Protocol task only.
+    bool takes_set_name(const SendspinConnection& conn) const;
+
+    /// @brief Whether what the last client/state sent to `conn` listed differs from what it is
+    /// offered now (offers_set_name()). Protocol task only.
+    bool listing_stale(const SendspinConnection& conn) const;
+
+    /// @brief Whether `conn` has a role active that this client supports: one it has added, or
+    /// one of SendspinClientConfig::application_roles. Protocol task only.
+    bool has_supported_role_active(const SendspinConnection& conn) const;
+
+    /// @brief Hands the name of a set_name the dispatch took from a connection to the main loop,
+    /// which persists, reports and publishes it. Called only for a connection that takes set_name
+    /// (takes_set_name(): the last client/state sent to it listed the command, and it is still
+    /// offered). Protocol task only.
+    void handle_set_name(std::string_view name);
 
     /// @brief Folds a group/update delta from the primary admitted connection into group_slot
     /// for the main loop. Protocol task only.
@@ -978,6 +1032,20 @@ private:
 
     /// @brief Loads the last played server_id from persistence
     void load_last_played_server();
+
+    /// @brief Sets the client's name: the configured one at the first start(), or the stored one
+    /// while the name is adjustable. A provider that holds no name is given the client's current
+    /// one, when that differs from the configured name. start() only, when its persistence provider
+    /// differs from the previous start()'s.
+    void load_name();
+
+    /// @brief Makes the name in name_slot the client's name and persists it, unless the client
+    /// already has that name. Main loop, or the destructor once the protocol task is joined.
+    /// @return Whether the name changed.
+    bool take_pending_name();
+
+    /// @brief Writes the client's name through the persistence provider. Main loop only.
+    void persist_name() const;
 
     /// @brief Makes server_id the last-played server in RAM and queues its provider write for
     /// flush_pending_persistence() on the main loop. Protocol task, where arbitration reads the

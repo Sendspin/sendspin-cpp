@@ -586,3 +586,19 @@ TEST(WithholdPairedOnlyCommands, LeavesOutOnlyThePairedOnlyCommands) {
         EXPECT_EQ(msg.player->supported_commands, row.kept);
     }
 }
+
+// messaging.md "client/state": the client object goes to a connection whatever roles it owns.
+TEST(ClientStateForRoles, CarriesTheClientObjectWhateverTheRoles) {
+    ClientStateMessage snapshot;
+    ClientLevelStateObject client;
+    client.supported_commands = {ClientCommand::SET_NAME};
+    ASSERT_TRUE(client.name.assign("Kitchen"));
+    snapshot.client = client;
+    for (const uint16_t roles : {uint16_t{0}, bits({SendspinRole::PLAYER})}) {
+        SCOPED_TRACE(roles);
+        const ClientStateMessage msg = client_state_for_roles(snapshot, roles);
+        ASSERT_TRUE(msg.client.has_value());
+        EXPECT_EQ(msg.client->supported_commands, client.supported_commands);
+        EXPECT_EQ(msg.client->name.view(), "Kitchen");
+    }
+}
