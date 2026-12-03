@@ -23,6 +23,7 @@
 #include "crypto/pairing_code.h"
 #include "crypto/pairing_token.h"
 #include "crypto/psk_wrap.h"
+#include "pairing_offers.h"
 #include "platform/crypto.h"
 #include "platform/json_arena.h"
 #include "platform/logging.h"
@@ -59,15 +60,14 @@ static constexpr double WINDOW_LIFETIME_S = 300.0;
 /// @brief Window lifetime in microseconds (derived from WINDOW_LIFETIME_S).
 static constexpr int64_t WINDOW_LIFETIME_US = seconds_to_us(WINDOW_LIFETIME_S);
 
-/// @brief Attempts under one pairing window whose server_kc verification may fail before the
-/// window closes (pairing.md "Pairing Window"): the window is the operator's consent to a bounded
-/// run of guesses.
+/// @brief Static attempts under one pairing window whose server_kc verification may fail before
+/// the window is exhausted (pairing.md "Pairing Window"): the window is the operator's consent to
+/// a bounded run of guesses.
 static constexpr uint32_t WINDOW_FAILED_ATTEMPT_LIMIT = 5;
 
-/// @brief Rounds a dynamic pairing code may run since the last verified server_kc before the
-/// client stops retrying (pairing.md "Rounds"). Reaching it aborts the attempt with
-/// pairing_code_mismatch and holds further attempts behind a deliberate operator gesture, which
-/// bounds an online guessing attacker to this many tries per gesture.
+/// @brief Dynamic-pairing-code rounds one pairing window allows (pairing.md "Rounds"). Reaching
+/// it aborts the attempt with pairing_code_mismatch and exhausts the window, so further attempts
+/// wait for a new gesture: an online guessing attacker gets this many tries per gesture.
 static constexpr uint32_t PAIRING_ROUND_LIMIT = 20;
 
 /// @brief CPace sid label (pairing.md "PAKE"):
@@ -169,6 +169,16 @@ static std::span<const uint8_t> pake_ad(const char (&text)[N]) {
     return {reinterpret_cast<const uint8_t*>(text), N - 1};
 }
 
+/// @brief Whether `conn` runs a gesture-gated attempt past its gesture wait and short of its
+/// success: AWAIT_PAIRING_WINDOW has not started, a Pairing PSK attempt never leaves IDLE, and an
+/// attempt whose server/pair-finalize was acked has succeeded.
+static bool runs_gated_attempt(SendspinConnection& conn) {
+    const auto step = conn.pairing_session().step;
+    return conn.is_pairing_in_progress() && !conn.is_pairing_finalized() &&
+           step != SendspinConnection::PairingStep::IDLE &&
+           step != SendspinConnection::PairingStep::AWAIT_PAIRING_WINDOW;
+}
+
 PairingUiSnapshot snapshot_pairing_ui(SendspinConnection* conn) {
     return {conn->pairing_session().code_emitted, conn->pairing_session().window_shown};
 }
@@ -265,15 +275,9 @@ void ConnectionManager::handle_enter_pairing_code(SendspinConnection* conn, uint
         ps.set_prs(pairing_code_digits_prs(static_code.value()));
     }
 
-    // Gesture gating: the static pairing code gates every attempt on a pairing window
-    // (pairing.md "Pairing Window"). The dynamic one runs ungated until the round limit stands,
-    // and is then released only by the gesture that resets the count (pairing.md "Rounds"), not
-    // by a standing window. Both wait the same way, sending client/pair-pending, which is what
-    // the limit asks a held-back attempt to send.
-    const bool held_back =
-        is_dynamic ? this->pairing_round_limit_reached() : !this->pairing_window_admits(conn);
-
-    if (held_back) {
+    // Gesture gating: both code methods gate every attempt on a pairing window (pairing.md
+    // "Pairing Window"), including one an exhausted window holds back.
+    if (!this->pairing_window_admits(conn)) {
         // Report the pending gesture with client/pair-pending and wait.
         // pair-pending does not start the attempt or its timeout (the server applies its
         // own timeout and cancels via server/activate), so no attempt deadline is armed
@@ -543,10 +547,10 @@ void ConnectionManager::handle_pair_init(SendspinConnection* conn,
         ps.code_emitted = true;
     }
 
-    // The round counts from the moment its code is being emitted, whatever becomes of it
-    // (pairing.md "Rounds").
+    // The round counts against the window from the moment its code is being emitted, whatever
+    // becomes of it (pairing.md "Rounds", "Entering and leaving pairing").
     ++ps.round;
-    ++this->pairing_rounds_since_verified_kc_;
+    ++this->pairing_window_rounds_;
 
     if (!this->start_pake_round(conn)) {
         return;
@@ -623,9 +627,11 @@ void ConnectionManager::handle_pair_confirm(SendspinConnection* conn,
                     ps.method == SendspinPairMethod::DYNAMIC_PAIRING_CODE
                         ? "round limit reached"
                         : "the static flow runs one round");
-            // The attempt ends on a failed verification, which is what a pairing window counts
-            // (pairing.md "Pairing Window").
-            this->note_pairing_window_attempt_failed();
+            // The static attempt ends on a failed verification, which is what a pairing window
+            // counts (pairing.md "Pairing Window"); the dynamic one already exhausted it by rounds.
+            if (ps.method == SendspinPairMethod::STATIC_PAIRING_CODE) {
+                this->note_pairing_window_attempt_failed();
+            }
             this->local_abort_pairing(conn, PairAbortReason::PAIRING_CODE_MISMATCH);
             return;
         }
@@ -643,9 +649,6 @@ void ConnectionManager::handle_pair_confirm(SendspinConnection* conn,
         ps.step = SendspinConnection::PairingStep::AWAIT_SERVER_PAIR_INIT;
         return;
     }
-
-    // A verified server_kc is what the round limit counts back from (pairing.md "Rounds").
-    this->pairing_rounds_since_verified_kc_ = 0;
 
     // Compute client_kc (our confirmation tag).
     auto client_kc_opt = ps.cpace.tag();
@@ -880,29 +883,30 @@ void ConnectionManager::open_pairing_window() {
     // nursery entry has won admission (see the pairing branch in
     // promote_or_arbitrate_nursery_entry()).
     //
-    // The window's lifetime runs from here and is not paused by the attempts it admits
-    // (pairing.md "Pairing Window"), so it is armed whether or not an attempt is waiting: with
-    // none waiting it stands open for a pairing activate arriving within its lifetime.
-    //
-    // At a standing round limit with no attempt under way, the gesture is the deliberate,
-    // manufacturer-defined operator action that releases held-back attempts, so it resets the
-    // count before anything it admits can run; a gesture during an attempt does not
-    // (pairing.md "Rounds").
-    const bool attempt_under_way =
-        std::any_of(this->admitted_.begin(), this->admitted_.end(), [](const AdmittedEntry& entry) {
-            return entry.conn != nullptr && entry.conn->is_pairing_in_progress() &&
-                   entry.conn->pairing_session().step !=
-                       SendspinConnection::PairingStep::AWAIT_PAIRING_WINDOW;
-        });
-    if (this->pairing_round_limit_reached() && !attempt_under_way) {
-        this->pairing_rounds_since_verified_kc_ = 0;
-    }
+    // A new opening gesture closes any open window (pairing.md "Pairing Window"), so the window
+    // opened here starts with fresh counts and no connection, whether or not one was open. Its
+    // lifetime runs from here and is not paused by the attempts it admits, so it is armed whether
+    // or not an attempt is waiting: with none waiting it stands open for a pairing activate
+    // arriving within its lifetime.
     this->pairing_window_conn_ = nullptr;
     this->pairing_window_failed_attempts_ = 0;
+    this->pairing_window_rounds_ = 0;
     this->pairing_window_open_until_us_ = platform_time_us() + WINDOW_LIFETIME_US;
+    // The hold can begin only here, ahead of any attempt the window starts and the code it emits.
+    this->refresh_output_hold();
 
-    // The window admits attempts on one connection only (pairing.md "Pairing Window"), so the
-    // gesture starts the first attempt it finds waiting and binds itself to that connection.
+    // The window admits attempts on one connection only (pairing.md "Pairing Window"). A gesture
+    // made during a gated attempt binds the new window to it, so that attempt's rounds count
+    // against the window and its success closes it.
+    for (const auto& entry : this->admitted_) {
+        if (entry.conn != nullptr && runs_gated_attempt(*entry.conn)) {
+            this->pairing_window_conn_ = entry.conn.get();
+            SS_LOGI(TAG, "Pairing window opened during the attempt for server_id=%s",
+                    entry.conn->get_server_id().c_str());
+            return;
+        }
+    }
+    // Otherwise the gesture starts the first attempt it finds waiting.
     for (const auto& entry : this->admitted_) {
         SendspinConnection* conn = entry.conn.get();
         if (conn != nullptr &&
@@ -919,7 +923,12 @@ void ConnectionManager::open_pairing_window() {
 }
 
 bool ConnectionManager::pairing_round_limit_reached() const {
-    return this->pairing_rounds_since_verified_kc_ >= PAIRING_ROUND_LIMIT;
+    return this->pairing_window_rounds_ >= PAIRING_ROUND_LIMIT;
+}
+
+bool ConnectionManager::pairing_window_exhausted() const {
+    return this->pairing_window_failed_attempts_ >= WINDOW_FAILED_ATTEMPT_LIMIT ||
+           this->pairing_round_limit_reached();
 }
 
 void ConnectionManager::close_pairing_window() {
@@ -928,12 +937,11 @@ void ConnectionManager::close_pairing_window() {
     }
     this->pairing_window_open_until_us_ = 0;
     this->pairing_window_conn_ = nullptr;
-    this->pairing_window_failed_attempts_ = 0;
     SS_LOGI(TAG, "Pairing window closed");
 }
 
 bool ConnectionManager::pairing_window_admits(const SendspinConnection* conn) const {
-    return this->pairing_window_open() &&
+    return this->pairing_window_open() && !this->pairing_window_exhausted() &&
            (this->pairing_window_conn_ == nullptr || this->pairing_window_conn_ == conn);
 }
 
@@ -948,9 +956,29 @@ void ConnectionManager::note_pairing_window_attempt_failed() {
                 static_cast<unsigned>(WINDOW_FAILED_ATTEMPT_LIMIT));
         return;
     }
-    SS_LOGW(TAG, "Pairing window: %u failed attempts; closing the window",
+    SS_LOGW(TAG, "Pairing window: %u failed attempts; exhausted until the next gesture",
             static_cast<unsigned>(WINDOW_FAILED_ATTEMPT_LIMIT));
-    this->close_pairing_window();
+}
+
+void ConnectionManager::refresh_output_hold() {
+    // An attempt still waiting for the gesture holds nothing, so a server cannot hold the
+    // client's output without the operator's gesture.
+    const bool gated_attempt_in_progress =
+        std::any_of(this->admitted_.begin(), this->admitted_.end(), [](const AdmittedEntry& entry) {
+            return entry.conn != nullptr && runs_gated_attempt(*entry.conn);
+        });
+    const bool held = offers_dynamic_pairing_code(this->client_->config_) &&
+                      (this->pairing_window_open() || gated_attempt_in_progress);
+    if (held == this->output_held_.load(std::memory_order_relaxed)) {
+        return;
+    }
+    this->output_held_.store(held, std::memory_order_release);
+    SS_LOGI(TAG, "Server-driven output %s for pairing", held ? "held" : "released");
+    if (held) {
+        this->client_->note_hold_output();
+    } else {
+        this->client_->note_release_output();
+    }
 }
 
 // ============================================================================

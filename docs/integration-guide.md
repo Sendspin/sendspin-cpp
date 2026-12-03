@@ -773,16 +773,26 @@ struct MyClientListener : SendspinClientListener {
     }
 
     // Prompt/dismiss the operator pairing-window gesture for a gesture-gated attempt (every
-    // static pairing code attempt, and a dynamic one held back by the round limit). Confirm the
+    // static and dynamic pairing code attempt with no window open to admit it). Confirm the
     // gesture by calling client.confirm_pairing_window() (thread-safe) once the operator
     // performs it; calling it with no attempt waiting opens a standing 5-minute pairing window
-    // that admits the next static-code attempt without a further gesture.
+    // that admits the next attempt without a further gesture.
     // client.cancel_pairing_window() closes an open window again.
     void on_open_pairing_window() override {
         prompt_pairing_button_press();
     }
     void on_close_pairing_window() override {
         dismiss_pairing_prompt();
+    }
+
+    // Dynamic pairing code: suspend everything a server drives (artwork, metadata, color,
+    // lights) while the operator pairs, showing only pairing state; the library already
+    // silences the player and drops visualizer frames.
+    void on_hold_output() override {
+        show_pairing_state_only();
+    }
+    void on_release_output() override {
+        resume_server_driven_output();
     }
 };
 ```
@@ -852,7 +862,7 @@ Restarting is `start()` again; start, stop, and start again can be repeated inde
 
 `stop()` does not wait for an outbound `connect_to()` attempt whose WebSocket upgrade has not completed, whether it is still pending or was released earlier by `disconnect()` or a replacing `connect_to()`. Stopping one would last up to the transport's connect and handshake timeout: 30 s on host (`SendspinClientConnection::HANDSHAKE_TIMEOUT_SECS`, the nursery's establish window), and on ESP esp_websocket_client's `network_timeout_ms` (10 s, `SendspinClientConnection::NETWORK_TIMEOUT_MS`) for each of the connect's three steps (TCP connect, upgrade request, its response), plus the DNS lookup before them, which lwIP's resolver bounds at 7 s per configured DNS server (3 servers by default, so about 21 s). Such an attempt has no peer to goodbye, so `stop()` closes it without blocking and leaves it to end on its own, the same way a replacing `connect_to()` does. It is freed once its transport has finished: by `loop()` while the client stays stopped, once the attempt fails or opens (one that opens is stopped there, on ESP up to the websocket task's one-second read poll), or by the protocol task of the next `start()`, which also drops it once its connect bound has passed (on ESP still waiting out the rest of a stalled DNS lookup there, off the main loop). This keeps `stop()` safe to call from a shutdown hook on a watchdog-supervised task. The waits left are a reap the protocol task had already begun when `stop()` was called (an earlier attempt dropped at its connect bound), which finishes first, and, after a restart while five or more earlier attempts are all still connecting, the oldest of them, which `stop()` evicts to make room. Destroying the client is the exception: the destructor joins such an attempt's transport, up to the bounds above.
 
-A pairing attempt in flight is cut short the same way: `on_clear_pairing_code()` and `on_close_pairing_window()` fire from inside `stop()` for a prompt that was still showing, and every provider write still owed (a long-term record a `server/pair-finalize` had just committed, for example) is performed before `stop()` returns. The identity and record store survive the stop, so a restarted client keeps its `client_id`, its pairing token, and every record.
+A pairing attempt in flight is cut short the same way: `on_clear_pairing_code()` and `on_close_pairing_window()` fire from inside `stop()` for a prompt that was still showing, then `on_release_output()` for an output hold, and every provider write still owed (a long-term record a `server/pair-finalize` had just committed, for example) is performed before `stop()` returns. The identity and record store survive the stop, so a restarted client keeps its `client_id`, its pairing token, and every record.
 
 Listener callbacks fire from inside `stop()`, after every role and the group state have been reset, so a callback that reads the client through its getters sees the stopped state; one that calls `connect_to()` or `disconnect()` is ignored. `is_started()` reads `false` throughout and is safe to call from any thread. Call `start()` and `stop()` only from the main loop thread, and never from a callback (see [Thread Safety Summary](#thread-safety-summary)).
 
@@ -980,30 +990,37 @@ A **dynamic pairing code** is derived per attempt from the Noise handshake hash 
 nonces, and emitted through `on_pairing_code` as either six decimal digits or a pairing
 token to render as a QR code, whichever format the server selected from those advertised. If the
 operator types a code the device did not emit, the client asks for another round
-(`client/pair-retry`) and keeps the same code on screen. After 20 rounds without a successful
-verification the attempt ends and further attempts are held back until an operator gesture.
+(`client/pair-retry`) and keeps the same code on screen. A pairing window allows 20 rounds; the
+round that reaches the limit ends the attempt.
 
 A **static pairing code** is the fixed 8-digit value the device shipped with, set in
 `SendspinClientConfig::static_pairing_code` and drawn from a CSPRNG per device (`pairing.md` "Static
 Pairing Code Flow"). A value that is not exactly 8 decimal digits makes `start()` log an error and
-return `false`. Every attempt is **gesture-gated**: the client answers the pairing activation with
-`client/pair-pending` and withholds `client/pair-init` until a pairing window is open. The window
-opens on the operator gesture (`confirm_pairing_window()`) and lives for 5 minutes. It keeps
-admitting attempts on the connection that carried its first, and closes on a completed pairing (the
-server's `server/pair-finalize` ack, the point at which the record is stored), on the fifth attempt
-whose verification failed, when that connection drops, on `cancel_pairing_window()`, or on expiry. A
-gesture performed before the activation arrives leaves the window standing open, so the next attempt
-within its lifetime proceeds without a prompt.
+return `false`.
 
-The gesture is also the deliberate operator action `pairing.md` "Rounds" requires to clear a
-standing dynamic round limit, unless an attempt is already under way. An attempt withheld at
-`client/pair-pending` for the gesture is not under way yet, though `on_pairing_attempt` has
-fired for it. A gesture made while an attempt is under way leaves the limit standing, and the
-next attempt it holds back prompts again even if that gesture's window is still open. A device
-that offers either pairing-code method should therefore implement the gesture: prompt on
-`on_open_pairing_window` and call `confirm_pairing_window()` once the operator performs it.
-Without that a gated attempt waits at `client/pair-pending` until the server's own timeout cancels
-it.
+Every attempt of either pairing-code method is **gesture-gated**: the client answers the pairing
+activation with `client/pair-pending` and withholds `client/pair-init` until a pairing window is
+open. The window opens on the operator gesture (`confirm_pairing_window()`) and lives for 5
+minutes. It keeps admitting attempts on the connection that carried its first, and closes on a
+completed pairing (the server's `server/pair-finalize` ack, the point at which the record is
+stored), on `cancel_pairing_window()`, on expiry, or on the next gesture, which opens a fresh one.
+The fifth static attempt whose verification failed, or the dynamic round limit, exhausts it: it
+stays open but admits no further attempt, which prompts for a new gesture. When the connection it is
+bound to drops, an unexhausted window is free for another connection's first attempt. A gesture
+performed before the activation arrives leaves the window standing open, so the next attempt within
+its lifetime proceeds without a prompt. A device that offers either pairing-code method should
+therefore implement the gesture: prompt on `on_open_pairing_window` and call
+`confirm_pairing_window()` once the operator performs it. Without that a gated attempt waits at
+`client/pair-pending` until the server's own timeout cancels it.
+
+A device offering the dynamic code also **holds its server-driven output** (`pairing.md` "Pairing
+Window", out-channel hold): from the gesture until the window closes and the attempt it gated ends,
+so a server cannot have the device show or speak a forged code. `on_hold_output` and
+`on_release_output` bracket the hold, and `is_output_held()` reads it from any thread. While held,
+the library writes the player's audio as silence of the same length, so playback resumes in sync,
+and drops visualizer frames; the application stops presenting artwork, metadata, color and any other
+output a server drives, and shows only pairing state. A server's pairing activation alone never
+holds output: the attempt it starts waits for the gesture first.
 
 #### The locations hint
 
@@ -1202,6 +1219,7 @@ The client and roles expose query methods for polling state in your main loop or
 bool paired = client.is_paired();              // Active connection is a paired session (read first)
 bool connected = client.is_connected();       // Active connection with completed handshake
 bool synced = client.is_time_synced();         // Time filter has received at least one measurement
+bool held = client.is_output_held();           // Server-driven output held for pairing
 GroupState group = client.group_state();       // Group id, name, playback state (all optional);
                                                // its views hold until control returns to loop(), or stop()
 auto server = client.server_information();     // Active server's id and name as of the last loop(),
@@ -1269,7 +1287,7 @@ non-blocking.
 Callable from any thread: `connect_to()`, `disconnect()`, `leave()`,
 `confirm_pairing_window()`, `cancel_pairing_window()`, `set_unpaired_access_enabled()` and the
 getters `is_started()`, `is_connected()`, `is_time_synced()`, `get_client_time()`,
-`is_paired()` and `is_unpaired_access_enabled()`. The
+`is_paired()`, `is_output_held()` and `is_unpaired_access_enabled()`. The
 requests take effect on the protocol task's next tick; the getters read what that task last
 published. Controller commands are queued, so a burst of them can fill the
 queue (see [Sending Commands](#sending-commands)); `connect_to()`, `disconnect()`, `leave()`,

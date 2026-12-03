@@ -943,7 +943,9 @@ void VisualizerRole::Impl::drain_thread_func(VisualizerRole::Impl* self) {
             continue;
         }
 
-        if (self->listener == nullptr) {
+        // The pairing out-channel hold suspends server-driven output (pairing.md "Pairing
+        // Window"): a frame due while it lasts is dropped, as a late one is.
+        if (self->listener == nullptr || self->client->is_output_held()) {
             continue;
         }
 

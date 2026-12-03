@@ -73,6 +73,7 @@ struct TuiSnapshot {
     bool paired{false};
     std::string pairing_status;
     std::string pairing_token;
+    bool output_held{false};
 
     // Server selector
     bool server_selector_active{false};
@@ -131,6 +132,7 @@ static TuiSnapshot take_snapshot(TuiState& state) {
     snap.paired = state.paired;
     snap.pairing_status = state.pairing_status;
     snap.pairing_token = state.pairing_token;
+    snap.output_held = state.output_held;
     snap.server_selector_active = state.server_selector_active;
     snap.server_selector_index = state.server_selector_index;
     snap.discovered_servers = state.discovered_servers;
@@ -242,6 +244,16 @@ static Element render_now_playing(const TuiSnapshot& snap) {
             text("  Waiting for server connection...") | color(Color::White) | dim,
             text("  Press s to browse for servers") | color(Color::White) | dim,
             text(""),
+            make_shortcuts(),
+        })) | color(Color::Blue);
+    }
+
+    // The pairing out-channel hold: server-driven output gives way to the pairing state
+    if (snap.output_held) {
+        return window(text(" Now Playing ") | bold, vbox({
+            text("  Paused for pairing") | bold | color(Color::Yellow),
+            text("  " + snap.pairing_status) | color(Color::White),
+            text("  Press c to cancel the pairing window") | color(Color::White) | dim,
             make_shortcuts(),
         })) | color(Color::Blue);
     }
@@ -729,6 +741,8 @@ static Element render_footer(const TuiSnapshot& snap) {
         filler(),
         shortcut_label(snap, "v", "v"),
         text(" visualizer  ") | dim,
+        shortcut_label(snap, "p", "p"),
+        text(" pair  ") | dim,
         text("q") | bold | color(Color::Cyan),
         text(" quit  ") | dim,
     });
@@ -767,7 +781,7 @@ static Element render_tui(TuiState& state) {
     };
     // Only once one of the two roles is active: an idle pair of panels would push the rest of
     // the screen down for nothing.
-    if (!snap.artwork_channels.empty() || snap.color_received) {
+    if ((!snap.artwork_channels.empty() || snap.color_received) && !snap.output_held) {
         sections.push_back(render_artwork_and_color(snap));
     }
     // Show the Pairing PSK token only while the client has no paired session: during one, the
@@ -1075,6 +1089,22 @@ static bool handle_key(const Event& event, SendspinClient& client, TuiState& sta
         return true;
     }
 #endif
+
+    // The pairing-window gesture (pairing.md "Pairing Window"); thread-safe, so called here.
+    if (event == Event::Character('p')) {
+        {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            set_highlight(state, "p");
+        }
+        client.confirm_pairing_window();
+        return true;
+    }
+
+    // Cancelling the pairing window, which also ends an output hold it keeps
+    if (event == Event::Character('c')) {
+        client.cancel_pairing_window();
+        return true;
+    }
 
     // Quit
     if (event == Event::Character('q') || event == Event::Character('Q')) {

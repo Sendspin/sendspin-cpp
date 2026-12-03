@@ -1344,6 +1344,11 @@ void run_code_pairing(const CodePairingRow& row) {
         return client_field(server, type, field);
     };
 
+    // The operator's gesture, ahead of the counted section: every dynamic attempt waits for a
+    // pairing window (pairing.md "Pairing Window").
+    client.confirm_pairing_window();
+    pump_while_not(client, [&] { return client.is_output_held(); });
+
     CPace server_cpace;
     std::vector<uint8_t> wrapped_psk;
     open_window();

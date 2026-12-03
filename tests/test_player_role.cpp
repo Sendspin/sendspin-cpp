@@ -1636,6 +1636,46 @@ TEST(PlayerAudioOutput, EachWriteCarriesTheFormatOfItsOwnBytes) {
     }
 }
 
+// pairing.md "Entering and leaving pairing": a player discards the audio scheduled during the
+// out-channel hold and afterwards resumes in sync, so a chunk written while held reaches the sink
+// as silence of its own length, and the next one after the hold as itself. Reaches
+// ConnectionManager::output_held_ (through SendspinClient::connection_manager_), the flag the
+// protocol task's refresh_output_hold() sets, since no pairing window opens in this harness.
+TEST(PlayerAudioOutput, AudioWrittenWhileOutputIsHeldIsSilence) {
+    constexpr AudioFormat FORMAT{.sample_rate = 44100, .channels = 2, .bits_per_sample = 16};
+    constexpr uint8_t SAMPLE = 0xA1;
+    constexpr size_t CHUNK_BYTES = 8;
+    auto impl = make_impl();
+    RecordingSink sink;
+    impl->listener = &sink;
+    impl->config.fixed_delay_us = -1'000'000;
+
+    impl->handle_stream_start(
+        {pcm_stream(FORMAT.sample_rate, FORMAT.channels, FORMAT.bits_per_sample)});
+    std::vector<uint8_t> held_chunk = filled_audio_chunk(SAMPLE, CHUNK_BYTES);
+    InboundMessage held_message = message_over(held_chunk);
+    impl->handle_binary(held_message, true);
+    std::vector<uint8_t> released_chunk = filled_audio_chunk(SAMPLE, CHUNK_BYTES);
+    InboundMessage released_message = message_over(released_chunk);
+    impl->handle_binary(released_message, true);
+
+    std::atomic<bool>& held = impl->client->connection_manager_->output_held_;
+    SyncTask& task = *impl->sync_task;
+    SyncContext context;
+    start_context(task, context);
+    ASSERT_NO_FATAL_FAILURE(decode_next_item(task, context));  // The header
+    ASSERT_NO_FATAL_FAILURE(decode_next_item(task, context));
+    held = true;
+    transfer_pending(task, context);
+    held = false;
+    ASSERT_NO_FATAL_FAILURE(decode_next_item(task, context));
+    transfer_pending(task, context);
+
+    std::vector<uint8_t> expected(CHUNK_BYTES, 0x00);
+    expected.insert(expected.end(), CHUNK_BYTES, SAMPLE);
+    EXPECT_EQ(sink.written, expected);
+}
+
 // roles/player/v1.md "stream/start": the audio written before an update that changes the sample
 // rate plays at the old rate. The sink's queue is timed run by run, its reports taken from the
 // oldest run first, so the old audio still queued keeps its own duration. Reached: SyncTask's

@@ -81,6 +81,8 @@ enum class PairingNoteType : uint8_t {
     CLEAR_PAIRING_CODE,
     OPEN_PAIRING_WINDOW,
     CLOSE_PAIRING_WINDOW,
+    HOLD_OUTPUT,
+    RELEASE_OUTPUT,
 };
 
 /// @brief The pairing-UI prompt a PairingNote shows or dismisses
@@ -108,8 +110,9 @@ static_assert(PAIRING_CODE_TOKEN_LENGTH <= PEER_ID_SIZE &&
 
 /// @brief Pairing notes the slot and the drain each keep room for, the most one attempt queues:
 /// the two dismissals of the attempt before it, its start, its window and code prompts, their two
-/// dismissals and its outcome. A larger batch grows the room, which both buffers then keep.
-constexpr size_t PAIRING_NOTE_CAPACITY = 8;
+/// dismissals, its outcome, and the output hold and its release. A larger batch grows the room,
+/// which both buffers then keep.
+constexpr size_t PAIRING_NOTE_CAPACITY = 10;
 
 /// @brief An empty note list with room for PAIRING_NOTE_CAPACITY notes
 std::vector<PairingNote> reserved_pairing_notes() {
@@ -150,7 +153,8 @@ constexpr bool is_coalesced_note(PairingNoteType type) {
 /// @brief Drops every pending note except a dismissal whose prompt reached the listener in an
 /// earlier drain: a CLEAR_PAIRING_CODE with no DISPLAY_PAIRING_CODE pending ahead of it, a
 /// CLOSE_PAIRING_WINDOW with no OPEN_PAIRING_WINDOW pending ahead of it. A prompt still pending is
-/// never shown, so the dismissals behind it go with it. Runs under the Inbox mutex: a pure data
+/// never shown, so the dismissals behind it go with it. The output hold's notes are all kept: the
+/// pairing window they follow outlives any connection. Runs under the Inbox mutex: a pure data
 /// operation.
 void retain_delivered_dismissals(std::vector<PairingNote>& notes) {
     bool code_pending = false;
@@ -161,7 +165,8 @@ void retain_delivered_dismissals(std::vector<PairingNote>& notes) {
         code_pending |= type == PairingNoteType::DISPLAY_PAIRING_CODE;
         window_pending |= type == PairingNoteType::OPEN_PAIRING_WINDOW;
         if ((type == PairingNoteType::CLEAR_PAIRING_CODE && !code_pending) ||
-            (type == PairingNoteType::CLOSE_PAIRING_WINDOW && !window_pending)) {
+            (type == PairingNoteType::CLOSE_PAIRING_WINDOW && !window_pending) ||
+            type == PairingNoteType::HOLD_OUTPUT || type == PairingNoteType::RELEASE_OUTPUT) {
             // Payload-free, so rebuilt rather than moved (possibly onto itself).
             notes[kept++] = PairingNote{.type = type};
         }
@@ -1141,6 +1146,12 @@ void SendspinClient::drain_inbox() {
                     case PairingNoteType::CLOSE_PAIRING_WINDOW:
                         this->listener_->on_close_pairing_window();
                         break;
+                    case PairingNoteType::HOLD_OUTPUT:
+                        this->listener_->on_hold_output();
+                        break;
+                    case PairingNoteType::RELEASE_OUTPUT:
+                        this->listener_->on_release_output();
+                        break;
                 }
             }
         }
@@ -1323,6 +1334,10 @@ bool SendspinClient::is_connected() const {
 
 bool SendspinClient::is_paired() const {
     return this->connection_manager_->is_paired();
+}
+
+bool SendspinClient::is_output_held() const {
+    return this->connection_manager_->is_output_held();
 }
 
 bool SendspinClient::is_time_synced() const {
@@ -1864,12 +1879,23 @@ void SendspinClient::note_close_pairing_window() {
     this->event_state_->push_pairing_note({.type = PairingNoteType::CLOSE_PAIRING_WINDOW});
 }
 
+void SendspinClient::note_hold_output() {
+    this->event_state_->push_pairing_note({.type = PairingNoteType::HOLD_OUTPUT});
+}
+
+void SendspinClient::note_release_output() {
+    this->event_state_->push_pairing_note({.type = PairingNoteType::RELEASE_OUTPUT});
+}
+
 void SendspinClient::note_pairing_ui_dismissals(const PairingUiSnapshot& ui) {
     if (ui.code_was_emitted) {
         this->note_clear_pairing_code();
     }
     if (ui.window_was_shown) {
         this->note_close_pairing_window();
+    }
+    if (ui.output_was_held) {
+        this->note_release_output();
     }
 }
 

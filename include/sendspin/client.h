@@ -137,8 +137,8 @@ public:
     virtual void on_clear_pairing_code() {}
 
     /// @brief Called when the operator must perform the device pairing-window gesture to allow a
-    /// gesture-gated pairing attempt (pairing.md "Pairing Window"): every static_pairing_code
-    /// attempt, and a dynamic_pairing_code attempt held back by the round limit.
+    /// gesture-gated pairing attempt (pairing.md "Pairing Window"): a static_pairing_code or
+    /// dynamic_pairing_code attempt with no open window to admit it, or only an exhausted one.
     ///
     /// Always followed by on_close_pairing_window when the attempt concludes. The application
     /// confirms the gesture by calling SendspinClient::confirm_pairing_window().
@@ -147,6 +147,14 @@ public:
     /// @brief Called to dismiss the pairing-window prompt after every attempt that triggered
     /// on_open_pairing_window, regardless of outcome.
     virtual void on_close_pairing_window() {}
+
+    /// @brief Called when server-driven output must be suspended for pairing, until
+    /// on_release_output: show only pairing state. See docs/integration-guide.md "Pairing-code
+    /// pairing" for what the library holds itself.
+    virtual void on_hold_output() {}
+
+    /// @brief Called when the output hold ends; resume presenting server-driven output.
+    virtual void on_release_output() {}
 };
 
 /// @brief Platform hook for network readiness
@@ -599,6 +607,10 @@ public:
     /// @brief Returns true if the time filter has received at least one measurement. Any thread.
     bool is_time_synced() const;
 
+    /// @brief Returns true while server-driven output is held for pairing (see on_hold_output()).
+    /// Any thread; reflects the protocol task's last tick.
+    bool is_output_held() const;
+
     /// @brief Converts a server timestamp to the equivalent client timestamp. Any thread.
     /// @param server_time Server-side timestamp in microseconds
     /// @return Equivalent client-side timestamp in microseconds, or 0 with no active connection
@@ -654,23 +666,19 @@ public:
     /// Any thread: posted to the protocol task, never refused; ignored unless the client is
     /// running. With cancel_pairing_window(), whichever of the two is called last before the
     /// task takes them is the one applied: a confirm then a cancel between two ticks does
-    /// nothing, not even the round-limit reset, and a cancel then a confirm starts a waiting
-    /// attempt. Opens a pairing window (pairing.md "Pairing Window"): a gesture-gated attempt
+    /// nothing, and a cancel then a confirm starts a waiting attempt. Opens a fresh pairing
+    /// window (pairing.md "Pairing Window"), replacing any open one: a gesture-gated attempt
     /// already waiting proceeds immediately; otherwise the window stands open for 5 minutes and
-    /// admits static-pairing-code attempts on one connection without a further gesture. It closes
-    /// before those 5 minutes are up when a pairing under it succeeds, when the connection it is
-    /// bound to is lost, after five attempts fail verification, or on cancel_pairing_window().
-    /// The gesture also clears a standing dynamic-pairing-code round limit unless an attempt is
-    /// already under way (one still withheld for this gesture is not); a dynamic attempt the
-    /// limit holds back waits for that gesture, not a standing window.
+    /// admits pairing-code attempts on one connection without a further gesture. See
+    /// docs/integration-guide.md "Pairing-code pairing" for what closes or exhausts it.
     void confirm_pairing_window();
 
     /// @brief Signals that the operator cancelled the pairing window.
     /// Any thread: posted to the protocol task like confirm_pairing_window(), and the later of
     /// the two called between two ticks is the only one applied (see confirm_pairing_window());
-    /// ignored unless the client is running. Closes any open window, one of the closing events
-    /// pairing.md "Pairing Window" defines, so the next gesture-gated attempt waits for a fresh
-    /// gesture. An attempt still withheld for that gesture ends with pair/abort reason
+    /// ignored unless the client is running. Closes any open window, exhausted or not, one of the
+    /// closing events pairing.md "Pairing Window" defines, so the next gesture-gated attempt waits
+    /// for a fresh gesture. An attempt still withheld for that gesture ends with pair/abort reason
     /// user_cancelled; one already under way runs to its own end.
     void cancel_pairing_window();
 
@@ -1043,8 +1051,14 @@ private:
     /// @brief Queue an on_close_pairing_window notification
     void note_close_pairing_window();
 
+    /// @brief Queue an on_hold_output notification
+    void note_hold_output();
+
+    /// @brief Queue an on_release_output notification
+    void note_release_output();
+
     /// @brief Queue on_clear_pairing_code and/or on_close_pairing_window for each prompt `ui`
-    /// records as showing
+    /// records as showing, then on_release_output for a hold it records
     void note_pairing_ui_dismissals(const PairingUiSnapshot& ui);
 
     struct EventState;

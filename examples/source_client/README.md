@@ -55,4 +55,4 @@ With `-s DBFS` the client reports line sense from the input's RMS level: present
 
 ## Pairing
 
-Unpaired access stays off, so only a server this client has paired with can start the stream. On startup the example prints its pairing token; paste it into a server that asks for one, or start pairing from the server and enter the code the example prints. The keypair and pairing records persist in `~/.sendspin-source.json`, separate from the basic client's.
+Unpaired access stays off, so only a server this client has paired with can start the stream. On startup the example prints its pairing token; paste it into a server that asks for one, or start pairing from the server, send the process `SIGUSR1` (the stand-in for the device's pairing-window gesture; `SIGUSR2` cancels it), and enter the code the example prints. The keypair and pairing records persist in `~/.sendspin-source.json`, separate from the basic client's.

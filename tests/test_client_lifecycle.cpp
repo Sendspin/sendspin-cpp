@@ -3666,11 +3666,19 @@ public:
     void on_close_pairing_window() override {
         ++this->closes;
     }
+    void on_hold_output() override {
+        ++this->holds;
+    }
+    void on_release_output() override {
+        ++this->releases;
+    }
 
     int displays{0};
     int clears{0};
     int opens{0};
     int closes{0};
+    int holds{0};
+    int releases{0};
 };
 
 // A full teardown drops the pairing notes no drain has delivered, but not a dismissal whose prompt
@@ -3679,12 +3687,19 @@ public:
 // operator's screen. A prompt still pending goes with its dismissal, since the operator never saw
 // it, and a dismissal the teardown's own path queues again beside a surviving one is delivered
 // once. A later prompt pending behind a shown prompt's dismissal takes only its own dismissals
-// with it. The notes (note_display_pairing_code(), note_open_pairing_window(),
-// note_clear_pairing_code(), note_close_pairing_window()) are queued and the teardown
+// with it. The output hold's note always survives: the pairing window it follows outlives the
+// connection. The notes (note_display_pairing_code(), note_open_pairing_window(),
+// note_clear_pairing_code(), note_close_pairing_window(), note_hold_output()) are queued and the
+// teardown
 // (cleanup_connection_state()) run directly, as the protocol task's handlers do, because no public
 // call stages two drops inside one main-loop tick.
 TEST(ClientLifecycle, AFullTeardownKeepsTheDismissalsOfShownPrompts) {
-    enum class Pending : uint8_t { DISMISSALS, PROMPTS_AND_DISMISSALS, DISMISSALS_THEN_CYCLE };
+    enum class Pending : uint8_t {
+        DISMISSALS,
+        PROMPTS_AND_DISMISSALS,
+        DISMISSALS_THEN_CYCLE,
+        HOLD_AND_DISMISSALS,
+    };
     struct Row {
         const char* name;
         Pending pending;
@@ -3692,19 +3707,22 @@ TEST(ClientLifecycle, AFullTeardownKeepsTheDismissalsOfShownPrompts) {
         bool requeue;
         int expected_prompts;
         int expected_dismissals;
+        int expected_holds;
     };
     const Row rows[] = {
-        {"Control: no teardown", Pending::DISMISSALS, false, false, 0, 1},
+        {"Control: no teardown", Pending::DISMISSALS, false, false, 0, 1, 0},
         {"dismissals of shown prompts survive the teardown", Pending::DISMISSALS, true, false, 0,
-         1},
+         1, 0},
         {"a dismissal queued again after the teardown is delivered once", Pending::DISMISSALS,
-         true, true, 0, 1},
+         true, true, 0, 1, 0},
         {"a prompt and its dismissal both pending are dropped together",
-         Pending::PROMPTS_AND_DISMISSALS, true, false, 0, 0},
+         Pending::PROMPTS_AND_DISMISSALS, true, false, 0, 0, 0},
         {"Control: a shown prompt's dismissal then a whole cycle, no teardown",
-         Pending::DISMISSALS_THEN_CYCLE, false, false, 1, 2},
+         Pending::DISMISSALS_THEN_CYCLE, false, false, 1, 2, 0},
         {"a later prompt and dismissal behind a shown prompt's dismissal are dropped, not it",
-         Pending::DISMISSALS_THEN_CYCLE, true, false, 0, 1},
+         Pending::DISMISSALS_THEN_CYCLE, true, false, 0, 1, 0},
+        {"the output hold survives the teardown", Pending::HOLD_AND_DISMISSALS, true, false, 0, 1,
+         1},
     };
     for (const Row& row : rows) {
         SCOPED_TRACE(row.name);
@@ -3719,6 +3737,9 @@ TEST(ClientLifecycle, AFullTeardownKeepsTheDismissalsOfShownPrompts) {
         if (row.pending == Pending::PROMPTS_AND_DISMISSALS) {
             client.note_display_pairing_code("123456", SendspinPairingCodeFormat::DIGITS);
             client.note_open_pairing_window();
+        }
+        if (row.pending == Pending::HOLD_AND_DISMISSALS) {
+            client.note_hold_output();
         }
         client.note_clear_pairing_code();
         client.note_close_pairing_window();
@@ -3741,8 +3762,36 @@ TEST(ClientLifecycle, AFullTeardownKeepsTheDismissalsOfShownPrompts) {
         EXPECT_EQ(log.opens, row.expected_prompts);
         EXPECT_EQ(log.clears, row.expected_dismissals);
         EXPECT_EQ(log.closes, row.expected_dismissals);
+        EXPECT_EQ(log.holds, row.expected_holds);
         client.stop();
     }
+}
+
+// stop() closes a standing pairing window in the protocol task's final tick, so an output hold
+// the listener saw begin is released before stop() returns. The loop below waits, unbounded,
+// for the running task to apply the gesture; the suite watchdog names a hang.
+TEST(ClientLifecycle, StopReleasesTheOutputHold) {
+    PairingPromptLog log;
+    TestNetworkProvider network;
+    SendspinClientConfig config = make_config(0);
+    config.pairing_code_out_channels = {SendspinPairingCodeChannel::DISPLAY};
+    config.pairing_code_formats = {SendspinPairingCodeFormat::DIGITS};
+    SendspinClient client(config);
+    client.set_network_provider(&network);
+    client.set_listener(&log);
+    ASSERT_TRUE(client.start());
+
+    client.confirm_pairing_window();
+    while (log.holds == 0) {
+        client.loop();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(log.holds, 1);
+    ASSERT_TRUE(client.is_output_held());
+
+    client.stop();
+    EXPECT_EQ(log.releases, 1);
+    EXPECT_FALSE(client.is_output_held());
 }
 
 // server_information() reports the latest server the protocol task handed the main loop since the

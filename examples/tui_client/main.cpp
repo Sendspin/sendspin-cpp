@@ -802,13 +802,30 @@ int main(int argc, char* argv[]) {
             }
         }
 
+        // The 'p' key stands in for the device's pairing-window gesture (pairing.md "Pairing
+        // Window"), which every pairing-code attempt waits for.
         void on_open_pairing_window() override {
-            // The tui_client example implements no pairing-window gesture, so an attempt held
-            // back by the round limit waits until the server cancels it.
+            std::lock_guard<std::mutex> lock(state.mutex);
+            state.pairing_status = "Press p to allow pairing";
         }
 
         void on_close_pairing_window() override {
-            // See on_open_pairing_window().
+            std::lock_guard<std::mutex> lock(state.mutex);
+            if (state.pairing_status == "Press p to allow pairing") {
+                state.pairing_status = "Pairing...";
+            }
+        }
+
+        // The library silences the audio; the UI hides metadata and artwork (pairing.md
+        // "Pairing Window", out-channel hold).
+        void on_hold_output() override {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            state.output_held = true;
+        }
+
+        void on_release_output() override {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            state.output_held = false;
         }
     };
 

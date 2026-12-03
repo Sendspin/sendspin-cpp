@@ -150,7 +150,7 @@ private:
 static std::atomic<bool> running{true};
 
 /// The pairing-window gesture and its cancellation, relayed from a signal handler: SIGUSR1 opens
-/// the window pairing.md "Pairing Window" gates every static_pairing_code attempt on, SIGUSR2
+/// the window pairing.md "Pairing Window" gates every pairing-code attempt on, SIGUSR2
 /// closes it. A headless example has no button to press, and a flag is the one thing a signal
 /// handler may safely set. Windows has no SIGUSR1/SIGUSR2, so console keys polled by the main
 /// loop stand in for them.
@@ -197,9 +197,7 @@ static void print_usage(const char* prog) {
     fprintf(stderr, "  -u URL        Connect to a WebSocket URL (e.g. ws://192.168.1.10:8928/sendspin)\n");
     fprintf(stderr, "  -p PORT       Listen on PORT (default: %u)\n", DEFAULT_SENDSPIN_PORT);
     fprintf(stderr, "  -s CODE       Offer the static pairing code CODE (8 digits) instead of\n");
-    fprintf(stderr, "                the dynamic one; for the pairing-window gesture, %s\n",
-            WINDOW_GESTURE_HOW);
-    fprintf(stderr, "                (%s cancels it)\n", WINDOW_CANCEL_HOW);
+    fprintf(stderr, "                the dynamic one\n");
     fprintf(stderr, "  -a            Enable unpaired access, so a server can stream without\n");
     fprintf(stderr, "                pairing first\n");
     fprintf(stderr, "  -F            The server cannot set the volume, which starts at full scale\n");
@@ -207,7 +205,10 @@ static void print_usage(const char* prog) {
     fprintf(stderr, "  -l LEVEL      Log level: none, error, warn, info (default), debug, verbose\n");
     fprintf(stderr, "  -v            Verbose logging (same as -l verbose)\n");
     fprintf(stderr, "  -q            Quiet logging (same as -l error)\n");
-    fprintf(stderr, "  -h            Show this help\n");
+    fprintf(stderr, "  -h            Show this help\n\n");
+    fprintf(stderr, "Pairing with either code waits for the pairing-window gesture: %s\n",
+            WINDOW_GESTURE_HOW);
+    fprintf(stderr, "(%s cancels it).\n", WINDOW_CANCEL_HOW);
 }
 
 static bool parse_log_level(const char* str, LogLevel& level) {
@@ -412,8 +413,12 @@ int main(int argc, char* argv[]) {
 
 #ifdef SENDSPIN_ENABLE_METADATA
     struct BasicMetadataListener : MetadataRoleListener {
+        explicit BasicMetadataListener(const SendspinClient& c) : client(c) {}
+        const SendspinClient& client;
+
         void on_track_metadata(const TrackMetadata& md) override {
-            if (md.title.has_value()) {
+            // Nothing a server drives is shown during the pairing out-channel hold.
+            if (md.title.has_value() && !this->client.is_output_held()) {
                 const std::string_view artist = md.artist.value_or("Unknown");
                 fprintf(stderr, ">>> Metadata: %.*s - %.*s\n", static_cast<int>(artist.size()),
                         artist.data(), static_cast<int>(md.title->size()), md.title->data());
@@ -479,6 +484,14 @@ int main(int argc, char* argv[]) {
         void on_close_pairing_window() override {
             fprintf(stderr, ">>> Pairing window prompt dismissed\n");
         }
+
+        void on_hold_output() override {
+            fprintf(stderr, ">>> Output held for pairing (audio silenced)\n");
+        }
+
+        void on_release_output() override {
+            fprintf(stderr, ">>> Output resumed\n");
+        }
     };
 
     struct HostNetworkProvider : SendspinNetworkProvider {
@@ -494,7 +507,7 @@ int main(int argc, char* argv[]) {
     BasicPlayerListener player_listener;
 #endif
 #ifdef SENDSPIN_ENABLE_METADATA
-    BasicMetadataListener metadata_listener;
+    BasicMetadataListener metadata_listener(client);
 #endif
     BasicClientListener client_listener;
     HostNetworkProvider network_provider;

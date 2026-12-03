@@ -336,6 +336,17 @@ static void signal_handler(int /*sig*/) {
     running.store(false);
 }
 
+/// The pairing-window gesture and its cancellation, relayed from a signal handler: SIGUSR1 opens
+/// the window pairing.md "Pairing Window" gates every dynamic_pairing_code attempt on, SIGUSR2
+/// closes it. A headless example has no button to press, and a flag is the one thing a signal
+/// handler may safely set.
+static std::atomic<bool> window_gesture{false};
+static std::atomic<bool> window_cancel{false};
+
+static void window_signal_handler(int sig) {
+    (sig == SIGUSR1 ? window_gesture : window_cancel).store(true);
+}
+
 static void print_usage(const char* prog) {
     fprintf(stderr, "Usage: %s [options] [name]\n", prog);
     fprintf(stderr, "  name          Friendly name (default: \"Source Client\")\n\n");
@@ -387,6 +398,8 @@ int main(int argc, char* argv[]) {
     // Set up signal handler for clean shutdown
     std::signal(SIGINT, signal_handler);
     std::signal(SIGTERM, signal_handler);
+    std::signal(SIGUSR1, window_signal_handler);
+    std::signal(SIGUSR2, window_signal_handler);
 
     // Parse command line options
     LogLevel log_level = LogLevel::INFO;
@@ -574,6 +587,16 @@ int main(int argc, char* argv[]) {
         void on_clear_pairing_code() override {
             fprintf(stderr, ">>> Pairing code withdrawn\n");
         }
+
+        void on_open_pairing_window() override {
+            fprintf(stderr,
+                    "\n>>> Pairing window gesture required: send SIGUSR1 to this process to "
+                    "allow the attempt (SIGUSR2 cancels it).\n\n");
+        }
+
+        void on_close_pairing_window() override {
+            fprintf(stderr, ">>> Pairing window prompt dismissed\n");
+        }
     };
 
     struct HostNetworkProvider : SendspinNetworkProvider {
@@ -641,6 +664,14 @@ int main(int argc, char* argv[]) {
     std::optional<bool> reported_signal;
     std::optional<bool> reported_paired;
     while (running.load()) {
+        if (window_gesture.exchange(false)) {
+            fprintf(stderr, ">>> Pairing window gesture received\n");
+            client.confirm_pairing_window();
+        }
+        if (window_cancel.exchange(false)) {
+            fprintf(stderr, ">>> Pairing window cancelled\n");
+            client.cancel_pairing_window();
+        }
         client.loop();
         // Read before is_connected() (see SendspinClient::is_paired()).
         const bool paired = client.is_paired();

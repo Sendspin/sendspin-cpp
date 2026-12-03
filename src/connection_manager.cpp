@@ -930,6 +930,8 @@ uint32_t ConnectionManager::tick(int64_t now_us) {
             next = std::min(next, ms_until(this->pairing_window_open_until_us_, now_us));
         }
     }
+    // The hold's ends: after the expiry above and every handler of this tick.
+    this->refresh_output_hold();
 
     // After every scan above that can release a connection, so one released this tick whose
     // transport is already closed is dropped now rather than at a later wake.
@@ -1097,13 +1099,16 @@ void ConnectionManager::shutdown() {
         to_goodbye.push_back(std::move(entry.conn));
     }
     this->nursery_.clear();
-    // A standing pairing window belongs to this run; a restart begins with it closed.
+    // A standing pairing window belongs to this run; a restart begins with it closed. The hold it
+    // kept ends here without a note: stop() queues the release behind the dismissals.
     this->close_pairing_window();
+    const bool output_was_held = this->output_held_.exchange(false, std::memory_order_acq_rel);
     // Empties the published clocks before stop() stops the role threads: a role thread that reads
     // it from here converts to 0, which reads as late.
     this->refresh_published_state();
     this->shutdown_ui_.code_was_emitted |= ui.code_was_emitted;
     this->shutdown_ui_.window_was_shown |= ui.window_was_shown;
+    this->shutdown_ui_.output_was_held |= output_was_held;
 
     // Each disconnect() sends its goodbye and closes its transport; one already disconnected
     // does neither. An outbound attempt still connecting has no peer to goodbye and is parked
@@ -1591,11 +1596,12 @@ void ConnectionManager::drop_connection(SendspinConnection* conn,
         return;
     }
 
-    // A pairing window admits attempts only on the connection carrying its first, so losing that
-    // connection closes it (pairing.md "Pairing Window"). Done before the branches below, which
-    // release the connection this address identifies.
+    // Losing the connection a pairing window is bound to frees the window for another
+    // connection's first attempt rather than closing it; an exhausted one admits none either way
+    // (pairing.md "Pairing Window"). Done before the branches below, which release the connection
+    // this address identifies.
     if (conn == this->pairing_window_conn_) {
-        this->close_pairing_window();
+        this->pairing_window_conn_ = nullptr;
     }
 
     if (AdmittedEntry* entry = this->find_admitted(conn); entry != nullptr) {
