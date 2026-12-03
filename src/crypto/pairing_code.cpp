@@ -100,22 +100,29 @@ std::optional<std::array<uint8_t, 32>> pairing_code_digest(const uint8_t* handsh
 // ============================================================================
 
 /// @brief The radix of the decimal pairing code.
-static constexpr uint64_t DECIMAL_BASE = 10;
+static constexpr uint32_t DECIMAL_BASE = 10;
 
-DynamicPairingCodeDigits pairing_code_digits(const std::array<uint8_t, 32>& digest) {
-    // The modulus fits in uint64_t: 10^6 = 1_000_000 < 2^20.
+/// @brief 10^DYNAMIC_PAIRING_CODE_DIGITS, the modulus the digest is reduced by.
+static constexpr uint64_t DECIMAL_CODE_MODULUS_WIDE = [] {
     uint64_t modulus = 1;
     for (int i = 0; i < DYNAMIC_PAIRING_CODE_DIGITS; ++i) {
         modulus *= DECIMAL_BASE;
     }
+    return modulus;
+}();
 
-    // Reduce the big-endian 256-bit digest modulo 10^6 by Horner's method. acc stays below
-    // modulus after every step, so the intermediate stays below modulus * 256 and well inside
-    // uint64_t; no 128-bit arithmetic is needed (Xtensa and other 32-bit targets have no
-    // __int128).
-    uint64_t acc = 0;
+// Horner's step below forms acc * 256 + byte with acc < modulus, at most 256 * modulus - 1, which
+// must stay inside uint32_t.
+static_assert(DECIMAL_CODE_MODULUS_WIDE * 256 - 1 <= UINT32_MAX,
+              "the code length must keep the Horner reduction inside 32 bits");
+static constexpr auto DECIMAL_CODE_MODULUS = static_cast<uint32_t>(DECIMAL_CODE_MODULUS_WIDE);
+
+DynamicPairingCodeDigits pairing_code_digits(const std::array<uint8_t, 32>& digest) {
+    // Reduce the big-endian 256-bit digest modulo 10^6 by Horner's method. acc stays below the
+    // modulus after every step, so no 64-bit or 128-bit arithmetic is needed.
+    uint32_t acc = 0;
     for (size_t i = 0; i < SHA256_DIGEST_SIZE; ++i) {
-        acc = (acc * 256 + digest[i]) % modulus;
+        acc = (acc * 256 + digest[i]) % DECIMAL_CODE_MODULUS;
     }
 
     std::array<char, DYNAMIC_PAIRING_CODE_DIGITS> chars{};
