@@ -80,5 +80,26 @@ TEST(EnumSet, ASixteenWideSetHoldsThroughTheSixteenthEnumerator) {
     });
 }
 
+// erase() removes the member it names and leaves the others; a member the set does not hold
+// changes nothing.
+TEST(EnumSet, EraseRemovesOnlyTheNamedMember) {
+    struct Row {
+        const char* what;
+        Bit erased;
+        std::vector<Bit> visited;
+    };
+    const Row rows[] = {
+        {"Control: a member the set does not hold", Bit::B4, {Bit::B0, Bit::B3, Bit::B7}},
+        {"a member the set holds", Bit::B3, {Bit::B0, Bit::B7}},
+    };
+    for (const Row& row : rows) {
+        EnumSet<Bit> set{Bit::B0, Bit::B3, Bit::B7};
+        set.erase(row.erased);
+        std::vector<Bit> seen;
+        set.for_each([&seen](Bit member) { seen.push_back(member); });
+        EXPECT_EQ(seen, row.visited) << row.what;
+    }
+}
+
 }  // namespace
 }  // namespace sendspin

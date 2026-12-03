@@ -652,9 +652,11 @@ TEST(EncryptedLifecycle, PairingPskFlowPersistsAndPairsTheSession) {
     };
     SendspinClient client(config);
     client.set_listener(&listener);
+    PlayerRole& player = client.add_player(make_pcm_player_config());
     client.set_network_provider(&network);
     client.set_persistence_provider(&persistence);
     ASSERT_TRUE(client.start());
+    player.set_output_delay_adjustable(true);
 
     // Initial handshake uses the accepted Pairing PSK directly (matching PskCategory::PAIRING),
     // not the Sentinel PSK: the Pairing PSK Flow's initial handshake IS the Pairing PSK (the
@@ -727,6 +729,13 @@ TEST(EncryptedLifecycle, PairingPskFlowPersistsAndPairsTheSession) {
     ASSERT_TRUE(learned_psk.has_value() && learned_psk_id.has_value());
     EXPECT_FALSE(client.is_paired()) << "the session on the Pairing PSK read as paired";
     ASSERT_TRUE(server.trigger_rehandshake(learned_psk_id.value(), learned_psk.value()));
+
+    // The stored record changes nothing a pairing-only session is sent, though the client's player
+    // offers set_output_delay. The rekey's activate is the barrier: the server sends it on the
+    // client's message 2, which follows anything sent before it.
+    pump_until(client, [&] { return server.activate_count() >= 2; });
+    EXPECT_EQ(server.client_states_at_last_activate(), 0)
+        << "storing the record sent client/state to a session with no active player";
 
     // The connection must resume operational under the new, paired session. Waited for with no
     // timeout: is_connected() still reads true from before the re-handshake until a tick refreshes
@@ -3875,14 +3884,19 @@ TEST(EncryptedLifecycle, UnpairOnAnUnpairedSessionChangesNothing) {
 
 namespace {
 
-// Whether the last client/state the fake server received lists 'set_output_delay'.
+// Whether the last client/state the fake server received lists 'set_output_delay'. Fails the
+// calling test when that state carries no player object.
 bool last_state_offers_output_delay(const FakeEncryptedServer& server) {
     JsonDocument doc;
     if (!parse_last_client_state(server, doc)) {
         return false;
     }
-    for (JsonVariantConst command :
-         doc["payload"]["player"]["supported_commands"].as<JsonArrayConst>()) {
+    JsonVariantConst commands = doc["payload"]["player"]["supported_commands"];
+    if (!commands.is<JsonArrayConst>()) {
+        ADD_FAILURE() << "the last client/state carries no player object";
+        return false;
+    }
+    for (JsonVariantConst command : commands.as<JsonArrayConst>()) {
         if (command == "set_output_delay") {
             return true;
         }
@@ -3992,6 +4006,15 @@ TEST(EncryptedLifecycle, PairingWithdrawsSetOutputDelayUntilTheSessionIsPaired) 
     ASSERT_TRUE(
         server.trigger_rehandshake(server.learned_psk_id().value(), server.learned_psk().value()));
     pump_until(client, [&] { return client.is_paired() && last_state_offers_output_delay(server); });
+
+    // The paired session takes the command. The volume command is the barrier.
+    ASSERT_TRUE(server.send_app_json(
+        R"({"type":"server/command","payload":{"player":{"command":"set_output_delay",)"
+        R"("output_delay_ms":300}}})"));
+    ASSERT_TRUE(server.send_app_json(
+        R"({"type":"server/command","payload":{"player":{"command":"volume","volume":55}}})"));
+    pump_until(client, [&] { return player.get_volume() == 55; });
+    EXPECT_EQ(player.get_output_delay_ms(), 300);
 
     client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
     pump_for(client, 100);

@@ -946,8 +946,8 @@ private:
     /// withholds the paired-only commands (withhold_paired_only_commands()). Protocol task only.
     bool withholds_paired_only_commands(const SendspinConnection& conn) const;
 
-    /// @brief Resends client/state to every unpaired admitted connection when whether the client
-    /// holds a pairing record changed. Protocol task only.
+    /// @brief Resends client/state to the unpaired connection that owns an active player when
+    /// whether the client holds a pairing record changed. Protocol task only.
     /// @param had_records Whether the record store held a record before the change.
     void note_records_changed(bool had_records);
 

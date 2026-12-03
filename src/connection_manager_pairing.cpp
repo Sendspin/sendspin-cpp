@@ -976,8 +976,10 @@ void ConnectionManager::handle_server_unpair(SendspinConnection* conn) {
     // because a re-handshake on the revoked psk_id resolves against the store and must miss it
     // from this instant: deferring it would leave the credential usable until the flush. The slot
     // write is left to SendspinClient::flush_pending_persistence() on the main loop.
+    const bool had_records = this->client_->record_store_->has_records();
     if (this->client_->record_store_->note_record_removed(psk_id.view())) {
         this->client_->request_persist();
+        this->client_->note_records_changed(had_records);
     }
 
     // Any OTHER session running on the same record is no longer trusted either; see

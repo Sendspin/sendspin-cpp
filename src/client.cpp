@@ -1618,13 +1618,12 @@ void SendspinClient::note_records_changed(bool had_records) {
     if (this->record_store_->has_records() == had_records) {
         return;
     }
-    // roles/player/v1.md "Output delay": the commands an unpaired session lists follow whether the
-    // client holds a pairing record. A paired session's state does not change.
-    this->connection_manager_->for_each_admitted([this](AdmittedEntry& entry) {
-        if (entry.conn->get_psk_category() != PskCategory::LONG_TERM) {
-            this->publish_client_state(entry.conn.get());
-        }
-    });
+    // roles/player/v1.md "Output delay": only the player object an unpaired session is sent
+    // changes, so a paired session or one without an active player is left alone.
+    SendspinConnection* holder = this->connection_manager_->role_owner(SendspinRole::PLAYER);
+    if (holder != nullptr && holder->get_psk_category() != PskCategory::LONG_TERM) {
+        this->publish_client_state(holder);
+    }
 }
 
 void SendspinClient::merge_group_update(const GroupUpdatePayload& delta) {
