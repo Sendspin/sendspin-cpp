@@ -816,7 +816,7 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // The library silences the audio; the UI hides metadata and artwork (pairing.md
+        // The library silences the audio; the UI shows only the pairing state (pairing.md
         // "Pairing Window", out-channel hold).
         void on_hold_output() override {
             std::lock_guard<std::mutex> lock(state.mutex);
@@ -1067,6 +1067,10 @@ int main(int argc, char* argv[]) {
     std::thread client_thread([&] {
         int tick = 0;
         int vis_refresh_counter = 0;
+        // The pairing fields change in listener callbacks between polls, so they are compared with
+        // what the last redraw check saw rather than with a snapshot taken at the poll.
+        std::string seen_pairing_status;
+        bool seen_output_held = false;
         while (running.load()) {
             // The key handler runs on the FTXUI thread and cannot call the main-loop-only
             // PlayerRole setters itself, so it queues them here instead.
@@ -1193,7 +1197,11 @@ int main(int argc, char* argv[]) {
                                    state.player_volume != prev_player_vol ||
                                    state.group_muted != prev_group_muted ||
                                    state.player_muted != prev_player_muted ||
-                                   state.group_name != prev_group_name);
+                                   state.group_name != prev_group_name ||
+                                   state.pairing_status != seen_pairing_status ||
+                                   state.output_held != seen_output_held);
+                        seen_pairing_status = state.pairing_status;
+                        seen_output_held = state.output_held;
                     }
                     if (changed) {
                         screen.PostEvent(ftxui::Event::Custom);

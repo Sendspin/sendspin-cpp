@@ -786,8 +786,8 @@ struct MyClientListener : SendspinClientListener {
     }
 
     // Dynamic pairing code: suspend everything a server drives (artwork, metadata, color,
-    // lights) while the operator pairs, showing only pairing state; the library already
-    // silences the player and drops visualizer frames.
+    // lights) while the operator pairs, showing only pairing state; the library silences the
+    // audio it writes from now on and drops visualizer frames.
     void on_hold_output() override {
         show_pairing_state_only();
     }
@@ -1019,7 +1019,9 @@ so a server cannot have the device show or speak a forged code. `on_hold_output`
 `on_release_output` bracket the hold, and `is_output_held()` reads it from any thread. While held,
 the library writes the player's audio as silence of the same length, so playback resumes in sync,
 and drops visualizer frames; the application stops presenting artwork, metadata, color and any other
-output a server drives, and shows only pairing state. A server's pairing activation alone never
+output a server drives, and shows only pairing state. An output that buffers audio past
+`on_audio_output()` discards that audio on `on_hold_output`, reporting the discarded frames as played
+(see [PlayerRoleListener](#playerrolelistener-required-if-using-player-role)). A server's pairing activation alone never
 holds output: the attempt it starts waits for the gesture first.
 
 #### The locations hint

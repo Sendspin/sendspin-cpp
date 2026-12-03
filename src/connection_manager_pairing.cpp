@@ -171,11 +171,12 @@ static std::span<const uint8_t> pake_ad(const char (&text)[N]) {
 
 /// @brief Whether `conn` runs a gesture-gated attempt past its gesture wait and short of its
 /// success: AWAIT_PAIRING_WINDOW has not started, a Pairing PSK attempt never leaves IDLE, and an
-/// attempt whose server/pair-finalize was acked has succeeded.
+/// attempt whose server/pair-finalize was acked has succeeded. Read from the session, not
+/// is_pairing_in_progress(): an in-band re-handshake clears that flag while the attempt and its
+/// code stand until the next server/activate clears the session.
 static bool runs_gated_attempt(SendspinConnection& conn) {
     const auto step = conn.pairing_session().step;
-    return conn.is_pairing_in_progress() && !conn.is_pairing_finalized() &&
-           step != SendspinConnection::PairingStep::IDLE &&
+    return !conn.is_pairing_finalized() && step != SendspinConnection::PairingStep::IDLE &&
            step != SendspinConnection::PairingStep::AWAIT_PAIRING_WINDOW;
 }
 

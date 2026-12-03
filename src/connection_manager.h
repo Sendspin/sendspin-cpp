@@ -210,8 +210,8 @@ struct PublishedServer {
 /// clears that state before it gets a chance to dismiss the prompt. Capture the flags first,
 /// then dismiss (SendspinClient::note_pairing_ui_dismissals()).
 struct PairingUiSnapshot {
-    bool code_was_emitted;
-    bool window_was_shown;
+    bool code_was_emitted{false};
+    bool window_was_shown{false};
     /// Set by the shutdown pass alone: the output hold it ended, released after the dismissals.
     bool output_was_held{false};
 };
@@ -460,9 +460,10 @@ public:
     SendspinConnection* role_send_target(SendspinRole role) const;
 
     /// @brief Opens a fresh pairing window (SendspinClient::confirm_pairing_window(), the operator
-    /// gesture), replacing any open one with new counts. If an attempt is already waiting in
-    /// AWAIT_PAIRING_WINDOW, the window admits it immediately; otherwise it stands open for
-    /// WINDOW_LIFETIME_US (5 minutes) awaiting a pairing activate.
+    /// gesture), replacing any open one with new counts. If a gated attempt is already under way,
+    /// the window binds to it; else if one is waiting in AWAIT_PAIRING_WINDOW, the window admits it
+    /// immediately; otherwise it stands open for WINDOW_LIFETIME_US (5 minutes) awaiting a
+    /// pairing activate.
     void open_pairing_window();
 
     /// @brief Closes the pairing window (SendspinClient::cancel_pairing_window()).
@@ -529,9 +530,9 @@ public:
 
     /// @brief The lifecycle scans, in order: the hello sends, admission of nursery connections
     /// that became operational, the nursery establish reap, the admitted connections' liveness,
-    /// re-prove and pairing-attempt watchdogs, the pairing window's lifetime, the reap of
-    /// released outbound connections, the platform server's upgrade reap, and the WebSocket
-    /// server start
+    /// re-prove and pairing-attempt watchdogs, the pairing window's lifetime, then the out-channel
+    /// hold (refresh_output_hold()), the reap of released outbound connections, the platform
+    /// server's upgrade reap, and the WebSocket server start
     /// @param now_us platform_time_us() at the start of the tick.
     /// @return Milliseconds until the earliest of those timers, or ProtocolTask::NO_DEADLINE.
     uint32_t tick(int64_t now_us);

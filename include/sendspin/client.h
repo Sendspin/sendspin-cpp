@@ -356,10 +356,10 @@ public:
     /// joins the role threads, resets every role, and delivers the roles' clear callbacks
     /// (on_stream_end(), on_image_clear(), on_metadata_clear(), ...) before returning. A pairing
     /// prompt still showing is dismissed the same way (on_clear_pairing_code() /
-    /// on_close_pairing_window()), and every provider write still owed is performed before
-    /// returning. No-op when stopped. Calling start() afterwards restarts on the same identity and
-    /// record store, unless the persistence provider changed in between. Start/stop cycles may be
-    /// repeated indefinitely.
+    /// on_close_pairing_window()), then a held output is released (on_release_output()), and
+    /// every provider write still owed is performed before returning. No-op when stopped. Calling
+    /// start() afterwards restarts on the same identity and record store, unless the persistence
+    /// provider changed in between. Start/stop cycles may be repeated indefinitely.
     ///
     /// Blocking is bounded by the transports' own send and close, and any listener callback
     /// already running on a role thread, which the join cannot interrupt. An outbound

@@ -248,16 +248,6 @@ static Element render_now_playing(const TuiSnapshot& snap) {
         })) | color(Color::Blue);
     }
 
-    // The pairing out-channel hold: server-driven output gives way to the pairing state
-    if (snap.output_held) {
-        return window(text(" Now Playing ") | bold, vbox({
-            text("  Paused for pairing") | bold | color(Color::Yellow),
-            text("  " + snap.pairing_status) | color(Color::White),
-            text("  Press c to cancel the pairing window") | color(Color::White) | dim,
-            make_shortcuts(),
-        })) | color(Color::Blue);
-    }
-
     // Connected but stopped with no metadata: show playback guidance
     if (snap.playback_state == SendspinPlaybackState::STOPPED && snap.title.empty()) {
         return window(text(" Now Playing ") | bold, vbox({
@@ -719,7 +709,7 @@ static Element render_server_selector(const TuiSnapshot& snap) {
 
 // Shown while the client has no paired session: the Pairing PSK token an operator pastes into a
 // server that only offers the mandatory pairing_psk method (dynamic_pairing_code needs nothing
-// shown here; the code itself appears in the Server panel's pairing status row instead). Wrapped
+// shown here; the code itself appears on the pairing screen, render_pairing_hold(), instead). Wrapped
 // across the full terminal width since the token (107 chars) does not fit any of the three info
 // panels above.
 static Element render_pairing_token(const TuiSnapshot& snap) {
@@ -748,11 +738,29 @@ static Element render_footer(const TuiSnapshot& snap) {
     });
 }
 
+// The pairing out-channel hold (pairing.md "Pairing Window"): nothing a server drives, only the
+// pairing state.
+static Element render_pairing_hold(const TuiSnapshot& snap) {
+    return vbox({
+        window(text(" Pairing ") | bold, vbox({
+            text("  Paused for pairing") | bold | color(Color::Yellow),
+            text("  " + snap.pairing_status) | color(Color::White),
+            text("  Press c to cancel the pairing window") | color(Color::White) | dim,
+        })) | color(Color::Blue),
+        filler(),
+        render_footer(snap),
+    });
+}
+
 static Element render_tui(TuiState& state) {
     auto snap = take_snapshot(state);
 
     if (snap.server_selector_active) {
         return render_server_selector(snap);
+    }
+
+    if (snap.output_held) {
+        return render_pairing_hold(snap);
     }
 
     if (snap.show_visualizer) {
@@ -781,7 +789,7 @@ static Element render_tui(TuiState& state) {
     };
     // Only once one of the two roles is active: an idle pair of panels would push the rest of
     // the screen down for nothing.
-    if ((!snap.artwork_channels.empty() || snap.color_received) && !snap.output_held) {
+    if (!snap.artwork_channels.empty() || snap.color_received) {
         sections.push_back(render_artwork_and_color(snap));
     }
     // Show the Pairing PSK token only while the client has no paired session: during one, the

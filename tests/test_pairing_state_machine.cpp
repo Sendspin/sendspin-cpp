@@ -2084,36 +2084,61 @@ TEST_F(PairingStateMachineTest, OperatorCancellationClosesAStandingWindow) {
 // ============================================================================
 
 TEST_F(PairingStateMachineTest, OutputHoldFollowsTheWindowAndTheAttemptItGates) {
-    // A server's pairing activate alone holds nothing: its attempt waits for the gesture.
-    FakeConnection* conn =
-        this->inject_current_connection("server-hold", SendspinPairMethod::DYNAMIC_PAIRING_CODE);
-    this->enter_pairing(conn);
-    this->pump();
-    ASSERT_EQ(last_frame_type(conn->sent_text_), "client/pair-pending");
-    EXPECT_FALSE(this->client_->is_output_held());
-    EXPECT_FALSE(this->listener_.fired(PairingEventKind::HOLD_OUTPUT));
+    // How the attempt ends once its window has expired: its own timeout, or the activate after an
+    // in-band re-handshake, which clears the attempt flag but leaves the session and its code.
+    enum class End : uint8_t { ATTEMPT_TIMEOUT, ACTIVATE_AFTER_REHANDSHAKE };
+    for (const End end : {End::ATTEMPT_TIMEOUT, End::ACTIVATE_AFTER_REHANDSHAKE}) {
+        SCOPED_TRACE(end == End::ATTEMPT_TIMEOUT ? "attempt timeout" : "re-handshake, activate");
+        this->init_client(/*pairing_code_emission_supported=*/true);
+        this->listener_.events_.clear();
 
-    // The gesture holds output ahead of the code the attempt it admits emits.
-    this->make_gesture();
-    EXPECT_TRUE(this->client_->is_output_held());
-    CodeEmissionResult display;
-    ASSERT_NO_FATAL_FAILURE(this->drive_to_code_emitted(conn, /*nonce_a_seed=*/12, display));
-    EXPECT_LT(this->listener_.first_index_of(PairingEventKind::HOLD_OUTPUT),
-              this->listener_.first_index_of(PairingEventKind::DISPLAY_CODE));
+        // A server's pairing activate alone holds nothing: its attempt waits for the gesture.
+        FakeConnection* conn = this->inject_current_connection(
+            "server-hold", SendspinPairMethod::DYNAMIC_PAIRING_CODE);
+        this->enter_pairing(conn);
+        this->pump();
+        ASSERT_EQ(last_frame_type(conn->sent_text_), "client/pair-pending");
+        EXPECT_FALSE(this->client_->is_output_held());
+        EXPECT_FALSE(this->listener_.fired(PairingEventKind::HOLD_OUTPUT));
 
-    // The window's lifetime ending does not release the attempt it gated.
-    this->set_window_deadline(platform_time_us() - 1);
-    this->pump();
-    ASSERT_EQ(this->window_deadline(), 0);
-    EXPECT_TRUE(this->client_->is_output_held());
-    EXPECT_FALSE(this->listener_.fired(PairingEventKind::RELEASE_OUTPUT));
+        // The gesture holds output ahead of the code the attempt it admits emits.
+        this->make_gesture();
+        EXPECT_TRUE(this->client_->is_output_held());
+        EXPECT_TRUE(this->listener_.fired(PairingEventKind::HOLD_OUTPUT));
+        CodeEmissionResult display;
+        ASSERT_NO_FATAL_FAILURE(this->drive_to_code_emitted(conn, /*nonce_a_seed=*/12, display));
+        EXPECT_LT(this->listener_.first_index_of(PairingEventKind::HOLD_OUTPUT),
+                  this->listener_.first_index_of(PairingEventKind::DISPLAY_CODE));
 
-    // The attempt ending does, after the code is withdrawn.
-    conn->pairing_session().attempt_deadline_us = platform_time_us() - 1;
-    this->pump();
-    EXPECT_FALSE(this->client_->is_output_held());
-    EXPECT_LT(this->listener_.first_index_of(PairingEventKind::CLEAR_CODE),
-              this->listener_.first_index_of(PairingEventKind::RELEASE_OUTPUT));
+        // The window's lifetime ending does not release the attempt it gated.
+        this->set_window_deadline(platform_time_us() - 1);
+        this->pump();
+        ASSERT_EQ(this->window_deadline(), 0);
+        EXPECT_TRUE(this->client_->is_output_held());
+        EXPECT_FALSE(this->listener_.fired(PairingEventKind::RELEASE_OUTPUT));
+
+        if (end == End::ACTIVATE_AFTER_REHANDSHAKE) {
+            // What SendspinConnection::handle_noise_rehandshake() leaves behind (as in
+            // CancellingActivateDismissesThePromptItLeftShowing).
+            conn->client_hello_sent_ = true;
+            conn->server_hello_received_ = true;
+            this->set_awaiting_activate(conn, true);
+            conn->set_pairing_in_progress(false);
+            this->pump();
+            EXPECT_TRUE(this->client_->is_output_held())
+                << "the attempt and its code stand until the next activate";
+            this->post_activate({}, ActiveRoles{}, std::nullopt);
+        } else {
+            conn->pairing_session().attempt_deadline_us = platform_time_us() - 1;
+        }
+
+        // The attempt ending releases the hold, after the code is withdrawn.
+        this->pump();
+        EXPECT_FALSE(this->client_->is_output_held());
+        ASSERT_TRUE(this->listener_.fired(PairingEventKind::CLEAR_CODE));
+        EXPECT_LT(this->listener_.first_index_of(PairingEventKind::CLEAR_CODE),
+                  this->listener_.first_index_of(PairingEventKind::RELEASE_OUTPUT));
+    }
 }
 
 // A gesture made during an attempt opens a fresh window bound to that attempt, so the attempt's
@@ -2151,6 +2176,7 @@ TEST_F(PairingStateMachineTest, StopWithdrawsTheCodeBeforeReleasingTheHold) {
 
     const int released = this->listener_.first_index_of(PairingEventKind::RELEASE_OUTPUT);
     ASSERT_GE(released, 0);
+    ASSERT_TRUE(this->listener_.fired(PairingEventKind::CLEAR_CODE));
     EXPECT_LT(this->listener_.first_index_of(PairingEventKind::CLEAR_CODE), released);
     EXPECT_FALSE(this->client_->is_output_held());
 }
