@@ -41,7 +41,7 @@ dependencies:
   sendspin/sendspin-cpp: ">=0.1.2"
 ```
 
-Requires ESP-IDF v5.5.2 or later, the first release whose ring buffer reclaims space correctly when items are returned out of order.
+Requires ESP-IDF v5.5.5 or later on the v5.5 line, or v6.0.2 or later.
 
 ## Examples
 
