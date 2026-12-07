@@ -85,8 +85,8 @@ public:
                            uint16_t /*amplitude*/) {}
 
     /// @brief Called with spectrum magnitudes per display bin, low to high frequency: one per
-    /// n_disp_bins of the stream the frame arrived in, valid for the callback
-    /// @param config The spectrum configuration the frame was received under
+    /// requested n_disp_bins, valid for the callback
+    /// @param config The requested spectrum configuration, which the stream serves
     virtual void on_spectrum_bins(int64_t /*client_timestamp*/, std::span<const uint16_t> /*bins*/,
                                   const VisualizerSpectrumConfig& /*config*/) {}
 

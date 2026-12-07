@@ -400,10 +400,11 @@ void VisualizerRole::Impl::handle_stream_start(const VisualizerStreamPayload& st
     const uint8_t spectrum_bit = type_bit(VisualizerDataType::SPECTRUM);
     if ((types_mask & spectrum_bit) != 0) {
         const std::optional<VisualizerSpectrumConfig>& requested = this->config.stream.spectrum;
-        // Fewer bins than requested match: "Servers MAY impose an implementation-defined upper
-        // bound on n_disp_bins". More would also outgrow the bins start() reserved.
+        // The bin count too: roles/visualizer/v1.md "spectrum, message type 19" bounds it at no
+        // less than 256, above any uint8_t request, and a server below the request leaves
+        // spectrum out of `types` instead.
         if (stream.spectrum.has_value() && requested.has_value() &&
-            stream.spectrum->n_disp_bins <= this->configured_spectrum_bins() &&
+            stream.spectrum->n_disp_bins == requested->n_disp_bins &&
             stream.spectrum->scale == requested->scale &&
             stream.spectrum->f_min == requested->f_min &&
             stream.spectrum->f_max == requested->f_max) {
@@ -780,7 +781,7 @@ VisualizerDelivery decode_visualizer_message(uint8_t wire_type, const uint8_t* p
             out.amplitude = read_be16(payload + 2);
             break;
         case SENDSPIN_BINARY_VISUALIZER_SPECTRUM: {
-            // handle_binary() cut the payload to the frame's own n_disp_bins.
+            // handle_binary() cut the payload to the requested n_disp_bins.
             const size_t bins = payload_len / sizeof(uint16_t);
             spectrum_out.resize(bins);
             for (size_t b = 0; b < bins; ++b) {
@@ -848,7 +849,7 @@ void VisualizerRole::Impl::drain_thread_func(VisualizerRole::Impl* self) {
     const int32_t offset_ms = self->config.display_offset_ms;
 
     // Resized within the capacity start() reserved: handle_stream_start() admits spectrum only
-    // within it, and handle_binary() cuts each frame to the admitted count.
+    // with the requested count, and handle_binary() cuts each frame to it.
     std::vector<uint16_t>& spectrum_bins = self->drain_task->spectrum_bins;
 
     // Returns the ring item exactly once: a skip leaves it to the destructor, and delivery
@@ -868,9 +869,9 @@ void VisualizerRole::Impl::drain_thread_func(VisualizerRole::Impl* self) {
         }
     };
 
-    // The frames' spectrum configuration: the requested one, which a stream's spectrum matches
-    // but for the bin count each frame carries (handle_stream_start()).
-    VisualizerSpectrumConfig spectrum_config =
+    // The frames' spectrum configuration: the requested one, which an admitted stream's spectrum
+    // matches (handle_stream_start()).
+    const VisualizerSpectrumConfig spectrum_config =
         self->config.stream.spectrum.value_or(VisualizerSpectrumConfig{});
 
     // Reports the latest boundary this thread has seen to the main loop, which holds a
@@ -980,7 +981,6 @@ void VisualizerRole::Impl::drain_thread_func(VisualizerRole::Impl* self) {
                 self->listener->on_f_peak(client_ts, out.frequency_hz, out.amplitude);
                 break;
             case VisualizerDelivery::Kind::SPECTRUM:
-                spectrum_config.n_disp_bins = static_cast<uint8_t>(spectrum_bins.size());
                 self->listener->on_spectrum_bins(
                     client_ts, std::span<const uint16_t>(spectrum_bins), spectrum_config);
                 break;

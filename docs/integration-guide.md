@@ -444,8 +444,8 @@ struct MyVisualizerListener : VisualizerRoleListener {
         update_peak_display(frequency_hz, amplitude);
     }
 
-    // One bin per n_disp_bins of the stream the frame arrived in, valid for the callback;
-    // config is the spectrum configuration it was received under.
+    // One bin per requested n_disp_bins, valid for the callback; config is the requested
+    // spectrum configuration, which the stream serves.
     void on_spectrum_bins(int64_t client_timestamp, std::span<const uint16_t> bins,
                           const VisualizerSpectrumConfig& config) override {
         update_spectrum_bars(bins);
@@ -478,7 +478,7 @@ The data callbacks run on the visualizer's drain thread and the stream callbacks
 
 A frame waits for its notice no longer than its lag bound: one still waiting 20 ms past its delivery time is dropped like any late frame, so a main loop that lags behind a stream's frames loses those that follow a stream event. The end and the clear wait for a data callback in progress, so a callback that blocks delays them. A stream event the library drops for want of room, logged as an error, never fires, and the frames waiting for it are delivered unordered against it.
 
-`VisualizerStream` reports the stream as admitted: the data types the client will receive (those it requested), whether beat frames mark downbeats (only with `beat`), and `rate_max`. The frames carry the rest. A spectrum frame carries the stream's `n_disp_bins`, which may be lower than requested and may change in an update: size a display from each `bins.size()`, which `config.n_disp_bins` repeats beside the requested `scale`, `f_min` and `f_max`, the only ones a stream may serve. `downbeat` is false unless the stream tracks downbeats.
+`VisualizerStream` reports the stream as admitted: the data types the client will receive (those it requested), whether beat frames mark downbeats (only with `beat`), and `rate_max`. The frames carry the rest. A spectrum frame carries the requested `n_disp_bins` bins, under the requested `scale`, `f_min` and `f_max`, all four of which `config` repeats; a stream that serves any other spectrum configuration delivers no spectrum frames. `downbeat` is false unless the stream tracks downbeats.
 
 ### ColorRoleListener
 
@@ -1570,7 +1570,7 @@ Configuration passed to `client.add_visualizer()`.
 
 | Field | Type | Description |
 |---|---|---|
-| `n_disp_bins` | `uint8_t` | Number of frequency bins to receive, at least 1; `start()` reserves this many for `on_spectrum_bins()`. A stream may serve fewer; one that serves more, or another `scale` or frequency range, drops its spectrum frames |
+| `n_disp_bins` | `uint8_t` | Number of frequency bins to receive, at least 1; `start()` reserves this many for `on_spectrum_bins()`. A stream that serves another bin count, `scale` or frequency range drops its spectrum frames |
 | `scale` | `VisualizerSpectrumScale` | Frequency scale (`MEL`, `LOG`, or `LIN`) |
 | `f_min` | `uint16_t` | Minimum frequency in Hz, below `f_max` |
 | `f_max` | `uint16_t` | Maximum frequency in Hz |

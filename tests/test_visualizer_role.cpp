@@ -588,7 +588,7 @@ TEST(VisualizerStreamEvents, AHeldEventATeardownOvertookFiresNothing) {
 // subset of the requested ones. Each start reports the stream it admitted, whether it starts the
 // stream or updates it: the types kept, tracks_downbeats with beat, and rate_max, and a later
 // stream replaces every field. OnlyRequestedTypesAndAMatchingSpectrumAreAdmitted covers the served
-// bin count.
+// spectrum.
 TEST(VisualizerStreamEvents, EachStartReportsTheStreamItAdmitted) {
     const VisualizerSpectrumConfig requested{
         .n_disp_bins = 16, .scale = VisualizerSpectrumScale::LOG, .f_min = 30, .f_max = 12000};
@@ -600,13 +600,11 @@ TEST(VisualizerStreamEvents, EachStartReportsTheStreamItAdmitted) {
     StreamEventLog listener;
     impl->listener = &listener;
 
-    VisualizerSpectrumConfig served = requested;
-    served.n_disp_bins = 12;
     impl->handle_stream_start({.types = {VisualizerDataType::PEAK, VisualizerDataType::SPECTRUM,
                                          VisualizerDataType::BEAT},
                                .rate_max = 24,
                                .tracks_downbeats = true,
-                               .spectrum = served});
+                               .spectrum = requested});
     dispatch_stream_events(*impl);
     VisualizerStream expected;
     expected.beat = true;
@@ -880,14 +878,11 @@ TEST(VisualizerHandshake, ARunOfSupersededStartsPastHalfTheOrdinalsRangeKeepsAFr
 
 // roles/visualizer/v1.md "Server -> Client: stream/start": `types` "MUST be a subset of the types
 // the client requested", and the spectrum object "MUST match the client's current requested
-// configuration", though "Servers MAY impose an implementation-defined upper bound on
-// n_disp_bins". A served type outside the request is neither admitted nor reported to the main
-// loop, nor is spectrum served with no object, more bins, or another scale or range, while the
-// rest of the stream is. No wire input reaches the missing object:
+// configuration". A served type outside the request is neither admitted nor reported to the main
+// loop, nor is spectrum served with no object, another bin count, or another scale or range, while
+// the rest of the stream is. No wire input reaches the missing object:
 // process_stream_start_message() rejects a stream/start whose visualizer object advertises
-// spectrum with no valid spectrum config. That the served bin count governs the delivered frame
-// is asserted where a consumer sees it, in
-// ClientLifecycle.TheServedSpectrumBinCountGovernsTheDeliveredFrame.
+// spectrum with no valid spectrum config.
 TEST(VisualizerSpectrumWiring, OnlyRequestedTypesAndAMatchingSpectrumAreAdmitted) {
     const VisualizerSpectrumConfig four_bins{
         .n_disp_bins = 4, .scale = VisualizerSpectrumScale::MEL, .f_min = 40, .f_max = 16000};
@@ -911,8 +906,8 @@ TEST(VisualizerSpectrumWiring, OnlyRequestedTypesAndAMatchingSpectrumAreAdmitted
     const std::vector<Row> rows = {
         {"Control: spectrum matching the request is admitted", spectrum_and_loudness, four_bins,
          VisualizerDataType::SPECTRUM, true, 4},
-        {"Control: spectrum under the requested bin count is admitted", spectrum_and_loudness,
-         with([](auto& s) { s.n_disp_bins = 3; }), VisualizerDataType::SPECTRUM, true, 3},
+        {"spectrum serving fewer bins than requested is dropped", spectrum_and_loudness,
+         with([](auto& s) { s.n_disp_bins = 3; }), VisualizerDataType::SPECTRUM, false, 0},
         {"spectrum with no spectrum object is dropped", spectrum_and_loudness, std::nullopt,
          VisualizerDataType::SPECTRUM, false, 0},
         {"spectrum serving more bins than requested is dropped", spectrum_and_loudness,
@@ -1130,60 +1125,6 @@ TEST(VisualizerBoundary, ABoundaryReturnsTheFramesListedBeforeIt) {
         EXPECT_EQ(ring.quota(InboundHolder::VISUALIZER).outstanding(), 0U)
             << "a stale frame kept its charge";
     }
-}
-
-// roles/visualizer/v1.md "Server -> Client: stream/start visualizer object": "Servers MAY impose
-// an implementation-defined upper bound on n_disp_bins", so a stream/start updating the running
-// stream can change the bin count, and the frames buffered before it keep theirs. Each frame is
-// judged against the count negotiated when it arrives (a frame short of it is dropped then) and
-// decoded, out of the bins start() reserves for the requested count, with the count it arrived
-// under.
-TEST(VisualizerStreamUpdate, EachFrameKeepsTheBinCountOfTheStreamItArrivedIn) {
-    const VisualizerSpectrumConfig four_bins{
-        .n_disp_bins = 4, .scale = VisualizerSpectrumScale::MEL, .f_min = 40, .f_max = 16000};
-    auto impl = make_impl();
-    impl->config.stream.types = {VisualizerDataType::SPECTRUM};
-    impl->config.stream.spectrum = four_bins;
-    impl->stream_active = false;
-    const auto start_with_bins = [&impl, &four_bins](uint8_t bins) {
-        VisualizerStreamPayload stream;
-        stream.types = {VisualizerDataType::SPECTRUM};
-        stream.spectrum = four_bins;
-        stream.spectrum->n_disp_bins = bins;
-        impl->handle_stream_start(stream);
-    };
-    // A spectrum frame of `bins` bins, the first holding `first`.
-    const auto spectrum = [](uint16_t first, size_t bins) {
-        std::vector<uint8_t> data;
-        put_be64(data, 1);
-        put_be16(data, first);
-        for (size_t b = 1; b < bins; ++b) {
-            put_be16(data, 0);
-        }
-        return data;
-    };
-
-    start_with_bins(4);
-    hand(*impl, SENDSPIN_BINARY_VISUALIZER_SPECTRUM, spectrum(1, 4));  // Control: four of four
-    hand(*impl, SENDSPIN_BINARY_VISUALIZER_SPECTRUM, spectrum(2, 2));  // Short of four
-    start_with_bins(2);
-    hand(*impl, SENDSPIN_BINARY_VISUALIZER_SPECTRUM, spectrum(3, 2));  // Control: two of two
-    hand(*impl, SENDSPIN_BINARY_VISUALIZER_SPECTRUM, spectrum(4, 1));  // Short of two
-
-    std::vector<uint16_t> bins;
-    bins.reserve(four_bins.n_disp_bins);
-    std::vector<std::pair<uint16_t, size_t>> delivered;  // Each frame's first bin and bin count
-    void* item = nullptr;
-    while ((item = impl->drain_task->inbound.take(0, impl->cleanup_generation)) != nullptr) {
-        EXPECT_FALSE(impl->is_stale(item));
-        const InboundItemHeader* header = inbound_item_header(item);
-        const VisualizerDelivery out = decode_visualizer_message(
-            header->type, inbound_item_data(item), header->data_len, bins);
-        EXPECT_EQ(out.kind, VisualizerDelivery::Kind::SPECTRUM);
-        delivered.emplace_back(bins.empty() ? 0 : bins[0], bins.size());
-        impl->drain_task->inbound.ring()->return_item(item);
-    }
-    EXPECT_EQ(delivered, (std::vector<std::pair<uint16_t, size_t>>{{1, 4}, {3, 2}}));
 }
 
 // A teardown (a dropped connection, a removed role, stop()) moves the role's generation on, and

@@ -921,7 +921,7 @@ int main(int argc, char* argv[]) {
             state.vis_peak_freq = frequency_hz;
         }
 
-        // Each frame carries its stream's bin count; the render loop sizes the display to it.
+        // Each frame carries the requested bin count; the render loop sizes the display to it.
         void on_spectrum_bins(int64_t /*client_timestamp*/, std::span<const uint16_t> bins,
                               const VisualizerSpectrumConfig& /*config*/) override {
             std::lock_guard<std::mutex> lock(state.mutex);

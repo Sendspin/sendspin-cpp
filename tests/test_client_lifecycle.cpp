@@ -792,7 +792,6 @@ public:
             this->config_ = config;
             if (!bins.empty()) {
                 this->first_bins_.push_back(bins[0]);
-                this->bin_counts_.push_back(bins.size());
             }
             this->client_timestamp_ = client_timestamp;
             this->delivered_at_ = platform_time_us();
@@ -818,15 +817,6 @@ public:
             std::count(this->first_bins_.begin(), this->first_bins_.end(), bin));
     }
 
-    /// The bin count of the first delivered frame whose first bin is `bin`, 0 if none was.
-    size_t bin_count(uint16_t bin) const {
-        std::lock_guard<std::mutex> lock(this->mutex_);
-        const auto it = std::find(this->first_bins_.begin(), this->first_bins_.end(), bin);
-        return it == this->first_bins_.end()
-                   ? 0
-                   : this->bin_counts_[static_cast<size_t>(it - this->first_bins_.begin())];
-    }
-
     /// How long before its client_timestamp the last frame was delivered (negative: after).
     int64_t last_lead_us() const {
         std::lock_guard<std::mutex> lock(this->mutex_);
@@ -839,7 +829,6 @@ private:
     mutable std::mutex mutex_;
     std::vector<uint16_t> bins_;
     std::vector<uint16_t> first_bins_;
-    std::vector<size_t> bin_counts_;  ///< Each delivered frame's bin count, beside first_bins_
     VisualizerSpectrumConfig config_{};
     int64_t client_timestamp_{0};
     int64_t delivered_at_{0};
@@ -856,13 +845,10 @@ VisualizerRoleConfig make_spectrum_visualizer_config() {
     return visualizer;
 }
 
-/// A visualizer stream/start serving `served_bins` spectrum bins.
-std::string stream_start_spectrum_json(unsigned served_bins) {
-    return R"({"type":"stream/start","payload":{"visualizer":{"types":["spectrum"],)"
-           R"("rate_max":30,"spectrum":{"n_disp_bins":)" +
-           std::to_string(served_bins) +
-           R"(,"scale":"mel","f_min":40,"f_max":16000}}}})";
-}
+/// A visualizer stream/start serving the spectrum make_spectrum_visualizer_config() requests.
+constexpr const char* STREAM_START_SPECTRUM_JSON =
+    R"({"type":"stream/start","payload":{"visualizer":{"types":["spectrum"],)"
+    R"("rate_max":30,"spectrum":{"n_disp_bins":4,"scale":"mel","f_min":40,"f_max":16000}}}})";
 
 // Pumps until pred() holds, sending one four-bin spectrum frame per iteration stamped
 // VISUALIZER_LEAD_US ahead, as send_loudness_until() does with loudness frames.
@@ -880,13 +866,9 @@ void send_spectrum_until(SendspinClient& client, FakeEncryptedServer& server,
     });
 }
 
-// roles/visualizer/v1.md "Server -> Client: stream/start": the served spectrum object, not the
-// requested one, governs how many bins each frame carries, up to the requested count (a served
-// count above it drops the spectrum frames). The negotiated count is what the drain thread
-// decodes with, so it is pinned where a consumer sees it: a stream that serves two bins to a
-// client that asked for four hands on_spectrum_bins() the first two of each wire frame, with the
-// requested configuration but for that bin count.
-TEST(ClientLifecycle, TheServedSpectrumBinCountGovernsTheDeliveredFrame) {
+// roles/visualizer/v1.md "Server -> Client: stream/start": an admitted stream serves the requested
+// spectrum, so on_spectrum_bins() hands over each frame's bins with the requested configuration.
+TEST(ClientLifecycle, ADeliveredSpectrumFrameCarriesTheRequestedConfiguration) {
     RecordingSpectrumListener listener;
     auto config = make_config(VISUALIZER_SPECTRUM_TEST_PORT);
     config.time_burst_interval_ms = 100;  // Sync promptly: the drain thread needs client time
@@ -901,12 +883,12 @@ TEST(ClientLifecycle, TheServedSpectrumBinCountGovernsTheDeliveredFrame) {
     ASSERT_TRUE(bundle.start());
     auto server = connect_paired_server(bundle.peer, VISUALIZER_SPECTRUM_TEST_PORT, options);
     pump_until_synced(client);
-    ASSERT_TRUE(server->send_app_json(stream_start_spectrum_json(2)));
+    ASSERT_TRUE(server->send_app_json(STREAM_START_SPECTRUM_JSON));
 
     send_spectrum_until(client, *server, [&] { return listener.frames.load() >= 1; });
-    EXPECT_EQ(listener.last_bins(), (std::vector<uint16_t>{10, 20}));
+    EXPECT_EQ(listener.last_bins(), (std::vector<uint16_t>{10, 20, 30, 40}));
     const VisualizerSpectrumConfig spectrum = listener.last_config();
-    EXPECT_EQ(spectrum.n_disp_bins, 2);
+    EXPECT_EQ(spectrum.n_disp_bins, 4);
     EXPECT_EQ(spectrum.scale, VisualizerSpectrumScale::MEL);
     EXPECT_EQ(spectrum.f_min, 40);
     EXPECT_EQ(spectrum.f_max, 16000);
@@ -936,7 +918,7 @@ protected:
         ASSERT_TRUE(this->bundle->start());
         this->server = connect_paired_server(this->bundle->peer, port, options);
         pump_until_synced(this->client());
-        ASSERT_TRUE(this->server->send_app_json(stream_start_spectrum_json(4)));
+        ASSERT_TRUE(this->server->send_app_json(STREAM_START_SPECTRUM_JSON));
         send_spectrum_until(this->client(), *this->server,
                             [&] { return this->listener.frames.load() >= 1; });
         // Let the warm-up frames still queued behind the first one deliver, so a test's frames
@@ -1034,12 +1016,10 @@ TEST_F(VisualizerDelivery, DisplayOffsetShiftsDeliveryFromTheDisplayTime) {
 
 // roles/visualizer/v1.md "Server -> Client: stream/start visualizer object": a stream/start that
 // updates the running stream keeps the buffered frames, the one the drain thread holds for its
-// display time and those listed behind it, and each is delivered with the bin count it arrived
-// under; the update here lowers the count from four to two. Control: a stream/end and a new
-// stream/start in its place return them undelivered (stamped an hour ahead, a frame left waiting
-// hangs the pump). The updated frames are stamped HELD_LEAD_US ahead, so they wait for the
-// update; each wait also ends at their display time, so a host too slow to send the update
-// before then only weakens the run.
+// display time and those listed behind it. Control: a stream/end and a new stream/start in its
+// place return them undelivered (stamped an hour ahead, a frame left waiting hangs the pump). The
+// updated frames are stamped HELD_LEAD_US ahead, so they wait for the update; each wait also ends
+// at their display time, so a host too slow to send the update before then only weakens the run.
 TEST_F(VisualizerDelivery, AnUpdatingStreamStartKeepsTheHeldAndListedFrames) {
     constexpr int64_t HELD_LEAD_US = 1000 * 1000;
     constexpr int64_t FAR_LEAD_US = 3600LL * 1000 * 1000;
@@ -1061,7 +1041,7 @@ TEST_F(VisualizerDelivery, AnUpdatingStreamStartKeepsTheHeldAndListedFrames) {
     };
 
     hold_two(platform_time_us() + HELD_LEAD_US, 1);
-    ASSERT_TRUE(this->server->send_app_json(stream_start_spectrum_json(2)));
+    ASSERT_TRUE(this->server->send_app_json(STREAM_START_SPECTRUM_JSON));
     pump_until(this->client(), [&] {
         if (this->listener.delivered(3) > 0) {
             return true;
@@ -1072,14 +1052,11 @@ TEST_F(VisualizerDelivery, AnUpdatingStreamStartKeepsTheHeldAndListedFrames) {
     });
     EXPECT_EQ(this->listener.delivered(1), 1U) << "the held frame was not delivered";
     EXPECT_EQ(this->listener.delivered(2), 1U) << "the listed frame was not delivered";
-    EXPECT_EQ(this->listener.bin_count(1), 4U);
-    EXPECT_EQ(this->listener.bin_count(2), 4U);
-    EXPECT_EQ(this->listener.bin_count(3), 2U);
 
     // Control:
     hold_two(platform_time_us() + FAR_LEAD_US, 4);
     ASSERT_TRUE(this->server->send_app_json(R"({"type":"stream/end","payload":{}})"));
-    ASSERT_TRUE(this->server->send_app_json(stream_start_spectrum_json(4)));
+    ASSERT_TRUE(this->server->send_app_json(STREAM_START_SPECTRUM_JSON));
     pump_until(this->client(), [&] {
         if (this->listener.delivered(6) > 0) {
             return true;
