@@ -61,8 +61,9 @@ struct TimeBurstResult {
  * burst falling due; such a burst feeds the filter nothing. The next burst then opens after the
  * retry delay, if that is sooner than its schedule: the per-message wait after the first such
  * burst, doubled after each further one in a row up to the interval, and the per-message wait
- * again once a burst is valid. A lost reply so costs one per-message wait, not an interval, while
- * a server that never answers is retried no faster than the schedule's own pace.
+ * again once a burst is valid. A lost reply so delays the next measurement by its own wait plus
+ * one retry delay, not an interval, while a server that never answers is retried sooner at first
+ * and then settles at the schedule's pace.
  *
  * Each SendspinConnection owns one, beside its time filter, and drives it on the protocol task:
  * 1. Call loop() on each tick while the connection is admitted and operational, and wake again
@@ -78,7 +79,7 @@ struct TimeBurstResult {
  *
  * // On the protocol task's tick:
  * const int64_t now_ms = platform_time_us() / US_PER_MS;
- * TimeBurstResult result = burst.loop(conn, now_ms, burst.starts_burst(now_ms));
+ * TimeBurstResult result = burst.loop(conn, now_ms, burst.starts_burst(now_ms), false);
  * if (result.burst_completed && conn->is_time_synced()) {
  *     int64_t server_now = conn->time_filter().compute_server_time(platform_time_us());
  * }
@@ -100,8 +101,13 @@ public:
     ///        its starts_burst().
     /// @param may_open_burst Whether a burst that is due may be opened (its first time message
     ///        sent) by this call. A burst already open runs on regardless.
+    /// @param inbound_backlog Whether received messages are still unread (the protocol task's
+    ///        receive pass stopped before draining the ring). The message awaiting a reply is not
+    ///        given up on while they are, as its reply may be among them; the next burst's start
+    ///        still ends the burst.
     /// @return Result indicating whether a message was sent and/or a burst completed.
-    TimeBurstResult loop(SendspinConnection* conn, int64_t now_ms, bool may_open_burst);
+    TimeBurstResult loop(SendspinConnection* conn, int64_t now_ms, bool may_open_burst,
+                         bool inbound_backlog);
 
     /// @brief Called when a SERVER_TIME response arrives; ignored unless it answers the time
     /// message still pending

@@ -30,7 +30,7 @@ static const char* const TAG = "sendspin.time_burst";
 // ============================================================================
 
 TimeBurstResult SendspinTimeBurst::loop(SendspinConnection* conn, int64_t now_ms,
-                                        bool may_open_burst) {
+                                        bool may_open_burst, bool inbound_backlog) {
     // A completion on_time_response() recorded between loop() calls.
     bool completed = this->pending_burst_completed_;
     this->pending_burst_completed_ = false;
@@ -59,7 +59,7 @@ TimeBurstResult SendspinTimeBurst::loop(SendspinConnection* conn, int64_t now_ms
         this->next_burst_due_time_ = now_ms + this->burst_interval_ms_;
         SS_LOGV(TAG, "Starting new time burst");
     } else if (this->pending_embedded_ != 0) {
-        if (now_ms < this->current_message_deadline_) {
+        if (now_ms < this->current_message_deadline_ || inbound_backlog) {
             return {.sent = false, .burst_completed = completed};
         }
         // messaging.md "Clock Synchronization": a burst ends at a reply that times out.

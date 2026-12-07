@@ -1116,9 +1116,9 @@ TEST(EncryptedLifecycle, ClientStateWaitsForClockSyncWhileAPlayerIsActive) {
         config.server_port = row.port;
         config.time_burst_interval_ms = 100;
 
+        CountingPlayerListener player_listener;  // Outlives the client and its player
         PairedClientBundle bundle(config);
         SendspinClient& client = bundle.client();
-        CountingPlayerListener player_listener;
         client.add_player(make_pcm_player_config()).set_listener(&player_listener);
         client.add_metadata();
         ASSERT_TRUE(bundle.start());
@@ -1181,9 +1181,9 @@ TEST(EncryptedLifecycle, ClientStateWaitsForABurstWithEveryReply) {
         config.name = "Clock Gate Lost Reply Test Client";
         config.server_port = row.port;
 
+        CountingPlayerListener player_listener;  // Outlives the client and its player
         PairedClientBundle bundle(config);
         SendspinClient& client = bundle.client();
-        CountingPlayerListener player_listener;
         client.add_player(make_pcm_player_config()).set_listener(&player_listener);
         ASSERT_TRUE(bundle.start());
 

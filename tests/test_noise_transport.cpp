@@ -1572,6 +1572,13 @@ static int64_t sent_client_transmitted(NoiseCipherState* recv_cs, const std::vec
     return doc["payload"]["client_transmitted"].as<int64_t>();
 }
 
+/// Whether `burst`'s next burst falls due exactly at `due_ms`: starts_burst() reads false just
+/// before and true then, which a frame count cannot tell (a burst's next message and the next
+/// burst's first both write one).
+static bool next_burst_due_at(const SendspinTimeBurst& burst, int64_t due_ms) {
+    return !burst.starts_burst(due_ms - 1) && burst.starts_burst(due_ms);
+}
+
 // A server/time reply is matched by its echo to the one client/time in flight, and only once. A
 // connection that never sent client/time (any nursery peer) has nothing in flight, including for
 // an echo whose low 32 bits are 0, the tag that means "none". Neither does a frame the burst gave
@@ -1672,7 +1679,7 @@ TEST(TimeBurst, CountsOnlyTheReplyToItsPendingMessage) {
     SendspinTimeBurst burst;
     // Long enough that loop() never gives up on a message or opens the next burst here.
     burst.configure(/*burst_size=*/2, /*burst_interval_ms=*/120000);
-    burst.loop(&conn, platform_time_us() / 1000, true);
+    burst.loop(&conn, platform_time_us() / 1000, true, false);
     const int64_t first = sent_echo(0);
 
     EXPECT_FALSE(burst.on_time_response(&conn, reply(first + 1)));
@@ -1680,7 +1687,7 @@ TEST(TimeBurst, CountsOnlyTheReplyToItsPendingMessage) {
         << "the real reply ends the burst only if a reply above was counted";
     EXPECT_FALSE(burst.on_time_response(&conn, reply(first))) << "no message is pending";
 
-    burst.loop(&conn, platform_time_us() / 1000, true);
+    burst.loop(&conn, platform_time_us() / 1000, true, false);
     const int64_t second = sent_echo(1);
     EXPECT_FALSE(burst.on_time_response(&conn, reply(first)))
         << "a reply to the first message, drained after the second was sent";
@@ -1693,9 +1700,10 @@ TEST(TimeBurst, CountsOnlyTheReplyToItsPendingMessage) {
 // A message loop() gives up on is retired on the connection, so its late reply is not claimed, and
 // the burst, already dropped, does not count one claimed just before that either. loop() gives up
 // on it once the interval's share for it has passed, not before, however much time the burst has
-// left: the last message of a burst on time has half the interval left, more than its share. The
-// first message is answered, so no later send overwrites the retired message's frame or echo.
-TEST(TimeBurst, AMessageLoopGivesUpOnIsRetired) {
+// left: the first reply arrives at once, so the whole interval is left for the last message, more
+// than its share. The first message is answered, so no later send overwrites the retired
+// message's frame or echo.
+TEST(TimeBurst, ATimedOutMessageIsRetired) {
     constexpr int64_t NOW_MS = 1'000'000;
     constexpr int64_t INTERVAL_MS = 1000;
     constexpr uint8_t SIZE = 2;
@@ -1708,20 +1716,20 @@ TEST(TimeBurst, AMessageLoopGivesUpOnIsRetired) {
 
     SendspinTimeBurst burst;
     burst.configure(SIZE, INTERVAL_MS);
-    burst.loop(&conn, NOW_MS, true);
+    burst.loop(&conn, NOW_MS, true, false);
     TimeResponse reply;
     reply.max_error = 50;
     reply.client_transmitted =
         sent_client_transmitted(r->initiator.recv_cs, conn.sent_binary_.at(0));
     ASSERT_FALSE(burst.on_time_response(&conn, reply));
-    burst.loop(&conn, NOW_MS, true);
+    burst.loop(&conn, NOW_MS, true, false);
     ASSERT_EQ(conn.sent_binary_.size(), 2U);
     const int64_t echo = sent_client_transmitted(r->initiator.recv_cs, conn.sent_binary_.at(1));
-    // The whole interval is still left, half of it for the last message; its share is less.
+    // The whole interval is still left for the last message; its share is less.
     constexpr int64_t SHARE_MS = INTERVAL_MS / (SIZE + 1);
-    (void) burst.loop(&conn, NOW_MS + SHARE_MS - 1, true);
+    (void) burst.loop(&conn, NOW_MS + SHARE_MS - 1, true, false);
     EXPECT_TRUE(burst.burst_running()) << "loop() gave up before the message's share passed";
-    (void) burst.loop(&conn, NOW_MS + SHARE_MS, true);
+    (void) burst.loop(&conn, NOW_MS + SHARE_MS, true, false);
     EXPECT_FALSE(burst.burst_running()) << "loop() did not give up once the share passed";
     ASSERT_EQ(conn.sent_binary_.size(), 2U) << "a message after the burst's last";
 
@@ -1733,15 +1741,64 @@ TEST(TimeBurst, AMessageLoopGivesUpOnIsRetired) {
         << "counted, the late reply would count past the burst its retirement dropped";
 }
 
+// A reply the protocol task has not yet read when its message's wait passes (its receive pass
+// stopped with messages still in the ring) may have arrived in time, so loop() does not give up
+// on the message while that backlog stands, and the reply, once read, completes a valid burst.
+// The next burst's start still ends the burst, backlog or not. Control: with no backlog the
+// message is given up at its deadline and its reply, read after, counts for nothing.
+TEST(TimeBurst, AReplyStillUnreadAtItsDeadlineCounts) {
+    constexpr int64_t NOW_MS = 1'000'000;
+    constexpr int64_t INTERVAL_MS = 1000;
+    constexpr uint8_t SIZE = 2;
+    constexpr int64_t SHARE_MS = INTERVAL_MS / (SIZE + 1);
+    struct Row {
+        const char* name;
+        bool backlog;
+        int64_t check_ms;  ///< When loop() runs with the last reply still unread.
+        bool expected_synced;
+    };
+    const Row rows[] = {
+        {"Control: no backlog at the deadline", false, NOW_MS + SHARE_MS, false},
+        {"a backlog at the deadline", true, NOW_MS + SHARE_MS, true},
+        {"a backlog at the next burst's start", true, NOW_MS + INTERVAL_MS, false},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        auto r = run_loopback_handshake(std::string(NOISE_SUITE_CHACHAPOLY));
+        ASSERT_TRUE(r.has_value());
+        DeferredWriteConnection conn;
+        conn.set_noise_session(std::move(r->responder_session));
+        conn.set_client_hello_sent(true);
+        conn.set_server_hello_received(true);
+        SendspinTimeBurst burst;
+        burst.configure(SIZE, INTERVAL_MS);
+        auto reply_to_last = [&] {
+            TimeResponse reply;
+            reply.max_error = 50;
+            reply.timestamp = NOW_MS * 1000;  // The filter takes only a time after its last (0).
+            reply.client_transmitted =
+                sent_client_transmitted(r->initiator.recv_cs, conn.sent_binary_.back());
+            return reply;
+        };
+
+        ASSERT_TRUE(burst.loop(&conn, NOW_MS, true, false).sent);
+        ASSERT_FALSE(burst.on_time_response(&conn, reply_to_last()));
+        ASSERT_TRUE(burst.loop(&conn, NOW_MS, true, false).sent);
+        const TimeResponse last = reply_to_last();
+        (void) burst.loop(&conn, row.check_ms, true, row.backlog);
+        (void) burst.on_time_response(&conn, last);
+
+        EXPECT_EQ(conn.is_time_synced(), row.expected_synced);
+    }
+}
+
 // messaging.md "Clock Synchronization": a burst is valid when it has at least 8 messages and none
 // of its replies timed out, and only a valid burst feeds the filter. A reply that does not arrive
 // within its message's wait, or a message the connection does not send, ends the burst there, and
 // so does the next burst falling due; such a burst reports no completion, feeds the filter nothing,
 // leaves the connection up and brings the next burst forward to the per-message wait after its
 // end (one the next burst ended opens that one at once, which sends its first message). Every
-// answered message is answered at once. The next burst's due time is read from
-// SendspinTimeBurst::next_burst_due_time_, as no frame count tells a later burst's message from
-// this one's. The Control row's burst is answered in full.
+// answered message is answered at once. The Control row's burst is answered in full.
 TEST(TimeBurst, OnlyAValidBurstFeedsTheFilter) {
     constexpr int64_t START_MS = 1'000'000;
     constexpr int64_t INTERVAL_MS = SendspinClientConfig::DEFAULT_BURST_INTERVAL_MS;
@@ -1777,7 +1834,7 @@ TEST(TimeBurst, OnlyAValidBurstFeedsTheFilter) {
         SendspinTimeBurst burst;
         burst.configure(SIZE, INTERVAL_MS);
 
-        TimeBurstResult result = burst.loop(&conn, START_MS, true);
+        TimeBurstResult result = burst.loop(&conn, START_MS, true, false);
         for (int i = 0; i < row.answers; ++i) {
             TimeResponse reply;
             reply.max_error = 50;
@@ -1785,7 +1842,7 @@ TEST(TimeBurst, OnlyAValidBurstFeedsTheFilter) {
             reply.client_transmitted =
                 sent_client_transmitted(r->initiator.recv_cs, conn.sent_binary_.back());
             if (!burst.on_time_response(&conn, reply)) {
-                result = burst.loop(&conn, START_MS, true);
+                result = burst.loop(&conn, START_MS, true, false);
             }
         }
         int64_t end_ms = START_MS;
@@ -1795,13 +1852,13 @@ TEST(TimeBurst, OnlyAValidBurstFeedsTheFilter) {
             end_ms += INTERVAL_MS;
         }
         if (row.end != End::NOT_SENT) {
-            result = burst.loop(&conn, end_ms, true);
+            result = burst.loop(&conn, end_ms, true, false);
         }
 
         EXPECT_EQ(result.burst_completed, row.end == End::ANSWERED);
         EXPECT_EQ(conn.sent_binary_.size(), row.expected_frames);
         EXPECT_EQ(conn.is_time_synced(), row.end == End::ANSWERED);
-        EXPECT_EQ(burst.next_burst_due_time_, end_ms + row.expected_next_due_ms);
+        EXPECT_TRUE(next_burst_due_at(burst, end_ms + row.expected_next_due_ms));
         EXPECT_FALSE(conn.inbound_gate().is_detached()) << "the burst's end closed the connection";
     }
 }
@@ -1809,8 +1866,9 @@ TEST(TimeBurst, OnlyAValidBurstFeedsTheFilter) {
 // After a burst that is not valid the next opens after the retry delay when that is sooner than
 // its schedule: the per-message wait (500 ms here) after the first, doubled after each further
 // one in a row until the schedule is sooner, and the per-message wait again after a valid burst.
-// So a lost reply costs one wait, a server that never answers is retried no faster than the
-// schedule's pace, and a send that keeps failing waits rather than re-ticking at once. The burst is
+// So a lost reply costs its wait plus one retry delay, a server that never answers is retried
+// sooner at first and then settles at the schedule's pace, and a send that keeps failing waits
+// rather than re-ticking at once. The burst is
 // driven at each time ms_until_due() names, each answered burst's replies arrive at once, and the
 // times bursts open are recorded from the first. The Control row answers every burst.
 TEST(TimeBurst, ABurstThatIsNotValidBringsTheNextForward) {
@@ -1855,7 +1913,7 @@ TEST(TimeBurst, ABurstThatIsNotValidBringsTheNextForward) {
             if (opening) {
                 opens_ms.push_back(now_ms - START_MS);
             }
-            if (burst.loop(&conn, now_ms, true).sent) {
+            if (burst.loop(&conn, now_ms, true, false).sent) {
                 // Read even when unanswered: the peer decrypts frames in the order sent.
                 const int64_t echo =
                     sent_client_transmitted(r->initiator.recv_cs, conn.sent_binary_.back());
@@ -1879,9 +1937,7 @@ TEST(TimeBurst, ABurstThatIsNotValidBringsTheNextForward) {
 // its deadline, still gets every reply before the next opens. A fresh burst is due at once, even
 // just after the clock's zero (an ESP clock counts from boot). The burst is driven at each time
 // ms_until_due() names plus the row's lateness, on the clock loop() takes. A burst opened at the
-// check sets the next one's due time, SendspinTimeBurst::next_burst_due_time_, to one interval
-// later, the observable no frame count gives (a burst's next message and the next burst's first
-// both write one).
+// check sets the next one due one interval later.
 TEST(TimeBurst, EachBurstOpensOneIntervalAfterTheLastOpened) {
     constexpr int64_t START_MS = 1'000'000;
     constexpr int64_t INTERVAL_MS = SendspinClientConfig::DEFAULT_BURST_INTERVAL_MS;
@@ -1917,7 +1973,7 @@ TEST(TimeBurst, EachBurstOpensOneIntervalAfterTheLastOpened) {
         burst.configure(SIZE, INTERVAL_MS);
         if (row.open) {
             int64_t now_ms = START_MS;
-            bool sent = burst.loop(&conn, now_ms, true).sent;
+            bool sent = burst.loop(&conn, now_ms, true, false).sent;
             ASSERT_TRUE(sent) << "the burst did not open";
             while (true) {
                 if (sent) {
@@ -1938,13 +1994,13 @@ TEST(TimeBurst, EachBurstOpensOneIntervalAfterTheLastOpened) {
                     break;
                 }
                 now_ms += step_ms;
-                sent = burst.loop(&conn, now_ms, true).sent;
+                sent = burst.loop(&conn, now_ms, true, false).sent;
             }
         }
         EXPECT_EQ(conn.sent_binary_.size(), row.expected_frames);
         EXPECT_EQ(conn.is_time_synced(), row.open) << "whether the burst got every reply";
-        (void) burst.loop(&conn, row.check_ms, true);
-        EXPECT_EQ(burst.next_burst_due_time_ == row.check_ms + INTERVAL_MS, row.expected_opens);
+        (void) burst.loop(&conn, row.check_ms, true, false);
+        EXPECT_EQ(next_burst_due_at(burst, row.check_ms + INTERVAL_MS), row.expected_opens);
     }
 }
 

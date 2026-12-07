@@ -338,7 +338,8 @@ struct SendspinClientConfig {
 
     uint8_t time_burst_size{DEFAULT_BURST_SIZE};  ///< Number of messages per time sync burst
     /// Milliseconds from one burst's start to the next's, which also sets how long each message
-    /// waits for its reply (at most time_burst_interval_ms / (time_burst_size + 1))
+    /// waits for its reply (at most time_burst_interval_ms / (time_burst_size + 1)) and how soon a
+    /// burst follows one that lost a reply
     int64_t time_burst_interval_ms{DEFAULT_BURST_INTERVAL_MS};
 
     static constexpr int64_t MAX_LIVENESS_TIMEOUT_MS = 30LL * 60 * 1000;  ///< Liveness timeout cap

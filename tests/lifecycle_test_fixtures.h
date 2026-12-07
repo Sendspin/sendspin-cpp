@@ -973,9 +973,12 @@ private:
                 std::lock_guard<std::mutex> plock(this->pair_mutex_);
                 this->client_states_.push_back(json);
             }
-            if (this->client_state_count_.fetch_add(1) == 0) {
+            // The snapshot goes first: a reader that sees the count sees it too. This handler
+            // thread is the only writer of both.
+            if (this->client_state_count_.load() == 0) {
                 this->client_times_before_first_state_.store(this->client_time_count_.load());
             }
+            this->client_state_count_.fetch_add(1);
             return;
         }
 
