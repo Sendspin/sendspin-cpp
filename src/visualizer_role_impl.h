@@ -108,8 +108,8 @@ struct VisualizerRole::Impl : RoleTeardown {
         InboundConsumer inbound;
         std::thread drain_thread;
         /// The bins on_spectrum_bins() views, reserved by start() for
-        /// configured_spectrum_bins(), beyond which no spectrum is admitted, so the drain thread
-        /// never grows it. Main loop in start() before the thread is spawned, then the drain
+        /// configured_spectrum_bins(), the only count a spectrum is admitted with, so the drain
+        /// thread never grows it. Main loop in start() before the thread is spawned, then the drain
         /// thread.
         std::vector<uint16_t> spectrum_bins;
     };

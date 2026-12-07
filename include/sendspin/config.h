@@ -666,8 +666,7 @@ struct VisualizerStreamConfig {
     /// SPECTRUM). Event types (BEAT, PEAK) are not throttled. Set to the display refresh rate
     uint16_t rate_max{};
     /// @brief Spectrum configuration, required if types includes SPECTRUM. A served spectrum that
-    /// does not match it (fewer bins allowed) is dropped (docs/integration-guide.md,
-    /// VisualizerStreamConfig)
+    /// does not match it is dropped (docs/integration-guide.md, VisualizerStreamConfig)
     std::optional<VisualizerSpectrumConfig> spectrum;
 };
 
