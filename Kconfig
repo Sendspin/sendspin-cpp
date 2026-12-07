@@ -4,11 +4,9 @@ menu "sendspin-cpp"
         bool
         default y
         select HTTPD_WS_SUPPORT
-        # Event-driven WebSocket upgrade detection (src/esp/ws_server.cpp). The symbol only
-        # exists on IDF >= 5.5.5 / 6.0.1 (Kconfig default n there, with a `depends on
-        # HTTPD_WS_SUPPORT` satisfied by the select above). On older IDF the symbol is undefined
-        # and this select is silently ignored, which is fine: those versions dispatch the upgrade
-        # GET to the URI handler natively, so there is nothing to enable.
+        # Event-driven WebSocket upgrade detection (src/esp/ws_server.cpp). Present on every IDF
+        # the component supports (Kconfig default n, with a `depends on HTTPD_WS_SUPPORT`
+        # satisfied by the select above), so the code uses it unguarded.
         select HTTPD_WS_POST_HANDSHAKE_CB_SUPPORT
         # The Origin check before the upgrade (SendspinWsServer::check_upgrade_origin()). Present
         # on every IDF the component supports, so the code uses it unguarded and a build without

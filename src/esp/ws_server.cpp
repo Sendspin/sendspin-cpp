@@ -107,13 +107,10 @@ bool SendspinWsServer::start(bool task_stack_in_psram, unsigned task_priority,
         return false;
     }
 
-    // IDF >= 5.5.5 / 6.0.1 does not dispatch the upgrade GET to
-    // the handler; registering the handler itself as the post-handshake callback
-    // restores that dispatch, so httpd invokes it with the same GET request at the same lifecycle
-    // position and the upgrade GET is the single upgrade signal on every IDF version.
-    // There is no fallback path: no version fires both (skip-GET builds return before invoking the
-    // handler), and delivery is idempotent regardless. The component's Kconfig selects the option
-    // wherever it exists, and the version-gated error below trips if a future IDF breaks that.
+    // httpd does not dispatch the upgrade GET to the handler; registering the handler itself as
+    // the post-handshake callback restores that dispatch, so httpd invokes it with the same GET
+    // request and the upgrade GET is the single upgrade signal. The component's Kconfig selects
+    // the option, so a build without it fails to compile here.
     const httpd_uri_t sendspin_ws_uri = {
         .uri = "/sendspin",
         .method = HTTP_GET,
@@ -123,10 +120,7 @@ bool SendspinWsServer::start(bool task_stack_in_psram, unsigned task_priority,
         .handle_ws_control_frames = false,
         .supported_subprotocol = nullptr,
         .ws_pre_handshake_cb = SendspinWsServer::check_upgrade_origin,
-#ifdef CONFIG_HTTPD_WS_POST_HANDSHAKE_CB_SUPPORT
-        .ws_post_handshake_cb = SendspinWsServer::websocket_handler
-#endif
-    };
+        .ws_post_handshake_cb = SendspinWsServer::websocket_handler};
 
     err = httpd_register_uri_handler(this->server_, &sendspin_ws_uri);
     if (err != ESP_OK) {

@@ -56,14 +56,13 @@ struct PendingUpgrade {
  * Delivery contract: a connection reaches the NewConnectionCallback only once its WebSocket
  * upgrade has been observed in the HTTP_GET branch of websocket_handler, which refuses a GET
  * httpd has not upgraded, so the rest of the library never sees a socket that might not speak
- * WebSocket; until then it waits in the pending table. IDF >= 5.5.5 / 6.0.1 reaches that branch
- * for the upgrade GET through ws_post_handshake_cb instead of native GET dispatch; the
- * component's Kconfig selects CONFIG_HTTPD_WS_POST_HANDSHAKE_CB_SUPPORT wherever it exists. An
- * upgrade request carrying an Origin header is refused before the handshake
- * (check_upgrade_origin()). tick(), on the protocol task, reaps sessions still undelivered after
- * WS_UPGRADE_TIMEOUT_US, since httpd has no handshake timeout of its own and max_open_sockets is
- * small; a new pending session wakes the task (set_wake_callback()) so the deadline tick()
- * reports covers it.
+ * WebSocket; until then it waits in the pending table. httpd reaches that branch for the upgrade
+ * GET through ws_post_handshake_cb, which the component's Kconfig enables
+ * (CONFIG_HTTPD_WS_POST_HANDSHAKE_CB_SUPPORT). An upgrade request carrying an Origin header is
+ * refused before the handshake (check_upgrade_origin()). tick(), on the protocol task, reaps
+ * sessions still undelivered after WS_UPGRADE_TIMEOUT_US, since httpd has no handshake timeout of
+ * its own and max_open_sockets is small; a new pending session wakes the task
+ * (set_wake_callback()) so the deadline tick() reports covers it.
  */
 class SendspinWsServer {
 public:
@@ -192,9 +191,8 @@ protected:
     static esp_err_t check_upgrade_origin(httpd_req_t* req);
 
     /// @brief WebSocket message handler registered with httpd. Doubles as the
-    /// ws_post_handshake_cb on IDF versions that provide it: httpd then invokes it with the
-    /// upgrade GET request, restoring the pre-6.0.1 dispatch so the upgrade GET is the single
-    /// handshake-time upgrade signal on every version.
+    /// ws_post_handshake_cb, so httpd invokes it with the upgrade GET request, the single
+    /// handshake-time upgrade signal.
     static esp_err_t websocket_handler(httpd_req_t* req);
 
     /// @brief Pops the pending entry for @p sockfd and delivers its connection, marked
