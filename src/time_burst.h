@@ -102,9 +102,9 @@ public:
     /// @param may_open_burst Whether a burst that is due may be opened (its first time message
     ///        sent) by this call. A burst already open runs on regardless.
     /// @param inbound_backlog Whether received messages are still unread (the protocol task's
-    ///        receive pass stopped before draining the ring). The message awaiting a reply is not
-    ///        given up on while they are, as its reply may be among them; the next burst's start
-    ///        still ends the burst.
+    ///        receive pass left some in the ring or a fallback buffer). The message awaiting a
+    ///        reply is not given up on while they are, as its reply may be among them; the next
+    ///        burst's start still ends the burst.
     /// @return Result indicating whether a message was sent and/or a burst completed.
     TimeBurstResult loop(SendspinConnection* conn, int64_t now_ms, bool may_open_burst,
                          bool inbound_backlog);

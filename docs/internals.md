@@ -130,7 +130,9 @@ Every role state slot is a `GenerationSlot<T>`, except the metadata and color ro
    connections whose transport closed or opened, or whose deadline passed; the platform server's
    upgrade reap; the WebSocket server start once the main loop has found the network ready
 8. ConnectionManager::run_time_sync(): each admitted, operational connection's time burst, and
-   the client/state that waited for its first measurement
+   the client/state that waited for its first measurement. While step 5 left messages unread (in
+   the ring or a fallback buffer), a burst keeps waiting for the reply its deadline would give up
+   on, since the tick runs again at once to read them; the next burst's start still ends it
 9. The source (SourceRole::Impl::send_chunks()): an authorized opening the tick made possible
    (a first measurement, an activation ending a quiet window), then up to
    OUTBOUND_RING_ITEM_COUNT chunks from its outbound ring, each sent or returned unsent

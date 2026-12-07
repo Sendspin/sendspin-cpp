@@ -1742,14 +1742,15 @@ TEST(TimeBurst, ATimedOutMessageIsRetired) {
 }
 
 // A reply the protocol task has not yet read when its message's wait passes (its receive pass
-// stopped with messages still in the ring) may have arrived in time, so loop() does not give up
-// on the message while that backlog stands, and the reply, once read, completes a valid burst.
-// The next burst's start still ends the burst, backlog or not. Control: with no backlog the
-// message is given up at its deadline and its reply, read after, counts for nothing.
+// left messages in the ring or a fallback buffer) may have arrived in time, so loop() does not
+// give up on the message while that backlog stands, and the reply, once read, completes a valid
+// burst. The next burst's start still ends the burst, backlog or not. Control: with no backlog
+// the message is given up at its deadline and its reply, read after, counts for nothing. Every
+// message before the last is answered at once.
 TEST(TimeBurst, AReplyStillUnreadAtItsDeadlineCounts) {
     constexpr int64_t NOW_MS = 1'000'000;
-    constexpr int64_t INTERVAL_MS = 1000;
-    constexpr uint8_t SIZE = 2;
+    constexpr int64_t INTERVAL_MS = SendspinClientConfig::DEFAULT_BURST_INTERVAL_MS;
+    constexpr uint8_t SIZE = SendspinClientConfig::MIN_BURST_SIZE;
     constexpr int64_t SHARE_MS = INTERVAL_MS / (SIZE + 1);
     struct Row {
         const char* name;
@@ -1781,8 +1782,10 @@ TEST(TimeBurst, AReplyStillUnreadAtItsDeadlineCounts) {
             return reply;
         };
 
-        ASSERT_TRUE(burst.loop(&conn, NOW_MS, true, false).sent);
-        ASSERT_FALSE(burst.on_time_response(&conn, reply_to_last()));
+        for (int i = 0; i < SIZE - 1; ++i) {
+            ASSERT_TRUE(burst.loop(&conn, NOW_MS, true, false).sent);
+            ASSERT_FALSE(burst.on_time_response(&conn, reply_to_last()));
+        }
         ASSERT_TRUE(burst.loop(&conn, NOW_MS, true, false).sent);
         const TimeResponse last = reply_to_last();
         (void) burst.loop(&conn, row.check_ms, true, row.backlog);

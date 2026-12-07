@@ -251,10 +251,11 @@ uint32_t SendspinClient::protocol_tick() {
         fallback_due = fallback_due || (gate.has_pending_message() && gate.in_flight() == 0);
     }
 
-    // 7. The lifecycle scans and timers, 8. the time bursts, which give up on no reply while the
-    //    pass above left messages unread: the tick runs again at once to read them.
+    // 7. The lifecycle scans and timers, 8. the time bursts, which keep waiting for replies while
+    //    the pass above left messages unread (in the ring or a fallback buffer): the tick runs
+    //    again at once to read them.
     uint32_t next_deadline = manager.tick(platform_time_us());
-    next_deadline = std::min(next_deadline, manager.run_time_sync(!ring_drained));
+    next_deadline = std::min(next_deadline, manager.run_time_sync(!ring_drained || fallback_due));
 
     // 9. The source's input stream: an authorized opening that may happen now (a time sync or
     //    an activation in this tick can allow it), then the chunks the source task completed,
