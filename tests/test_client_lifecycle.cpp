@@ -31,6 +31,7 @@
 #include "inbound_ring.h"
 #include "inbound_test_helpers.h"
 #include "lifecycle_test_fixtures.h"
+#include "loopback_connection.h"  // run_loopback_handshake(), a stand-in's Noise session
 #include "metadata_role_impl.h"  // The applied metadata state and its slot
 #include "platform/time.h"
 #include "player_role_impl.h"  // Stream start and the sync task
@@ -1529,7 +1530,7 @@ public:
 // The high-performance hold taken for a time burst is released inside the connection-loss path
 // and again by stop(); request and release stay paired across a peer loss, a reconnect, and the
 // stop. With the default interval and no liveness check an unanswered burst, and its hold, stays
-// open for seconds, far longer than the test runs.
+// open for its first message's wait (a second), far longer than the test takes to drop the peer.
 TEST(ClientLifecycle, HighPerformanceRequestAndReleaseStayPaired) {
     auto config = make_config(HIGH_PERF_TEST_PORT);
     config.liveness_timeout_ms = 0;
@@ -1541,8 +1542,8 @@ TEST(ClientLifecycle, HighPerformanceRequestAndReleaseStayPaired) {
 
     auto server = connect_paired_server(bundle.peer, HIGH_PERF_TEST_PORT);
     pump_until(client, [&] { return client.is_connected(); });
-    // The default fake server never answers client/time, so the burst waits out each message and
-    // the hold stays held until the connection is lost.
+    // The default fake server never answers client/time, so the burst waits out its first message
+    // and the hold stays held until the connection is lost.
     pump_until(client, [&] { return listener.requests == 1; });
     EXPECT_EQ(listener.releases, 0);
 
@@ -3909,19 +3910,28 @@ public:
     int time_sync_updates{0};
 };
 
-/// An admitted, operational stand-in for a connection whose time burst runs.
+/// An admitted, operational stand-in for a connection whose time burst runs. It holds a Noise
+/// session, installed straight into noise_transport_ (with noise_handshake_complete_) as no
+/// handshake runs here, so its client/time frames are sent: a message not sent ends its burst.
 class OperationalStubConnection : public StubConnection {
 public:
     OperationalStubConnection() {
         this->set_client_hello_sent(true);
         this->set_server_hello_received(true);
         this->first_activate_received_ = true;
+        std::optional<LoopbackResult> loopback =
+            run_loopback_handshake(std::string(NOISE_SUITE_CHACHAPOLY));
+        if (!loopback.has_value()) {
+            ADD_FAILURE() << "the stand-in's loopback handshake failed, so it cannot send";
+            return;
+        }
+        this->noise_transport_.activate(std::move(loopback->responder_session.value()));
+        this->noise_handshake_complete_ = true;
     }
 };
 
 /// Whether the burst has written a client/time frame: send_time_message() seeds the frame's write
-/// time (time_frame_sent_us_, never 0) before handing it to the transport. The stand-in has no
-/// Noise session, so the frame goes no further than that; the seed is the one trace a written
+/// time (time_frame_sent_us_, never 0) before handing it to the transport, the one trace a written
 /// frame leaves that another thread may read (an atomic, unlike the frame's tag).
 int time_frames_written(const SendspinConnection& conn) {
     return conn.time_frame_sent_us_.load() != 0 ? 1 : 0;
@@ -3985,37 +3995,37 @@ TEST(HighPerformanceGrant, TheFirstTimeFrameWaitsForTheMainLoop) {
             case Stage::NOT_DUE:
                 conn->time_burst().next_burst_due_time_ =
                     platform_time_us() / 1000 + SendspinClientConfig::DEFAULT_BURST_INTERVAL_MS;
-                (void) manager.run_time_sync();
+                (void) manager.run_time_sync(false);
                 client.loop();
                 break;
             case Stage::WAITS_FOR_GRANT:
-                (void) manager.run_time_sync();
-                (void) manager.run_time_sync();
+                (void) manager.run_time_sync(false);
+                (void) manager.run_time_sync(false);
                 EXPECT_EQ(time_frames_written(*conn), 0) << "a frame went out before the grant";
                 EXPECT_TRUE(log.edges.empty());
                 client.loop();  // The grant
                 ASSERT_EQ(log.edges, std::vector<std::string>{"request"});
-                (void) manager.run_time_sync();
+                (void) manager.run_time_sync(false);
                 EXPECT_TRUE(manager.find_admitted(conn.get())->high_performance_held)
                     << "the hold was released while the burst runs";
                 break;
             case Stage::HANDED_ON:
-                (void) manager.run_time_sync();
+                (void) manager.run_time_sync(false);
                 client.loop();
-                (void) manager.run_time_sync();
+                (void) manager.run_time_sync(false);
                 ASSERT_EQ(time_frames_written(*conn), 1);
                 // The next burst falls due while this one runs.
                 conn->time_burst().next_burst_due_time_ = 0;
-                (void) manager.run_time_sync();
+                (void) manager.run_time_sync(false);
                 client.loop();
                 EXPECT_TRUE(conn->time_burst().burst_running());
                 EXPECT_FALSE(conn->time_burst().starts_burst(0)) << "the next burst did not open";
                 EXPECT_TRUE(manager.find_admitted(conn.get())->high_performance_held);
                 break;
             case Stage::RELEASE_NOT_GATED:
-                (void) manager.run_time_sync();
+                (void) manager.run_time_sync(false);
                 client.loop();
-                (void) manager.run_time_sync();
+                (void) manager.run_time_sync(false);
                 ASSERT_EQ(time_frames_written(*conn), 1);
                 if (row.measured) {
                     conn->time_filter().update(0, 1000, platform_time_us());
@@ -4024,13 +4034,13 @@ TEST(HighPerformanceGrant, TheFirstTimeFrameWaitsForTheMainLoop) {
                 conn->time_burst().burst_index_ = conn->time_burst().burst_size_;
                 conn->time_burst().pending_embedded_ = 0;
                 conn->time_burst().pending_burst_completed_ = true;
-                (void) manager.run_time_sync();
+                (void) manager.run_time_sync(false);
                 EXPECT_FALSE(manager.find_admitted(conn.get())->high_performance_held)
                     << "the release waited for the main loop";
                 client.loop();
                 break;
             case Stage::STALLED_TICK:
-                (void) manager.run_time_sync();
+                (void) manager.run_time_sync(false);
                 // The connection is lost before the main loop runs: its release joins the
                 // acquire the main loop has not applied yet.
                 manager.drop_connection(conn.get(), std::nullopt);
@@ -4084,7 +4094,7 @@ TEST(HighPerformanceGrant, DestroyingTheClientReleasesOnlyAGrantedHold) {
             auto conn = std::make_shared<OperationalStubConnection>();
             manager.install_admitted(conn, 0);
 
-            (void) manager.run_time_sync();  // The burst comes due and requests the hold
+            (void) manager.run_time_sync(false);  // The burst comes due and requests the hold
             ASSERT_TRUE(manager.find_admitted(conn.get())->high_performance_held)
                 << "the burst requested no hold";
             if (row.granted) {
@@ -4114,7 +4124,7 @@ TEST(HighPerformanceGrant, LoopOpensNoBurstWithoutTheCallersPermission) {
         const int64_t now_ms = platform_time_us() / 1000;
         ASSERT_TRUE(burst.starts_burst(now_ms));
 
-        (void) burst.loop(&conn, now_ms, permitted);
+        (void) burst.loop(&conn, now_ms, permitted, false);
 
         EXPECT_EQ(time_frames_written(conn), permitted ? 1 : 0);
         EXPECT_EQ(burst.starts_burst(now_ms), !permitted) << "whether the burst was opened";

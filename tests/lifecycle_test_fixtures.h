@@ -511,8 +511,11 @@ struct FakeEncryptedServerOptions {
     // When true, every client/time is answered with a server/time whose clock is the client's
     // own plus server_clock_offset_us (both sides read platform_time_us()). Off by default: a
     // peer that never answers stays silent, which the liveness tests rely on; each burst then
-    // ends only as its messages' waits run out.
+    // ends when its first message's wait runs out.
     bool answer_time{false};
+    // With answer_time, the client/time (counted from 0 on the connection) left unanswered, as a
+    // server that loses one reply does; none when unset.
+    std::optional<int> unanswered_time_message;
     // How far the answered server clock runs ahead of the client's. Nonzero lets a test tell a
     // timestamp mapped onto the server clock from one left on the client's.
     int64_t server_clock_offset_us{0};
@@ -744,6 +747,11 @@ public:
         return this->client_state_count_.load();
     }
 
+    /// How many client/time messages arrived before the first client/state, -1 until one has.
+    int client_times_before_first_state() const {
+        return this->client_times_before_first_state_.load();
+    }
+
     /// The client/state messages received, whole, in arrival order. Lets a test read the role
     /// objects a state carried, which is what the server derives each role's stream from.
     std::vector<std::string> client_states() const {
@@ -883,7 +891,8 @@ private:
 
         if (std::strcmp(type, "client/time") == 0) {
             this->got_client_time_.store(true);
-            if (this->options_.answer_time) {
+            const int index = this->client_time_count_.fetch_add(1);
+            if (this->options_.answer_time && this->options_.unanswered_time_message != index) {
                 const long long client_transmitted = doc["payload"]["client_transmitted"] | 0LL;
                 const int64_t now = platform_time_us() + this->options_.server_clock_offset_us;
                 this->send_encrypted_locked(
@@ -963,6 +972,11 @@ private:
             {
                 std::lock_guard<std::mutex> plock(this->pair_mutex_);
                 this->client_states_.push_back(json);
+            }
+            // The snapshot goes first: a reader that sees the count sees it too. This handler
+            // thread is the only writer of both.
+            if (this->client_state_count_.load() == 0) {
+                this->client_times_before_first_state_.store(this->client_time_count_.load());
             }
             this->client_state_count_.fetch_add(1);
             return;
@@ -1071,6 +1085,8 @@ private:
     std::atomic<int> client_state_count_{0};
     std::atomic<int> client_states_at_last_activate_{0};
     std::atomic<bool> got_client_time_{false};
+    std::atomic<int> client_time_count_{0};
+    std::atomic<int> client_times_before_first_state_{-1};
 };
 
 // A fake Sendspin "server" that LISTENS for a real Sendspin client's OUTBOUND connection (backed

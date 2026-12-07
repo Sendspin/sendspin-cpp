@@ -1350,7 +1350,7 @@ TEST_F(PairingStateMachineTest, TrafficContinuesWhileActivitiesDeclarePairing) {
     //
     // Without a Noise session the send itself fails, but send_time_message() records the frame in
     // flight before sending, so a nonzero tag shows the burst reached the send. An unsent message
-    // counts as unanswered, so the burst then waits out its interval; each wait below resets it to
+    // ends the burst and the next waits for the retry delay; each wait below resets the burst to
     // make it due at once, and the suite watchdog names a burst that never sends.
     ASSERT_EQ(conn->time_frame_tag_, 0U);
     conn->time_burst().reset();

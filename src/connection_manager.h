@@ -543,9 +543,12 @@ public:
     /// the hold, waiting for nothing, once no burst runs, reports a completed
     /// burst's filter error to the main loop once the filter has a measurement, and sends a
     /// client/state that waited for the clock
+    /// @param inbound_backlog Whether the tick's receive pass left received messages unread, in
+    ///        the ring or a fallback buffer: a reply among them still counts
+    ///        (SendspinTimeBurst::loop()).
     /// @return Milliseconds until the earliest burst is due, or ProtocolTask::NO_DEADLINE; a
     ///         burst waiting for its grant adds no deadline, since the grant wakes the task.
-    uint32_t run_time_sync();
+    uint32_t run_time_sync(bool inbound_backlog);
 
     /// @brief Refreshes what other threads read without a protocol-task lock: each admitted slot's
     /// clock, the primary() slot, its server information and whether its session is paired, and

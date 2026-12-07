@@ -1352,7 +1352,9 @@ static constexpr size_t inbound_hold_seconds(size_t held_bytes, size_t stored_by
  * longer, which is dropped with a warning naming that.
  *
  * Traffic beyond this budget (a burst of large JSON, a lower audio rate or a sparser visualizer
- * stream than budgeted, faster track changes) waits in the transport's acquire and, after
+ * stream than budgeted, faster track changes, or time bursts brought forward after lost replies,
+ * which a link losing one reply in every few bursts keeps at up to about twice the configured
+ * rate; see SendspinTimeBurst) waits in the transport's acquire and, after
  * INBOUND_ACQUIRE_TIMEOUT_MS, closes the connection with a warning naming the held items. The
  * derivation assumes a server's visualizer lead never exceeds its audio lead: otherwise audio
  * returned as it plays would stay pinned behind the oldest visualizer frame, which nothing in the

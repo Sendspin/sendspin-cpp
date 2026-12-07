@@ -40,7 +40,8 @@ struct TimeResponse {
 /// @brief Result of a single SendspinTimeBurst::loop() call
 struct TimeBurstResult {
     bool sent;  ///< A time message was sent this call.
-    /// A burst ended since the last call; the Kalman filter was updated if it got a measurement.
+    /// A valid burst completed since the last call; the Kalman filter was updated if it got a
+    /// measurement. A burst that is not valid ends without one.
     bool burst_completed;
 };
 
@@ -48,16 +49,21 @@ struct TimeBurstResult {
  * @brief Burst-based time synchronization coordinator for a single connection
  *
  * Sends a rapid burst of time messages over a WebSocket connection, tracks each RTT
- * measurement, and feeds only the best sample (lowest round-trip delay) to the
+ * measurement, and feeds only the best sample (lowest round-trip delay) of a valid burst to the
  * connection's Kalman filter.
  *
- * A burst opens one interval after the last one opened. Each message waits for its reply at most
- * interval / (burst size + 1) before the next is sent, so a burst that gets no reply still sends
- * every message and ends a share before the next opens, letting the caller release its
- * high-performance hold until then. Once late ticks have eaten into the time left before the next
- * burst, each message waits at most an equal share of that among it and the messages after it,
- * so the waits shorten rather than the burst; a burst still running when the next falls due ends
- * there. messaging.md "Clock Synchronization" bounds both the burst size and the spacing.
+ * messaging.md "Clock Synchronization" bounds the burst size and the spacing, and defines a valid
+ * burst: every message answered, with none timing out. A burst opens one interval after the last
+ * one opened. Each message waits for its reply at most interval / (burst size + 1); once late
+ * ticks have eaten into the time left before the next burst, at most an equal share of that among
+ * it and the messages after it, so the waits shorten rather than the burst. A message that gets no
+ * reply in time, or that the connection does not send, ends the burst there, and so does the next
+ * burst falling due; such a burst feeds the filter nothing. The next burst then opens after the
+ * retry delay, if that is sooner than its schedule: the per-message wait after the first such
+ * burst, doubled after each further one in a row up to the interval, and the per-message wait
+ * again once a burst is valid. A lost reply so delays the next measurement by its own wait plus
+ * one retry delay, not an interval, while a server that never answers is retried sooner at first
+ * and then settles at the schedule's pace.
  *
  * Each SendspinConnection owns one, beside its time filter, and drives it on the protocol task:
  * 1. Call loop() on each tick while the connection is admitted and operational, and wake again
@@ -73,7 +79,7 @@ struct TimeBurstResult {
  *
  * // On the protocol task's tick:
  * const int64_t now_ms = platform_time_us() / US_PER_MS;
- * TimeBurstResult result = burst.loop(conn, now_ms, burst.starts_burst(now_ms));
+ * TimeBurstResult result = burst.loop(conn, now_ms, burst.starts_burst(now_ms), false);
  * if (result.burst_completed && conn->is_time_synced()) {
  *     int64_t server_now = conn->time_filter().compute_server_time(platform_time_us());
  * }
@@ -89,35 +95,38 @@ public:
     // ========================================
 
     /// @brief Drive the burst state machine. Protocol task only.
-    ///
-    /// A time message the connection does not send counts as one that went unanswered, so a send
-    /// that keeps failing ends the burst instead of re-ticking the protocol task at once.
     /// @param conn The connection that owns this burst, to send time messages on; connected and
     ///        operational (ConnectionManager::run_time_sync() gates it; loop() does not recheck).
     /// @param now_ms platform_time_us() / US_PER_MS, read once by the caller for this call and
     ///        its starts_burst().
     /// @param may_open_burst Whether a burst that is due may be opened (its first time message
     ///        sent) by this call. A burst already open runs on regardless.
+    /// @param inbound_backlog Whether received messages are still unread (the protocol task's
+    ///        receive pass left some in the ring or a fallback buffer). The message awaiting a
+    ///        reply is not given up on while they are, as its reply may be among them; the next
+    ///        burst's start still ends the burst.
     /// @return Result indicating whether a message was sent and/or a burst completed.
-    TimeBurstResult loop(SendspinConnection* conn, int64_t now_ms, bool may_open_burst);
+    TimeBurstResult loop(SendspinConnection* conn, int64_t now_ms, bool may_open_burst,
+                         bool inbound_backlog);
 
     /// @brief Called when a SERVER_TIME response arrives; ignored unless it answers the time
     /// message still pending
     /// @param conn The connection that received the response.
     /// @param response The measurement and the echo identifying the message it answers.
-    /// @return true if this completed the burst (the Kalman filter updated if the burst got a
-    ///         measurement).
+    /// @return true if this completed the burst, which is then valid (the Kalman filter updated if
+    ///         the burst got a measurement).
     bool on_time_response(SendspinConnection* conn, const TimeResponse& response);
 
     /// @brief Whether the next loop() opens a new burst, which sends its first time frame: none is
-    /// running, or the one running is due to end, and the interval since the last opened has
-    /// elapsed
+    /// running, or the one running is due to end, and the interval since the last opened, or the
+    /// retry delay after a burst that was not valid, has elapsed
     /// @param now_ms platform_time_us() / US_PER_MS, the value the caller passes loop().
     [[nodiscard]] bool starts_burst(int64_t now_ms) const {
         return now_ms >= this->next_burst_due_time_;
     }
 
-    /// @brief Whether a burst is open: its messages are not all sent and answered or retired
+    /// @brief Whether a burst is open: its messages are not all sent and answered, and it has not
+    /// ended early
     [[nodiscard]] bool burst_running() const {
         return this->burst_index_ < this->burst_size_;
     }
@@ -147,15 +156,21 @@ protected:
     // Internal helpers
     // ========================================
 
-    /// @brief Ends the current message without a measurement (unanswered or not sent); at the
-    /// burst's last message, completes the burst.
-    /// @param conn The connection that owns this burst.
-    /// @return true if this completed the burst.
-    bool retire_message(SendspinConnection* conn);
+    /// @brief The interval's share each message waits for its reply when the burst is on time
+    [[nodiscard]] int64_t message_wait_ms() const {
+        return this->burst_interval_ms_ / (this->burst_size_ + 1);
+    }
 
-    /// @brief Ends the burst, feeding its best measurement, if it has one, to the time filter
+    /// @brief Ends a valid burst, feeding its best measurement, if it has one, to the time filter
     /// @param conn The connection that owns this burst.
     void complete_burst(SendspinConnection* conn);
+
+    /// @brief Ends a burst that is not valid, feeding the time filter nothing, retiring the
+    /// message awaiting a reply on the connection, and bringing the next burst forward to the
+    /// retry delay (see the class comment)
+    /// @param conn The connection that owns this burst.
+    /// @param now_ms The clock reading loop() was called with.
+    void abandon_burst(SendspinConnection* conn, int64_t now_ms);
 
     // 64-bit fields
     int64_t best_max_error_{std::numeric_limits<int64_t>::max()};
@@ -163,17 +178,20 @@ protected:
     int64_t best_timestamp_{0};
     // When loop() gives up on the message awaiting a reply (see the class comment)
     int64_t current_message_deadline_{0};
-    // When the next burst opens: one interval after the last opened, 0 (due at once on any clock
-    // reading) after reset()
+    // When the next burst opens: one interval after the last opened or, if sooner, the retry delay
+    // after a burst that was not valid; 0 (due at once on any clock reading) after reset()
     int64_t next_burst_due_time_{0};
     int64_t burst_interval_ms_{SendspinClientConfig::DEFAULT_BURST_INTERVAL_MS};
+    // How soon the next burst opens after one that is not valid (see the class comment)
+    int64_t retry_delay_ms_{SendspinClientConfig::DEFAULT_BURST_INTERVAL_MS /
+                            (SendspinClientConfig::DEFAULT_BURST_SIZE + 1)};
     // client_transmitted of the time message awaiting a reply, 0 when none is (see
     // on_time_response())
     int64_t pending_embedded_{0};
 
     // 8-bit fields
     uint8_t burst_size_{SendspinClientConfig::DEFAULT_BURST_SIZE};
-    // Messages of the open burst answered or retired; burst_size_ when none is open
+    // Messages of the open burst answered; burst_size_ when none is open
     uint8_t burst_index_{SendspinClientConfig::DEFAULT_BURST_SIZE};
     // Flag set by on_time_response() when burst completes, consumed by loop()
     bool pending_burst_completed_{false};

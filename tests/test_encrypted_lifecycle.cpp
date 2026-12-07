@@ -145,6 +145,8 @@ constexpr uint16_t UNPAIRED_BAD_METHOD_TEST_PORT = 19204;
 constexpr uint16_t UNPAIRED_DELAY_NO_RECORD_TEST_PORT = 19205;
 constexpr uint16_t UNPAIRED_DELAY_RECORD_TEST_PORT = 19206;
 constexpr uint16_t PAIRING_WITHDRAWS_DELAY_TEST_PORT = 19207;
+constexpr uint16_t CLOCK_GATE_LOST_REPLY_TEST_PORT = 19208;
+constexpr uint16_t CLOCK_GATE_ALL_REPLIES_TEST_PORT = 19209;
 
 // Starts with no pairing records (unpaired: only the Sentinel PSK resolves), but captures every
 // record persisted via write_blob() to a record slot key, so the pairing-flow test below
@@ -1114,9 +1116,9 @@ TEST(EncryptedLifecycle, ClientStateWaitsForClockSyncWhileAPlayerIsActive) {
         config.server_port = row.port;
         config.time_burst_interval_ms = 100;
 
+        CountingPlayerListener player_listener;  // Outlives the client and its player
         PairedClientBundle bundle(config);
         SendspinClient& client = bundle.client();
-        CountingPlayerListener player_listener;
         client.add_player(make_pcm_player_config()).set_listener(&player_listener);
         client.add_metadata();
         ASSERT_TRUE(bundle.start());
@@ -1148,6 +1150,51 @@ TEST(EncryptedLifecycle, ClientStateWaitsForClockSyncWhileAPlayerIsActive) {
             EXPECT_EQ(server->client_state_count(), 1)
                 << "the activated player was reported before its clock synchronized";
         }
+
+        client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
+        pump_for(client, 100);
+    }
+}
+
+// messaging.md "Clock Synchronization": only a valid burst, every reply arriving, feeds the
+// filter, so an active player's first client/state, which waits for the filter's first
+// measurement, waits for one. The server loses the fourth reply of the first burst: that burst ends
+// there, and the state follows the next burst's full set of replies rather than a measurement from
+// the first three. The Control row loses no reply, so the state follows the first burst. The
+// default interval gives each reply a second, and the next burst follows a second after the lost
+// reply's wait, long before any burst on the schedule.
+TEST(EncryptedLifecycle, ClientStateWaitsForABurstWithEveryReply) {
+    constexpr int SIZE = SendspinClientConfig::DEFAULT_BURST_SIZE;
+    struct Row {
+        const char* name;
+        uint16_t port;
+        std::optional<int> unanswered;
+        int expected_client_times;
+    };
+    const Row rows[] = {
+        {"Control: every reply arrives", CLOCK_GATE_ALL_REPLIES_TEST_PORT, std::nullopt, SIZE},
+        {"the fourth reply is lost", CLOCK_GATE_LOST_REPLY_TEST_PORT, 3, 4 + SIZE},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        SendspinClientConfig config;
+        config.name = "Clock Gate Lost Reply Test Client";
+        config.server_port = row.port;
+
+        CountingPlayerListener player_listener;  // Outlives the client and its player
+        PairedClientBundle bundle(config);
+        SendspinClient& client = bundle.client();
+        client.add_player(make_pcm_player_config()).set_listener(&player_listener);
+        ASSERT_TRUE(bundle.start());
+
+        FakeEncryptedServerOptions options;
+        options.answer_time = true;
+        options.unanswered_time_message = row.unanswered;
+        options.first_roles_json = R"(["player@v1"])";
+        auto server = connect_paired_server(bundle.peer, row.port, std::move(options));
+
+        pump_until(client, [&] { return server->client_state_count() > 0; });
+        EXPECT_EQ(server->client_times_before_first_state(), row.expected_client_times);
 
         client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
         pump_for(client, 100);

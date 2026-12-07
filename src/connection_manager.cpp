@@ -946,7 +946,7 @@ uint32_t ConnectionManager::tick(int64_t now_us) {
     return next;
 }
 
-uint32_t ConnectionManager::run_time_sync() {
+uint32_t ConnectionManager::run_time_sync(bool inbound_backlog) {
     uint32_t next = ProtocolTask::NO_DEADLINE;
     AdmittedEntry* primary = this->primary();
     for (auto& entry : this->admitted_) {
@@ -979,7 +979,7 @@ uint32_t ConnectionManager::run_time_sync() {
         }
         const bool granted = entry.high_performance_held &&
                              this->client_->high_performance_granted(entry.high_performance_ticket);
-        const TimeBurstResult result = burst.loop(conn, now_ms, granted);
+        const TimeBurstResult result = burst.loop(conn, now_ms, granted, inbound_backlog);
         // A filter with no measurement yet has no error to report.
         if (result.burst_completed && &entry == primary && conn->is_time_synced()) {
             this->client_->post_time_sync_error(conn->time_filter().get_error());
