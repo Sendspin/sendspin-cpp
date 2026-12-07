@@ -141,7 +141,7 @@ static constexpr uint8_t FRAGMENT_FLAGS_RESERVED = 0xFC;
 static constexpr size_t FRAGMENT_CONT_HEADER_SIZE = 2;
 static constexpr size_t FRAGMENT_FIRST_HEADER_SIZE = FRAGMENT_CONT_HEADER_SIZE + 1;
 
-/// @brief First and last binary message ID that messaging.md "Binary Message ID Structure"
+/// @brief First and last binary message type that messaging.md "Binary message type structure"
 /// reserves for future use, so a fragmented message claiming one as its orig_type is an
 /// unimplemented message the receiver ignores.
 static constexpr uint8_t MSG_TYPE_RESERVED_FIRST = 2;

@@ -1654,7 +1654,7 @@ TEST_F(PairingStateMachineTest, DynamicCodeMalformedFrameDuringSessionClosesSile
     }
 }
 
-// A malformed message of any type (messaging.md "Binary Message ID Structure") closes the
+// A malformed message of any type (messaging.md "Binary message type structure") closes the
 // connection silently; one that ends a pairing attempt reports it as UNKNOWN. Controls: with no
 // attempt, or after the server acked pair-finalize (the attempt already ended at on_paired), the
 // close reports none. Reaches SendspinClient::process_json_message() and json_arena_ (private) to

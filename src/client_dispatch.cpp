@@ -80,11 +80,11 @@ namespace {
 /// does not own the role, is ignored. Ownership implies the role is active on the connection.
 ///
 /// messaging.md "Communication" keeps a message the client implements *recognized* while its role
-/// is inactive ("An ID the receiver implements is still recognized when its role is inactive"), so
-/// this is not the unknown-message rule: the message stays recognized and the connection is never
-/// closed for it, while what it carries for a role the connection does not take is skipped
-/// unparsed. messaging.md "server/activate" requires the mirror of this of servers, so a role
-/// removal the peer has not yet seen never costs the connection.
+/// is inactive ("A binary message type the receiver implements is still recognized when its role
+/// is inactive"), so this is not the unknown-message rule: the message stays recognized and the
+/// connection is never closed for it, while what it carries for a role the connection does not
+/// take is skipped unparsed. messaging.md "server/activate" requires the mirror of this of servers,
+/// so a role removal the peer has not yet seen never costs the connection.
 ///
 /// The handler a true verdict admits loads the role's teardown generation itself and stamps what
 /// it queues with it for the drains to check (RoleTeardown). Protocol task only.
@@ -420,7 +420,7 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
     // straight from the document into its slot; it builds no reply and keeps no view of the
     // document.
     //
-    // messaging.md "Binary Message ID Structure": a body that is not a UTF-8 JSON object with a
+    // messaging.md "Binary message type structure": a body that is not a UTF-8 JSON object with a
     // type string and a payload object is a protocol error the client MUST close the connection
     // on, closed silently like every other one the receive path finds (see
     // ConnectionManager::close_on_malformed_message()).

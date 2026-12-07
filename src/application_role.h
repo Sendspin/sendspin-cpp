@@ -30,9 +30,9 @@
 
 namespace sendspin {
 
-/// @brief Longest application-specific role name start() accepts, in bytes. The specification
-/// does not bound role names; this library limit sizes the stack buffer client/hello builds each
-/// "<role>_support" key in.
+/// @brief Longest application-specific role name start() accepts, in bytes: README.md "Role
+/// versioning" caps a role-version identifier at 64 bytes, and the cap sizes the stack buffer
+/// client/hello builds each "<role>_support" key in.
 constexpr size_t MAX_APPLICATION_ROLE_NAME_BYTES = 64;
 
 /// @brief Deepest support object start() accepts, in nesting levels with the object itself level

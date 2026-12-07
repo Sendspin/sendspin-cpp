@@ -178,7 +178,7 @@ std::optional<size_t> NoiseTransport::decrypt_in_place(uint8_t* ciphertext, size
 NoiseTransport::CompleteMessage NoiseTransport::accept_plaintext(uint8_t* plaintext, size_t len,
                                                                  bool admitted) {
     // Protocol task only.
-    // messaging.md "Binary Message ID Structure": an empty plaintext is a protocol error.
+    // messaging.md "Binary message type structure": an empty plaintext is a protocol error.
     if (len == 0) {
         SS_LOGW(TAG, "accept_plaintext: empty plaintext");
         this->reasm_reset();

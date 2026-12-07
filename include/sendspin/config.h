@@ -154,7 +154,7 @@ using SendspinMessageTraceFn = std::function<void(const SendspinTracedMessage& m
 /// it: the server may list it in active_roles, and the application defines what that means.
 struct SendspinApplicationRole {
     /// @brief Versioned role name: a leading `_`, a name, `@`, and a version, in visible ASCII
-    /// other than `"` and `\`, at most 64 bytes, a library limit the specification does not set
+    /// other than `"` and `\`, at most 64 bytes (README.md "Role versioning")
     /// (e.g. "_myapp_display@v1"). Include a vendor prefix to avoid collisions.
     std::string role;
 
@@ -633,10 +633,12 @@ enum class VisualizerSpectrumScale : uint8_t {
 
 /// @brief Spectrum visualization parameters: bin count, frequency range, and scale
 struct VisualizerSpectrumConfig {
-    /// @brief Number of display bins (bars on a graphical equalizer)
+    /// @brief Number of display bins (bars on a graphical equalizer), at least 1
     uint8_t n_disp_bins;
     VisualizerSpectrumScale scale;
+    /// @brief Lowest frequency in Hz to bin, below f_max
     uint16_t f_min;
+    /// @brief Highest frequency in Hz to bin
     uint16_t f_max;
 };
 
