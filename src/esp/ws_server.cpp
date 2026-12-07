@@ -107,10 +107,10 @@ bool SendspinWsServer::start(bool task_stack_in_psram, unsigned task_priority,
         return false;
     }
 
-    // httpd does not dispatch the upgrade GET to the handler; registering the handler itself as
-    // the post-handshake callback restores that dispatch, so httpd invokes it with the same GET
-    // request and the upgrade GET is the single upgrade signal. The component's Kconfig selects
-    // the option, so a build without it fails to compile here.
+    // httpd hands the upgrade GET only to ws_post_handshake_cb, not to the handler; registering
+    // the handler as that callback makes the upgrade GET its single upgrade signal. The field is
+    // set unguarded, so a build without HTTPD_WS_POST_HANDSHAKE_CB_SUPPORT (which the component's
+    // Kconfig selects) fails to compile.
     const httpd_uri_t sendspin_ws_uri = {
         .uri = "/sendspin",
         .method = HTTP_GET,
