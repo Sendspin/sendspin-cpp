@@ -40,16 +40,12 @@ TimeBurstResult SendspinTimeBurst::loop(SendspinConnection* conn, int64_t now_ms
     }
 
     // The schedule, not the burst, decides when the next burst starts (messaging.md "Clock
-    // Synchronization" bounds the spacing), so a burst still running then ends here.
+    // Synchronization" bounds the spacing), so a burst still running then ends here, short of its
+    // messages and so not valid.
     if (this->burst_running() && this->starts_burst(now_ms)) {
         SS_LOGD(TAG, "Time burst ended at message %u/%u by the next one", this->burst_index_ + 1,
                 this->burst_size_);
-        if (this->pending_embedded_ != 0) {
-            conn->cancel_time_frame();
-            this->pending_embedded_ = 0;
-        }
-        this->complete_burst(conn);
-        completed = true;
+        this->abandon_burst(conn, now_ms);
     }
 
     if (!this->burst_running()) {
@@ -66,12 +62,11 @@ TimeBurstResult SendspinTimeBurst::loop(SendspinConnection* conn, int64_t now_ms
         if (now_ms < this->current_message_deadline_) {
             return {.sent = false, .burst_completed = completed};
         }
-        SS_LOGW(TAG, "Time message %u/%u got no reply", this->burst_index_ + 1, this->burst_size_);
-        conn->cancel_time_frame();
-        this->pending_embedded_ = 0;
-        if (this->retire_message(conn)) {
-            return {.sent = false, .burst_completed = true};
-        }
+        // messaging.md "Clock Synchronization": a burst ends at a reply that times out.
+        SS_LOGW(TAG, "Time message %u/%u got no reply, burst dropped", this->burst_index_ + 1,
+                this->burst_size_);
+        this->abandon_burst(conn, now_ms);
+        return {.sent = false, .burst_completed = completed};
     }
 
     const int64_t embedded = conn->send_time_message();
@@ -83,15 +78,17 @@ TimeBurstResult SendspinTimeBurst::loop(SendspinConnection* conn, int64_t now_ms
         const int64_t shares = this->burst_size_ - this->burst_index_;
         this->pending_embedded_ = embedded;
         this->current_message_deadline_ =
-            now_ms + std::min(this->burst_interval_ms_ / (this->burst_size_ + 1),
-                              (this->next_burst_due_time_ - now_ms) / shares);
+            now_ms +
+            std::min(this->message_wait_ms(), (this->next_burst_due_time_ - now_ms) / shares);
         SS_LOGV(TAG, "Sent time message %u/%u", this->burst_index_ + 1, this->burst_size_);
         return {.sent = true, .burst_completed = completed};
     }
 
-    SS_LOGD(TAG, "Time message %u/%u not sent", this->burst_index_ + 1, this->burst_size_);
-    const bool retired_last = this->retire_message(conn);
-    return {.sent = false, .burst_completed = completed || retired_last};
+    // A message the connection does not send gets no reply either.
+    SS_LOGD(TAG, "Time message %u/%u not sent, burst dropped", this->burst_index_ + 1,
+            this->burst_size_);
+    this->abandon_burst(conn, now_ms);
+    return {.sent = false, .burst_completed = completed};
 }
 
 bool SendspinTimeBurst::on_time_response(SendspinConnection* conn, const TimeResponse& response) {
@@ -155,6 +152,7 @@ void SendspinTimeBurst::reset() {
     this->current_message_deadline_ = 0;
     this->pending_burst_completed_ = false;
     this->pending_embedded_ = 0;
+    this->retry_delay_ms_ = this->message_wait_ms();
     this->best_max_error_ = std::numeric_limits<int64_t>::max();
     this->best_offset_ = 0;
     this->best_timestamp_ = 0;
@@ -164,22 +162,25 @@ void SendspinTimeBurst::reset() {
 // Internal helpers
 // ============================================================================
 
-bool SendspinTimeBurst::retire_message(SendspinConnection* conn) {
-    this->burst_index_++;
-    if (this->burst_running()) {
-        return false;
-    }
-    this->complete_burst(conn);
-    return true;
-}
-
 void SendspinTimeBurst::complete_burst(SendspinConnection* conn) {
     this->burst_index_ = this->burst_size_;
+    this->retry_delay_ms_ = this->message_wait_ms();
     if (this->best_max_error_ < std::numeric_limits<int64_t>::max()) {
         conn->time_filter().update(this->best_offset_, this->best_max_error_,
                                    this->best_timestamp_);
         SS_LOGV(TAG, "Burst complete, best max_error: %" PRId64 " us", this->best_max_error_);
     }
+}
+
+void SendspinTimeBurst::abandon_burst(SendspinConnection* conn, int64_t now_ms) {
+    if (this->pending_embedded_ != 0) {
+        conn->cancel_time_frame();
+        this->pending_embedded_ = 0;
+    }
+    this->burst_index_ = this->burst_size_;
+    this->next_burst_due_time_ =
+        std::min(this->next_burst_due_time_, now_ms + this->retry_delay_ms_);
+    this->retry_delay_ms_ = std::min(2 * this->retry_delay_ms_, this->burst_interval_ms_);
 }
 
 }  // namespace sendspin

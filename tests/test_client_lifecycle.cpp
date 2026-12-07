@@ -31,6 +31,7 @@
 #include "inbound_ring.h"
 #include "inbound_test_helpers.h"
 #include "lifecycle_test_fixtures.h"
+#include "loopback_connection.h"  // run_loopback_handshake(), a stand-in's Noise session
 #include "metadata_role_impl.h"  // The applied metadata state and its slot
 #include "platform/time.h"
 #include "player_role_impl.h"  // Stream start and the sync task
@@ -1552,7 +1553,7 @@ public:
 // The high-performance hold taken for a time burst is released inside the connection-loss path
 // and again by stop(); request and release stay paired across a peer loss, a reconnect, and the
 // stop. With the default interval and no liveness check an unanswered burst, and its hold, stays
-// open for seconds, far longer than the test runs.
+// open for its first message's wait (a second), far longer than the test takes to drop the peer.
 TEST(ClientLifecycle, HighPerformanceRequestAndReleaseStayPaired) {
     auto config = make_config(HIGH_PERF_TEST_PORT);
     config.liveness_timeout_ms = 0;
@@ -1564,8 +1565,8 @@ TEST(ClientLifecycle, HighPerformanceRequestAndReleaseStayPaired) {
 
     auto server = connect_paired_server(bundle.peer, HIGH_PERF_TEST_PORT);
     pump_until(client, [&] { return client.is_connected(); });
-    // The default fake server never answers client/time, so the burst waits out each message and
-    // the hold stays held until the connection is lost.
+    // The default fake server never answers client/time, so the burst waits out its first message
+    // and the hold stays held until the connection is lost.
     pump_until(client, [&] { return listener.requests == 1; });
     EXPECT_EQ(listener.releases, 0);
 
@@ -3932,19 +3933,28 @@ public:
     int time_sync_updates{0};
 };
 
-/// An admitted, operational stand-in for a connection whose time burst runs.
+/// An admitted, operational stand-in for a connection whose time burst runs. It holds a Noise
+/// session, installed straight into noise_transport_ (with noise_handshake_complete_) as no
+/// handshake runs here, so its client/time frames are sent: a message not sent ends its burst.
 class OperationalStubConnection : public StubConnection {
 public:
     OperationalStubConnection() {
         this->set_client_hello_sent(true);
         this->set_server_hello_received(true);
         this->first_activate_received_ = true;
+        std::optional<LoopbackResult> loopback =
+            run_loopback_handshake(std::string(NOISE_SUITE_CHACHAPOLY));
+        if (!loopback.has_value()) {
+            ADD_FAILURE() << "the stand-in's loopback handshake failed, so it cannot send";
+            return;
+        }
+        this->noise_transport_.activate(std::move(loopback->responder_session.value()));
+        this->noise_handshake_complete_ = true;
     }
 };
 
 /// Whether the burst has written a client/time frame: send_time_message() seeds the frame's write
-/// time (time_frame_sent_us_, never 0) before handing it to the transport. The stand-in has no
-/// Noise session, so the frame goes no further than that; the seed is the one trace a written
+/// time (time_frame_sent_us_, never 0) before handing it to the transport, the one trace a written
 /// frame leaves that another thread may read (an atomic, unlike the frame's tag).
 int time_frames_written(const SendspinConnection& conn) {
     return conn.time_frame_sent_us_.load() != 0 ? 1 : 0;
