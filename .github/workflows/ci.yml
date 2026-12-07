@@ -218,7 +218,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # v5.5.5 and v6.0.1 are the minimums idf_component.yml allows on their release lines
+        # The oldest release idf_component.yml allows on each release line, plus ESPHome's default
         idf: [v5.5.5, v6.0.1, v6.1.1]
         config:
           - name: default

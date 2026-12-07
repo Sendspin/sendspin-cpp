@@ -1,12 +1,6 @@
 ## IDF Component Manager Manifest File
 name: "sendspin-cpp"
 dependencies:
-  # 5.5.5 / 6.0.1: tcp_transport caps a control frame's payload at 125 bytes (RFC 6455 5.5). Before
-  # it, esp_websocket_client echoes a PING longer than its receive buffer with the PING's own
-  # length, and the transport masks that many bytes in place, writing past the buffer. The
-  # component manager has no OR, so 6.0.0 is excluded on its own. The floor also covers 5.5.2,
-  # the first esp_ringbuf that takes the inbound ring's out-of-order returns on a full ring (see
-  # src/platform/shared_ring_buffer.h).
   idf: ">=5.5.5,!=6.0.0"
   # 1.6.1: the separate TX lock the Kconfig selects, with its lock-ordering fixes
   espressif/esp_websocket_client: ">=1.6.1"

@@ -41,7 +41,7 @@ dependencies:
   sendspin/sendspin-cpp: ">=0.1.2"
 ```
 
-Requires ESP-IDF v5.5.5 or later on the v5.5 line, or v6.0.1 or later: earlier releases let a WebSocket server's oversized PING overflow the client's receive buffer.
+Requires ESP-IDF v5.5.5 or later on the v5.5 line, or v6.0.1 or later.
 
 ## Examples
 
