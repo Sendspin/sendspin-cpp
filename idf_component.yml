@@ -2,12 +2,9 @@
 name: "sendspin-cpp"
 dependencies:
   idf: ">=5.5.5,!=6.0.0,!=6.0.1"
-  # 1.6.1: the separate TX lock the Kconfig selects, with its lock-ordering fixes
   espressif/esp_websocket_client: ">=1.6.1"
   bblanchon/arduinojson: ">=7.4.2"
   esphome/noise-c: ">=0.1.13"
-# 0.3.1: the decoder keeps sample-buffer capacity across reset(), growing it only when
-# a later stream's max block size × channel count exceeds the retained capacity
   esphome/micro-flac:
     version: ">=0.3.1"
     rules:

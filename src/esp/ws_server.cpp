@@ -386,11 +386,10 @@ SS_HOT esp_err_t SendspinWsServer::websocket_handler(httpd_req_t* req) {
     SendspinWsServer* server =
         static_cast<SendspinWsServer*>(httpd_get_global_user_ctx(req->handle));
 
-    // Upgrade GET: the sole upgrade signal on every IDF version (see start()), and one httpd has
-    // already answered and marked upgraded. httpd also dispatches a plain GET to /sendspin here,
-    // unanswered, so that one is refused; ESP_FAIL has httpd close the session. Frames are
-    // processed strictly after this request cycle on the same httpd task, so delivery always
-    // precedes the first frame.
+    // Upgrade GET: the sole upgrade signal (see start()), and one httpd has already answered and
+    // marked upgraded. httpd also dispatches a plain GET to /sendspin here, unanswered, so that
+    // one is refused; ESP_FAIL has httpd close the session. Frames are processed strictly after
+    // this request cycle on the same httpd task, so delivery always precedes the first frame.
     if (req->method == HTTP_GET) {
         if (httpd_ws_get_fd_info(req->handle, sockfd) != HTTPD_WS_CLIENT_WEBSOCKET) {
             SS_LOGW(TAG, "GET on socket %d is not a WebSocket upgrade, refusing it", sockfd);
