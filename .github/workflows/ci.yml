@@ -219,7 +219,7 @@ jobs:
       fail-fast: false
       matrix:
         # The oldest release idf_component.yml allows on each release line, plus ESPHome's default
-        idf: [v5.5.5, v6.0.1, v6.1.1]
+        idf: [v5.5.5, v6.0.2, v6.1.1]
         config:
           - name: default
             sdkconfig_defaults: sdkconfig.defaults
