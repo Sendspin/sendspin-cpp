@@ -826,11 +826,10 @@ bool process_server_state_controller(JsonObject root, ControllerStatePayload* co
     // overlaid on what came before (matching the metadata and color parsers).
     *controller_state = ControllerStatePayload{};
 
-    // Parse supported_commands array. The controller role is frozen at v1, so an unrecognized
-    // command is a non-compliant value rather than a forward-compatible one: drop and log it. The
-    // commands are held as a set, so the public list orders them by enumerator and collapses a
-    // repeat: roles/controller/v1.md "server/state controller object" makes them a subset, with
-    // no order.
+    // Parse supported_commands array. roles/controller/v1.md "server/state controller object"
+    // has clients ignore an entry they do not recognize: drop and log it. The commands are held as
+    // a set, so the public list orders them by enumerator and collapses a repeat: the same section
+    // makes them a subset, with no order.
     if (controller_object["supported_commands"].is<JsonArray>()) {
         JsonArrayConst commands_array =
             controller_object["supported_commands"].as<JsonArrayConst>();
@@ -1214,7 +1213,7 @@ void build_client_state_message(const ClientStateMessage* msg, JsonDocument& doc
         const auto& vis = msg->visualizer.value();
         JsonObject vis_json = root["payload"]["visualizer"].to<JsonObject>();
         // roles/visualizer/v1.md "client/state visualizer object": types and rate_max are always
-        // present (types may be empty to request no data), spectrum only with that type.
+        // present (types may be empty to request no data), spectrum whenever it is configured.
         JsonArray types_list = vis_json["types"].to<JsonArray>();
         for (const auto& type : vis.types) {
             types_list.add(to_cstr(type));

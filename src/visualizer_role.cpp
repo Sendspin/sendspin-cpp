@@ -181,10 +181,12 @@ void VisualizerRole::Impl::attach_inbox(Inbox& inbox) {
 
 bool VisualizerRole::Impl::start(InboundRing* ring) {
     // roles/visualizer/v1.md "client/state visualizer object": rate_max is a positive integer,
-    // and a types list containing 'spectrum' without a spectrum object is a protocol error the
-    // server SHOULD close the connection for. The configuration is reported as given, so a
-    // config the spec forbids refuses to start here rather than being discovered as an
-    // unexplained disconnect, the same posture the player takes on its format list.
+    // n_disp_bins is at least 1, and a types list containing 'spectrum' without a spectrum object,
+    // or a spectrum object with f_min at or above f_max, is a protocol error the server MUST close
+    // the connection for. The configuration is reported as given, a spectrum object even without
+    // the spectrum type, so a config the spec forbids refuses to start here rather than being
+    // discovered as an unexplained disconnect, the same posture the player takes on its format
+    // list.
     const VisualizerStreamConfig& stream = this->config.stream;
     if (stream.rate_max == 0 && !stream.types.empty()) {
         SS_LOGE(TAG, "VisualizerStreamConfig::rate_max must be positive while types are requested");
@@ -202,6 +204,16 @@ bool VisualizerRole::Impl::start(InboundRing* ring) {
             stream.types.end()) {
         SS_LOGE(TAG, "VisualizerStreamConfig::spectrum is required to request the spectrum type");
         return false;
+    }
+    if (stream.spectrum.has_value()) {
+        if (stream.spectrum->n_disp_bins == 0) {
+            SS_LOGE(TAG, "VisualizerSpectrumConfig::n_disp_bins must be at least 1");
+            return false;
+        }
+        if (stream.spectrum->f_min >= stream.spectrum->f_max) {
+            SS_LOGE(TAG, "VisualizerSpectrumConfig::f_min must be below f_max");
+            return false;
+        }
     }
     if (this->drain_task->drain_thread.joinable()) {
         return true;  // Already running

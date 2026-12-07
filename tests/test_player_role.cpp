@@ -507,8 +507,8 @@ TEST(PlayerRoleAvailability, AudioIsDiscardedWhileUnavailableOrWithoutPlayback) 
 // unavailable or the connection without 'playback' (messaging.md "Communication": a discarded
 // payload still gets the role's required message checks). A message for a role inactive on the
 // connection is discarded unchecked (messaging.md "server/activate"), and so is one with a type
-// roles/visualizer/v1.md reserves (messaging.md "Communication": an ID the client does not
-// implement is ignored). The visualizer and artwork roles are never started, so they have no
+// roles/visualizer/v1.md reserves (messaging.md "Communication": a binary message type the client
+// does not implement is ignored). The visualizer and artwork roles are never started, so they have no
 // stream.
 TEST(BinaryMessageLength, AShortMessageForAnActiveRoleClosesTheConnection) {
     constexpr uint8_t PLAYER = SENDSPIN_BINARY_PLAYER_AUDIO;

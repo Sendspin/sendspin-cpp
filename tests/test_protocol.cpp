@@ -1232,10 +1232,10 @@ TEST(Protocol, StreamStartRejectsAnIncompleteVisualizerSection) {
     }
 }
 
-// supported_commands is validated element-by-element. The controller role is frozen at v1, so an
-// unrecognized command is a non-compliant value that is dropped (and logged), while the valid
-// commands around it are kept. roles/controller/v1.md "server/state controller object" makes them
-// a subset, so a repeated command is held once.
+// supported_commands is validated element-by-element. roles/controller/v1.md "server/state
+// controller object" has clients ignore an entry they do not recognize, so it is dropped (and
+// logged) while the valid commands around it are kept. The same section makes them a subset, so a
+// repeated command is held once.
 TEST(Protocol, ControllerSupportedCommandsValidation) {
     JsonDocument doc;
     JsonObject root;

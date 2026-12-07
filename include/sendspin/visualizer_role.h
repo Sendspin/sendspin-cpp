@@ -55,8 +55,9 @@ static_assert(sizeof(VisualizerStream) == 4, "the flags and rate_max pack into f
 /// @brief Listener for visualizer role events
 ///
 /// Data values (loudness, spectrum bins, f_peak amplitude) use the full uint16 range
-/// 0-65535, where 0 = silence (-60 dB) and 65535 = full scale (0 dB), A-weighted and
-/// mapped linearly in dB across that range.
+/// 0-65535, where 0 = silence (-60 dB) and 65535 = full scale (0 dB), mapped linearly in dB
+/// across that range. Loudness is K-weighted, the f_peak amplitude A-weighted, and spectrum
+/// bins unweighted.
 ///
 /// THREAD SAFETY: the per-type data callbacks (on_loudness, on_beat, on_f_peak,
 /// on_spectrum_bins, on_peak) fire on a dedicated drain thread,
@@ -69,7 +70,7 @@ class VisualizerRoleListener {
 public:
     virtual ~VisualizerRoleListener() = default;
 
-    /// @brief Called with an overall A-weighted loudness value
+    /// @brief Called with an overall K-weighted loudness value
     virtual void on_loudness(int64_t /*client_timestamp*/, uint16_t /*loudness*/) {}
 
     /// @brief Called on musical beat events

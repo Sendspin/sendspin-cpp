@@ -1245,7 +1245,7 @@ TEST(NoiseTransport, TamperedCiphertextClosesConnection) {
     EXPECT_TRUE(conn.sent_binary_.empty());
 }
 
-// messaging.md "Binary Message ID Structure": an authentic message whose plaintext is empty is a
+// messaging.md "Binary message type structure": an authentic message whose plaintext is empty is a
 // protocol error, closed silently. Control: a plaintext of its ID byte alone is a message, handed
 // on for its role to judge.
 TEST(NoiseTransport, AnEmptyPlaintextClosesSilently) {

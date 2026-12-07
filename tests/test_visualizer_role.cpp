@@ -1320,9 +1320,11 @@ std::unique_ptr<VisualizerRole::Impl> make_impl_with_stream(VisualizerStreamConf
 }  // namespace
 
 // roles/visualizer/v1.md "client/state visualizer object": a types list carrying 'spectrum'
-// without a spectrum object, or a rate_max of zero while asking for data, is a protocol error the
-// server closes the connection for, so the role refuses the configuration rather than letting the
-// consumer discover it as a disconnect.
+// without a spectrum object, a rate_max of zero while asking for data, or a spectrum object with
+// no bins or with f_min at or above f_max, is a protocol error the server closes the connection
+// for, so the role refuses the configuration rather than letting the consumer discover it as a
+// disconnect. client/state reports a spectrum object without the spectrum type too, so its limits
+// hold either way.
 TEST(VisualizerStartValidation, SpecInvalidStreamConfigRefusesToStart) {
     const VisualizerSpectrumConfig spectrum{
         .n_disp_bins = 16,
@@ -1330,6 +1332,14 @@ TEST(VisualizerStartValidation, SpecInvalidStreamConfigRefusesToStart) {
         .f_min = 20,
         .f_max = 20000,
     };
+    VisualizerSpectrumConfig no_bins = spectrum;
+    no_bins.n_disp_bins = 0;
+    VisualizerSpectrumConfig one_hz_band = spectrum;
+    one_hz_band.f_min = 19999;
+    VisualizerSpectrumConfig empty_band = spectrum;
+    empty_band.f_min = 20000;
+    VisualizerSpectrumConfig inverted_band = spectrum;
+    inverted_band.f_min = 20001;
 
     struct Row {
         const char* name;
@@ -1346,6 +1356,35 @@ TEST(VisualizerStartValidation, SpecInvalidStreamConfigRefusesToStart) {
          VisualizerStreamConfig{.types = {VisualizerDataType::SPECTRUM}, .rate_max = 25}, false},
         {"zero rate_max while requesting a type",
          VisualizerStreamConfig{.types = {VisualizerDataType::BEAT}, .rate_max = 0}, false},
+        {"Control: f_min just below f_max",
+         VisualizerStreamConfig{.types = {VisualizerDataType::SPECTRUM},
+                                .rate_max = 25,
+                                .spectrum = one_hz_band},
+         true},
+        {"spectrum with no bins",
+         VisualizerStreamConfig{
+             .types = {VisualizerDataType::SPECTRUM}, .rate_max = 25, .spectrum = no_bins},
+         false},
+        {"f_min equal to f_max",
+         VisualizerStreamConfig{
+             .types = {VisualizerDataType::SPECTRUM}, .rate_max = 25, .spectrum = empty_band},
+         false},
+        {"f_min above f_max",
+         VisualizerStreamConfig{
+             .types = {VisualizerDataType::SPECTRUM}, .rate_max = 25, .spectrum = inverted_band},
+         false},
+        {"Control: a valid spectrum object without the spectrum type",
+         VisualizerStreamConfig{
+             .types = {VisualizerDataType::LOUDNESS}, .rate_max = 25, .spectrum = spectrum},
+         true},
+        {"no bins without the spectrum type",
+         VisualizerStreamConfig{
+             .types = {VisualizerDataType::LOUDNESS}, .rate_max = 25, .spectrum = no_bins},
+         false},
+        {"f_min at f_max without the spectrum type",
+         VisualizerStreamConfig{
+             .types = {VisualizerDataType::LOUDNESS}, .rate_max = 25, .spectrum = empty_band},
+         false},
     };
 
     for (const Row& row : rows) {

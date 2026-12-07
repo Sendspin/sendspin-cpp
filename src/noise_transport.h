@@ -76,7 +76,7 @@ public:
         /// error: a first fragment while one is in flight, a non-first fragment with none in
         /// flight, a non-fragment message while one is in flight, a nonzero reserved flag bit,
         /// an orig_type of 1, a fragment frame missing its flags byte, or a first fragment
-        /// missing its orig_type, or an empty plaintext ("Binary Message ID Structure"), rather
+        /// missing its orig_type, or an empty plaintext ("Binary message type structure"), rather
         /// than the benign "no complete message yet" mid-reassembly state. The caller must close
         /// the connection when this is true.
         bool malformed{false};

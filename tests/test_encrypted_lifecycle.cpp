@@ -2235,7 +2235,7 @@ TEST(EncryptedLifecycle, AnUnhandledTypeIsLoggedOnlyUpToTheBound) {
     EXPECT_EQ(log.find(type.substr(0, PEER_TEXT_LOG_BYTES + 1)), std::string::npos) << log;
 }
 
-// messaging.md "Binary Message ID Structure": a JSON body (ID 0) that is not a valid UTF-8 JSON
+// messaging.md "Binary message type structure": a JSON body (type 0) that is not a valid UTF-8 JSON
 // object with a type string and a payload object is a protocol error the client closes the
 // connection on, silently. Every connection's JSON goes through this one dispatch, admitted or
 // not. Kept open: a well-formed message of an unrecognized type, which messaging.md

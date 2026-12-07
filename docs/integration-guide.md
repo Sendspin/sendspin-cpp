@@ -212,7 +212,7 @@ config.application_roles.push_back({"_acme_display@v1", std::string(R"({"port":8
 config.application_roles.push_back({"_acme_lights@v1", std::nullopt});  // no support object
 ```
 
-A role name is a leading `_`, a name, `@` and a version, in visible ASCII other than `"` and `\`, and at most 64 bytes, a library limit the specification does not set; include a vendor prefix to avoid collisions. `support_json` is serialized JSON and must be exactly one object, nested at most 8 levels deep (the object itself is level 1) so the hello stays within the 10 levels messaging.md "client/hello" allows; `start()` parses it and sends the parser's own serialization, so lenient input such as an unquoted key goes out as standard JSON. A string that is not UTF-8, or holds a control character the serializer would write back unescaped (a raw one, or an escape such as `\u0001`), is refused. An escaped surrogate outside a valid pair is dropped or replaced by another character, and a number beyond `double` range goes out as `null`, so keep to plain values. The whole `client/hello`, support objects included, must also fit the 16384 bytes messaging.md "client/hello" allows; `start()` builds one to check, counting a MAC address the platform may detect only later. `client.start()` logs an error and returns false on a malformed name, a name listed twice, a support object that does not meet those rules, or a hello over that size. The library only announces these roles: the server may list one in `active_roles`, and what that means, and any messages it carries, is up to the application.
+A role name is a leading `_`, a name, `@` and a version, in visible ASCII other than `"` and `\`, and at most 64 bytes (README.md "Role versioning"); include a vendor prefix to avoid collisions. `support_json` is serialized JSON and must be exactly one object, nested at most 8 levels deep (the object itself is level 1) so the hello stays within the 10 levels messaging.md "client/hello" allows; `start()` parses it and sends the parser's own serialization, so lenient input such as an unquoted key goes out as standard JSON. A string that is not UTF-8, or holds a control character the serializer would write back unescaped (a raw one, or an escape such as `\u0001`), is refused. An escaped surrogate outside a valid pair is dropped or replaced by another character, and a number beyond `double` range goes out as `null`, so keep to plain values. The whole `client/hello`, support objects included, must also fit the 16384 bytes messaging.md "client/hello" allows; `start()` builds one to check, counting a MAC address the platform may detect only later. `client.start()` logs an error and returns false on a malformed name, a name listed twice, a support object that does not meet those rules, or a hello over that size. The library only announces these roles: the server may list one in `active_roles`, and what that means, and any messages it carries, is up to the application.
 
 The library does not report which application roles the server activates: it reads `active_roles` into the set of its own roles plus whether the list has any entry, so an application that needs to know learns it through its own channel. An activated application role still makes `active_roles` non-empty, so on a connection that is not playback-capable (messaging.md "server/activate", "Playback-capable connections") the client closes with `unauthorized`, or with `pairing_required` when enabling unpaired access would have admitted it, just as it does for one of its own roles.
 
@@ -1570,10 +1570,12 @@ Configuration passed to `client.add_visualizer()`.
 
 | Field | Type | Description |
 |---|---|---|
-| `n_disp_bins` | `uint8_t` | Number of frequency bins to receive; `start()` reserves this many for `on_spectrum_bins()`. A stream may serve fewer; one that serves more, or another `scale` or frequency range, drops its spectrum frames |
+| `n_disp_bins` | `uint8_t` | Number of frequency bins to receive, at least 1; `start()` reserves this many for `on_spectrum_bins()`. A stream may serve fewer; one that serves more, or another `scale` or frequency range, drops its spectrum frames |
 | `scale` | `VisualizerSpectrumScale` | Frequency scale (`MEL`, `LOG`, or `LIN`) |
-| `f_min` | `uint16_t` | Minimum frequency in Hz |
+| `f_min` | `uint16_t` | Minimum frequency in Hz, below `f_max` |
 | `f_max` | `uint16_t` | Maximum frequency in Hz |
+
+A `spectrum` outside these limits makes `SendspinClient::start()` fail even without `SPECTRUM` in `types`, since `client/state` reports it either way.
 
 ### SourceRoleConfig
 
