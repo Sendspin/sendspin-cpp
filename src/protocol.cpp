@@ -14,7 +14,6 @@
 
 #include "application_role.h"
 #include "platform/base64.h"
-#include "platform/crypto.h"
 #include "platform/json_arena.h"
 #include "platform/logging.h"
 #include "protocol_messages.h"
@@ -44,15 +43,9 @@ namespace sendspin {
 
 static const char* const TAG = "sendspin.protocol";
 
-/// @brief messaging.md "group/update": a group_id that is not 43 base64url characters is normalized
-/// until servers send that format, then this flips and a group/update whose group_id is absent or
-/// not in that format closes the connection.
-static constexpr bool GROUP_ID_STRICT = false;
-
-/// @brief roles/metadata/v1.md "server/state metadata object": a text field over its cap is cut to
-/// it until servers keep to the caps, then this flips and such a server/state is a protocol error
-/// that closes the connection (messaging.md "Out-of-range values").
-static constexpr bool METADATA_STRICT = false;
+/// @brief messaging.md "server/hello": `languages` holds 1-8 tags of at most 35 bytes each
+static constexpr size_t MAX_LANGUAGES = 8;
+static constexpr size_t MAX_LANGUAGE_TAG_BYTES = 35;
 
 // ============================================================================
 // Static helpers
@@ -85,6 +78,36 @@ static std::optional<T> read_uint_field(JsonVariantConst var, const char* name,
     return value;
 }
 
+/// @brief Reads an optional integer field whose definition gives it a fixed range, [min, max], into
+/// `out`; INT64_MAX as `max` is no upper bound. A present integer outside that range is REJECTED
+/// (messaging.md "Out-of-range values"); a value of the wrong JSON type (ArduinoJson holds an
+/// integer past uint64 as a float), or within the range but beyond what T holds, is logged and
+/// left ABSENT, like read_uint_field().
+template <typename T>
+static FieldOutcome read_ranged_field(JsonVariantConst var, const char* name, int64_t min,
+                                      int64_t max, std::optional<T>* out) {
+    if (var.isUnbound() || var.isNull()) {
+        return FieldOutcome::ABSENT;
+    }
+    if (!var.is<int64_t>() && !var.is<uint64_t>()) {
+        SS_LOGW(TAG, "Ignoring field '%s': expected integer", name);
+        return FieldOutcome::ABSENT;
+    }
+    // A uint64 above INT64_MAX is above every bounded range
+    const int64_t value = var.is<int64_t>() ? var.as<int64_t>() : INT64_MAX;
+    if (value < min || value > max) {
+        SS_LOGW(TAG, "Invalid field '%s': outside [%lld, %lld]; closing connection", name,
+                static_cast<long long>(min), static_cast<long long>(max));
+        return FieldOutcome::REJECTED;
+    }
+    if (!var.is<T>()) {
+        SS_LOGW(TAG, "Ignoring field '%s': too large", name);
+        return FieldOutcome::ABSENT;
+    }
+    *out = var.as<T>();
+    return FieldOutcome::KEPT;
+}
+
 /// @brief Reads an optional boolean field. Absent or null returns nullopt silently; a present
 /// non-boolean value (including 0/1 integers) is logged and dropped. Strict: only genuine JSON
 /// true/false is accepted, matching a spec-compliant server.
@@ -102,15 +125,20 @@ static std::optional<bool> read_bool_field(JsonVariantConst var, const char* nam
 /// @brief Reads a stream/end or stream/clear `roles` list into `out`: nullopt when absent or null,
 /// otherwise the stream roles it names ('player', 'artwork', 'visualizer'), any other entry
 /// ignored.
-/// @return false (logged) when `roles` is present but not an array.
-static bool read_stream_roles(JsonVariantConst var, const char* type, StreamRoles* out) {
+/// @return IGNORED (logged) when `roles` is present but not an array; REJECTED (logged) when it is
+/// empty, since messaging.md "stream/end" and "stream/clear" make it a non-empty list.
+static ParseOutcome read_stream_roles(JsonVariantConst var, const char* type, StreamRoles* out) {
     if (var.isNull()) {
         *out = std::nullopt;
-        return true;
+        return ParseOutcome::PARSED;
     }
     if (!var.is<JsonArrayConst>()) {
         SS_LOGE(TAG, "Invalid %s message: roles is not an array", type);
-        return false;
+        return ParseOutcome::IGNORED;
+    }
+    if (var.as<JsonArrayConst>().size() == 0) {
+        SS_LOGW(TAG, "Invalid %s message: roles is empty; closing connection", type);
+        return ParseOutcome::REJECTED;
     }
     EnumSet<SendspinRole> roles;
     for (JsonVariantConst role : var.as<JsonArrayConst>()) {
@@ -124,19 +152,19 @@ static bool read_stream_roles(JsonVariantConst var, const char* type, StreamRole
         }
     }
     *out = roles;
-    return true;
+    return ParseOutcome::PARSED;
 }
 
-/// @brief Reads a friendly name: messaging.md "server/hello" and "group/update" cap one at
-/// MAX_FRIENDLY_NAME_BYTES, and a longer one is truncated at a UTF-8 character boundary (logged),
-/// never rejected. `var` must hold a string.
-static std::string_view read_friendly_name(JsonVariantConst var, const char* field) {
-    const auto text = var.as<std::string_view>();
-    const std::string_view kept = utf8_truncate(text, MAX_FRIENDLY_NAME_BYTES);
-    if (kept.size() != text.size()) {
-        SS_LOGW(TAG, "Truncating %s: longer than %zu bytes", field, MAX_FRIENDLY_NAME_BYTES);
+/// @brief Reads a friendly name into `out`: messaging.md "server/hello" and "group/update" cap one
+/// at MAX_FRIENDLY_NAME_BYTES. `var` must hold a string.
+/// @return false (logged) when the name is longer, which closes the connection.
+static bool read_friendly_name(JsonVariantConst var, const char* field, ServerName* out) {
+    if (!out->assign(var.as<std::string_view>())) {
+        SS_LOGW(TAG, "Invalid %s: longer than %zu bytes; closing connection", field,
+                MAX_FRIENDLY_NAME_BYTES);
+        return false;
     }
-    return kept;
+    return true;
 }
 
 /// @brief Reads an enum field parsed from a wire string via `from_string`. Absent or null returns
@@ -260,67 +288,73 @@ static bool process_artwork_channel_object(const JsonObject channel_object,
     return true;
 }
 
-static bool process_server_player_command_object(const JsonObject player_object,
-                                                 ServerPlayerCommandObject* player_cmd) {
-    if (player_cmd == nullptr || !player_object["command"].is<JsonVariant>()) {
-        return false;
-    }
-
+static ParseOutcome process_server_player_command_object(const JsonObject player_object,
+                                                         ServerPlayerCommandObject* player_cmd) {
     auto command = read_enum_field(player_object["command"], "command", player_command_from_string);
     if (!command.has_value()) {
         SS_LOGE(TAG, "Invalid server player command");
-        return false;
+        return ParseOutcome::IGNORED;
     }
     player_cmd->command = command.value();
 
-    // Parse optional fields
-    if (auto v = read_uint_field<uint8_t>(player_object["volume"], "volume", 0, VOLUME_MAX)) {
-        player_cmd->volume = v;
+    if (read_ranged_field(player_object["volume"], "volume", 0, VOLUME_MAX, &player_cmd->volume) ==
+            FieldOutcome::REJECTED ||
+        read_ranged_field(player_object["output_delay_ms"], "output_delay_ms", 0,
+                          MAX_OUTPUT_DELAY_MS,
+                          &player_cmd->output_delay_ms) == FieldOutcome::REJECTED) {
+        return ParseOutcome::REJECTED;
     }
 
     if (auto v = read_bool_field(player_object["mute"], "mute")) {
         player_cmd->mute = v;
     }
 
-    if (auto v = read_uint_field<uint16_t>(player_object["output_delay_ms"], "output_delay_ms")) {
-        player_cmd->output_delay_ms = v;
-    }
-
-    return true;
+    return ParseOutcome::PARSED;
 }
 
 // Parses a single `[R, G, B]` color field of a server/state color object. A field the object does
-// not carry, or carries malformed (logged), leaves `out` without a value. Each component is read
-// as a uint8, so its type check is also its range check.
-static void parse_color_field(JsonVariantConst var, const char* name,
+// not carry, or carries as something other than an array of integers (logged), leaves `out`
+// without a value.
+// @return false (logged) when the array is not three components in 0-255, which roles/color/v1.md
+// "server/state color object" fixes, so the connection closes.
+static bool parse_color_field(JsonVariantConst var, const char* name,
                               std::optional<RgbColor>* out) {
     // An explicit null is treated as an absent field rather than a wrong-typed one:
     // roles/color/v1.md defines no null form to log against.
     if (var.isUnbound() || var.isNull()) {
-        return;
+        return true;
     }
     if (!var.is<JsonArrayConst>()) {
         SS_LOGW(TAG, "Ignoring field '%s': expected [R, G, B] array", name);
-        return;
+        return true;
     }
     JsonArrayConst arr = var.as<JsonArrayConst>();
     if (arr.size() != 3) {
-        SS_LOGW(TAG, "Ignoring field '%s': expected 3 components, got %zu", name, arr.size());
-        return;
+        SS_LOGW(TAG, "Invalid field '%s': %zu components; closing connection", name, arr.size());
+        return false;
+    }
+    // Every component is range-checked before a wrong-typed one drops the color.
+    std::array<std::optional<uint8_t>, 3> components{};
+    for (size_t i = 0; i < 3; i++) {
+        if (read_ranged_field(arr[i], name, 0, UINT8_MAX, &components[i]) ==
+            FieldOutcome::REJECTED) {
+            return false;
+        }
     }
     RgbColor color{};
     for (size_t i = 0; i < 3; i++) {
-        auto component = read_uint_field<uint8_t>(arr[i], name);
-        if (!component) {
-            return;  // out of [0, 255] or wrong type; already logged
+        const std::optional<uint8_t>& component = components[i];
+        if (!component.has_value()) {
+            return true;  // not an integer; already logged
         }
-        color[i] = *component;
+        color[i] = component.value();
     }
     // cppcheck-suppress autoVariables
     // False positive: RgbColor is std::array<uint8_t, 3> (include/sendspin/color_role.h), a
     // plain value type. This assigns *out by value through std::optional's assignment operator;
     // it does not take the address of the local `color`.
     *out = color;
+    return true;
 }
 
 // ============================================================================
@@ -391,18 +425,41 @@ SendspinServerToClientMessageType determine_message_type(JsonObject root) {
 
 // Message processing
 
-bool process_server_hello_message(JsonObject root, ServerHelloMessage* hello_msg) {
+// messaging.md "server/hello": `languages` is a hint for operator-facing output, whose only use
+// here would be spoken pairing-code emission (pairing.md "Digits emission"), which this library
+// does not implement, so it is checked against its limits but not kept.
+static bool languages_within_limits(JsonVariantConst var) {
+    if (!var.is<JsonArrayConst>()) {
+        return true;
+    }
+    const JsonArrayConst tags = var.as<JsonArrayConst>();
+    if (tags.size() < 1 || tags.size() > MAX_LANGUAGES) {
+        SS_LOGW(TAG, "Invalid server/hello: %zu languages; closing connection", tags.size());
+        return false;
+    }
+    for (JsonVariantConst tag : tags) {
+        if (tag.is<const char*>() && tag.as<std::string_view>().size() > MAX_LANGUAGE_TAG_BYTES) {
+            SS_LOGW(TAG, "Invalid server/hello: a language tag over %zu bytes; closing connection",
+                    MAX_LANGUAGE_TAG_BYTES);
+            return false;
+        }
+    }
+    return true;
+}
+
+ParseOutcome process_server_hello_message(JsonObject root, ServerHelloMessage* hello_msg) {
     // server_id is taken from the Noise handshake result, not parsed here.
     if (!root["payload"]["name"].is<const char*>()) {
         SS_LOGE(TAG, "Invalid server/hello message: missing name");
-        return false;
+        return ParseOutcome::IGNORED;
     }
-
     if (hello_msg == nullptr) {
-        return true;
+        return ParseOutcome::PARSED;
     }
-    // read_friendly_name() cuts it to the name's capacity.
-    (void)hello_msg->name.assign(read_friendly_name(root["payload"]["name"], "server/hello name"));
+    if (!read_friendly_name(root["payload"]["name"], "server/hello name", &hello_msg->name) ||
+        !languages_within_limits(root["payload"]["languages"])) {
+        return ParseOutcome::REJECTED;
+    }
 
     // roles/source/v1.md "server/hello source@v1 support object": supported_codecs is a required
     // list of strings that must include flac and pcm, and a source ignores the codec identifiers
@@ -435,17 +492,17 @@ bool process_server_hello_message(JsonObject root, ServerHelloMessage* hello_msg
         }
     }
 
-    return true;
+    return ParseOutcome::PARSED;
 }
 
-bool process_server_activate_message(JsonObject root, ServerActivateMessage* activate_msg) {
+ParseOutcome process_server_activate_message(JsonObject root, ServerActivateMessage* activate_msg) {
     if (!root["payload"]["activities"].is<JsonArrayConst>()) {
         SS_LOGE(TAG, "Invalid server/activate message: missing activities array");
-        return false;
+        return ParseOutcome::IGNORED;
     }
 
     if (activate_msg == nullptr) {
-        return true;
+        return ParseOutcome::PARSED;
     }
 
     activate_msg->activities = ActivitySet{};
@@ -471,12 +528,18 @@ bool process_server_activate_message(JsonObject root, ServerActivateMessage* act
     } else if (roles_var.is<JsonArrayConst>()) {
         ActiveRoles roles;
         for (JsonVariantConst role_var : roles_var.as<JsonArrayConst>()) {
-            roles.add(role_var | std::string_view(""));
+            const std::string_view role = role_var | std::string_view("");
+            if (!is_within_role_id_limits(role)) {
+                SS_LOGW(TAG, "Invalid server/activate: an active_roles entry outside the role id "
+                             "limits; closing connection");
+                return ParseOutcome::REJECTED;
+            }
+            roles.add(role);
         }
         activate_msg->active_roles = roles;
     } else {
         SS_LOGE(TAG, "Invalid server/activate message: active_roles is not an array");
-        return false;
+        return ParseOutcome::IGNORED;
     }
 
     // pairing object: required when 'pairing' is in activities, ignored otherwise (the
@@ -489,14 +552,9 @@ bool process_server_activate_message(JsonObject root, ServerActivateMessage* act
             read_enum_field(pairing_var["method"], "pairing.method", pair_method_from_string);
         activate_msg->pairing_format = read_enum_field(pairing_var["format"], "pairing.format",
                                                        pairing_code_format_from_string);
-        // The server's `languages` (BCP 47 tags, descending operator preference) hints at what
-        // the operator understands (messaging.md "server/hello"). Its only use here would be
-        // spoken pairing-code emission (pairing.md "Digits emission"), which this library does
-        // not implement, so it is not parsed; a client adding speaker emission should read it
-        // from server/hello and match per RFC 4647 Lookup.
     }
 
-    return true;
+    return ParseOutcome::PARSED;
 }
 
 bool process_server_time_message(JsonObject root, ServerTimeMessage* time_msg) {
@@ -534,19 +592,9 @@ void compute_time_exchange(const ServerTimeMessage& time_msg, int64_t client_sen
     }
 }
 
-GroupIdOutcome group_id_from_wire(JsonVariantConst var, bool strict, IdText* out) {
-    if (var.isUnbound()) {
-        return strict ? GroupIdOutcome::REJECTED : GroupIdOutcome::IGNORED;
-    }
+bool group_id_from_wire(JsonVariantConst var, IdText* out) {
     if (!var.is<const char*>()) {
-        if (strict) {
-            return GroupIdOutcome::REJECTED;
-        }
-        if (var.isNull()) {
-            *out = IdText{};
-            return GroupIdOutcome::KEPT;
-        }
-        return GroupIdOutcome::IGNORED;
+        return false;
     }
     const auto raw = var.as<std::string_view>();
     const bool conforming =
@@ -554,23 +602,11 @@ GroupIdOutcome group_id_from_wire(JsonVariantConst var, bool strict, IdText* out
             return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
                    c == '-' || c == '_';
         });
-    if (conforming || (raw.empty() && !strict)) {
-        (void)out->assign(raw);  // at most PEER_ID_SIZE, so it fits
-        return GroupIdOutcome::KEPT;
+    if (!conforming) {
+        return false;
     }
-    if (strict) {
-        return GroupIdOutcome::REJECTED;
-    }
-    Sha256 hash;
-    hash.update(reinterpret_cast<const uint8_t*>(raw.data()), raw.size());
-    const std::array<uint8_t, SHA256_DIGEST_SIZE> digest = hash.finalize();
-    if (!hash.ok()) {
-        return GroupIdOutcome::FAILED;
-    }
-    std::array<char, b64url_encode_buffer_size(SHA256_DIGEST_SIZE)> text{};
-    // 32 bytes encode to PEER_ID_SIZE characters, so it fits
-    (void)out->assign(b64url_encode_into(text.data(), text.size(), digest.data(), digest.size()));
-    return GroupIdOutcome::NORMALIZED;
+    (void)out->assign(raw);  // PEER_ID_SIZE characters, so it fits
+    return true;
 }
 
 bool process_group_update_message(JsonObject root, GroupUpdateMessage* group_msg) {
@@ -588,34 +624,21 @@ bool process_group_update_message(JsonObject root, GroupUpdateMessage* group_msg
         group_msg->group.playback_state = state;
     }
 
-    // Parse optional group_id; an empty one signals clearing
     IdText group_id{};
-    switch (group_id_from_wire(root["payload"]["group_id"], GROUP_ID_STRICT, &group_id)) {
-        case GroupIdOutcome::NORMALIZED:
-            group_msg->group_id_normalized = true;
-            [[fallthrough]];
-        case GroupIdOutcome::KEPT:
-            group_msg->group.group_id = group_id;
-            break;
-        case GroupIdOutcome::IGNORED:
-            break;
-        case GroupIdOutcome::REJECTED:
-            SS_LOGW(TAG, "Invalid group/update: group_id is absent or not 43 base64url characters; "
-                         "closing connection");
-            return false;
-        case GroupIdOutcome::FAILED:
-            SS_LOGW(TAG, "Invalid group/update: no memory to normalize its group_id; closing "
-                         "connection");
-            return false;
+    if (!group_id_from_wire(root["payload"]["group_id"], &group_id)) {
+        SS_LOGW(TAG, "Invalid group/update: group_id is absent or not 43 base64url characters; "
+                     "closing connection");
+        return false;
     }
+    group_msg->group.group_id = group_id;
 
     // Parse optional group_name; use empty string to signal clearing
     JsonVariantConst group_name_var = root["payload"]["group_name"];
     if (group_name_var.is<const char*>()) {
-        // read_friendly_name() cuts it to MAX_FRIENDLY_NAME_BYTES, so it fits
-        ServerName group_name{};
-        (void)group_name.assign(read_friendly_name(group_name_var, "group/update group_name"));
-        group_msg->group.group_name = group_name;
+        if (!read_friendly_name(group_name_var, "group/update group_name",
+                                &group_msg->group.group_name.emplace())) {
+            return false;
+        }
     } else if (!group_name_var.isUnbound() && group_name_var.isNull()) {
         // Field set to null: use empty string to clear
         group_msg->group.group_name = ServerName{};
@@ -636,7 +659,6 @@ void apply_group_update_deltas(GroupUpdatePayload* current, const GroupUpdatePay
         current->playback_state = updates.playback_state;
     }
 
-    // Update group_id if present in the delta (including empty string for clearing)
     if (updates.group_id.has_value()) {
         current->group_id = updates.group_id;
     }
@@ -647,16 +669,17 @@ void apply_group_update_deltas(GroupUpdatePayload* current, const GroupUpdatePay
     }
 }
 
-bool process_server_command_message(JsonObject root, ServerCommandMessage* cmd_msg) {
-    if (cmd_msg != nullptr && root["payload"]["player"].is<JsonObject>()) {
-        ServerPlayerCommandObject player_cmd{};
-        if (process_server_player_command_object(root["payload"]["player"], &player_cmd)) {
-            cmd_msg->player = player_cmd;
-            return true;
-        }
-        return false;
+ParseOutcome process_server_command_message(JsonObject root, ServerCommandMessage* cmd_msg) {
+    if (cmd_msg == nullptr || !root["payload"]["player"].is<JsonObject>()) {
+        return ParseOutcome::IGNORED;
     }
-    return true;
+    ServerPlayerCommandObject player_cmd{};
+    const ParseOutcome outcome =
+        process_server_player_command_object(root["payload"]["player"], &player_cmd);
+    if (outcome == ParseOutcome::PARSED) {
+        cmd_msg->player = player_cmd;
+    }
+    return outcome;
 }
 
 // A standalone section parser, like the server/state sections below, so a malformed source
@@ -682,30 +705,29 @@ bool process_server_command_source(JsonObject root, ServerSourceCommandObject* s
     return true;
 }
 
-MetadataTextOutcome metadata_text_from_wire(JsonVariantConst var, const char* name, size_t cap,
-                                            bool strict, std::string_view* out) {
+FieldOutcome metadata_text_from_wire(JsonVariantConst var, const char* name, size_t cap,
+                                     std::string_view* out) {
     if (!var.is<const char*>()) {
         if (!var.isUnbound() && !var.isNull()) {
             SS_LOGW(TAG, "Ignoring field '%s': expected string", name);
         }
-        return MetadataTextOutcome::ABSENT;
+        return FieldOutcome::ABSENT;
     }
     const auto text = var.as<std::string_view>();
-    if (text.size() <= cap) {
-        *out = text;
-        return MetadataTextOutcome::KEPT;
+    if (text.size() > cap) {
+        SS_LOGW(TAG,
+                "Invalid server/state metadata: %s is longer than %zu bytes; closing connection",
+                name, cap);
+        return FieldOutcome::REJECTED;
     }
-    if (strict) {
-        return MetadataTextOutcome::REJECTED;
-    }
-    *out = utf8_truncate(text, cap);
-    return MetadataTextOutcome::CUT;
+    *out = text;
+    return FieldOutcome::KEPT;
 }
 
-MetadataStateOutcome process_server_state_metadata(JsonObject root, EnumSet<MetadataField> kept,
-                                                   MetadataStateView* metadata) {
+ParseOutcome process_server_state_metadata(JsonObject root, EnumSet<MetadataField> kept,
+                                           MetadataStateView* metadata) {
     if (metadata == nullptr || !root["payload"]["metadata"].is<JsonObject>()) {
-        return MetadataStateOutcome::IGNORED;
+        return ParseOutcome::IGNORED;
     }
     const JsonObject metadata_object = root["payload"]["metadata"];
 
@@ -713,7 +735,7 @@ MetadataStateOutcome process_server_state_metadata(JsonObject root, EnumSet<Meta
     const JsonVariantConst timestamp = metadata_object["timestamp"];
     if (!timestamp.is<int64_t>()) {
         SS_LOGE(TAG, "Invalid metadata state object: missing or non-integer timestamp");
-        return MetadataStateOutcome::IGNORED;
+        return ParseOutcome::IGNORED;
     }
     // messaging.md "server/state": every message carries the full state of each role object it
     // includes, so an included metadata object is parsed into a fresh state rather than overlaid
@@ -724,37 +746,31 @@ MetadataStateOutcome process_server_state_metadata(JsonObject root, EnumSet<Meta
 
     // A field the role does not keep is still measured against its cap: the cap holds for every
     // field of an active role's object, kept or not.
-    bool cut = false;
     for (size_t i = 0; i < METADATA_FIELD_COUNT; ++i) {
         const auto field = static_cast<MetadataField>(i);
         const char* name = to_cstr(field);
         std::string_view value;
         switch (metadata_text_from_wire(metadata_object[name], name, metadata_field_cap(field),
-                                        METADATA_STRICT, &value)) {
-            case MetadataTextOutcome::ABSENT:
+                                        &value)) {
+            case FieldOutcome::ABSENT:
                 break;
-            case MetadataTextOutcome::CUT:
-                cut = true;
-                [[fallthrough]];
-            case MetadataTextOutcome::KEPT:
+            case FieldOutcome::KEPT:
                 if (kept.contains(field)) {
                     metadata->text[i] = value.data();
                     payload.text_sizes[i] = static_cast<uint16_t>(value.size());
                 }
                 break;
-            case MetadataTextOutcome::REJECTED:
-                SS_LOGW(TAG,
-                        "Invalid server/state metadata: %s is longer than %zu bytes; closing "
-                        "connection",
-                        name, metadata_field_cap(field));
-                return MetadataStateOutcome::REJECTED;
+            case FieldOutcome::REJECTED:
+                return ParseOutcome::REJECTED;
         }
     }
     if (auto v = read_uint_field<uint16_t>(metadata_object["year"], "year")) {
         payload.year = v;
     }
-    if (auto v = read_uint_field<uint16_t>(metadata_object["track"], "track")) {
-        payload.track = v;
+    // roles/metadata/v1.md "server/state metadata object": track is at least 1, with no maximum
+    if (read_ranged_field(metadata_object["track"], "track", 1, std::numeric_limits<int64_t>::max(),
+                          &payload.track) == FieldOutcome::REJECTED) {
+        return ParseOutcome::REJECTED;
     }
 
     // roles/metadata/v1.md "server/state metadata object": omitting progress clears the client's
@@ -777,7 +793,7 @@ MetadataStateOutcome process_server_state_metadata(JsonObject root, EnumSet<Meta
         payload.progress = progress;
     }
 
-    return cut ? MetadataStateOutcome::CUT : MetadataStateOutcome::PARSED;
+    return ParseOutcome::PARSED;
 }
 
 // server/state is parsed per section rather than into a single aggregate struct. The color and
@@ -787,9 +803,9 @@ MetadataStateOutcome process_server_state_metadata(JsonObject root, EnumSet<Meta
 // frame is on the protocol task, whose stack is bounded on ESP-IDF and covers it (see
 // SendspinClientConfig::DEFAULT_PROTOCOL_TASK_STACK_SIZE).
 
-bool process_server_state_color(JsonObject root, ServerColorStateObject* color) {
+ParseOutcome process_server_state_color(JsonObject root, ServerColorStateObject* color) {
     if (color == nullptr || !root["payload"]["color"].is<JsonObject>()) {
-        return false;
+        return ParseOutcome::IGNORED;
     }
     const JsonObject color_object = root["payload"]["color"];
 
@@ -797,27 +813,30 @@ bool process_server_state_color(JsonObject root, ServerColorStateObject* color) 
     const JsonVariantConst timestamp = color_object["timestamp"];
     if (!timestamp.is<int64_t>()) {
         SS_LOGE(TAG, "Invalid color state object: missing or non-integer timestamp");
-        return false;
+        return ParseOutcome::IGNORED;
     }
     // messaging.md "server/state": an included color object carries the full palette, so it is
     // parsed into a fresh state.
     *color = ServerColorStateObject{};
     color->timestamp = timestamp.as<int64_t>();
 
-    parse_color_field(color_object["background_dark"], "background_dark", &color->background_dark);
-    parse_color_field(color_object["background_light"], "background_light",
-                      &color->background_light);
-    parse_color_field(color_object["primary"], "primary", &color->primary);
-    parse_color_field(color_object["accent"], "accent", &color->accent);
-    parse_color_field(color_object["on_dark"], "on_dark", &color->on_dark);
-    parse_color_field(color_object["on_light"], "on_light", &color->on_light);
+    const bool within_limits =
+        parse_color_field(color_object["background_dark"], "background_dark",
+                          &color->background_dark) &&
+        parse_color_field(color_object["background_light"], "background_light",
+                          &color->background_light) &&
+        parse_color_field(color_object["primary"], "primary", &color->primary) &&
+        parse_color_field(color_object["accent"], "accent", &color->accent) &&
+        parse_color_field(color_object["on_dark"], "on_dark", &color->on_dark) &&
+        parse_color_field(color_object["on_light"], "on_light", &color->on_light);
 
-    return true;
+    return within_limits ? ParseOutcome::PARSED : ParseOutcome::REJECTED;
 }
 
-bool process_server_state_controller(JsonObject root, ControllerStatePayload* controller_state) {
+ParseOutcome process_server_state_controller(JsonObject root,
+                                             ControllerStatePayload* controller_state) {
     if (controller_state == nullptr || !root["payload"]["controller"].is<JsonObject>()) {
-        return false;
+        return ParseOutcome::IGNORED;
     }
     const JsonObject controller_object = root["payload"]["controller"];
 
@@ -841,9 +860,13 @@ bool process_server_state_controller(JsonObject root, ControllerStatePayload* co
         }
     }
 
-    // Parse volume
-    if (auto v = read_uint_field<uint8_t>(controller_object["volume"], "volume", 0, VOLUME_MAX)) {
-        controller_state->volume = *v;
+    std::optional<uint8_t> volume;
+    if (read_ranged_field(controller_object["volume"], "volume", 0, VOLUME_MAX, &volume) ==
+        FieldOutcome::REJECTED) {
+        return ParseOutcome::REJECTED;
+    }
+    if (volume) {
+        controller_state->volume = *volume;
     }
 
     // Parse muted
@@ -868,12 +891,14 @@ bool process_server_state_controller(JsonObject root, ControllerStatePayload* co
         controller_state->seek_max_ms = v;
     }
 
-    return true;
+    return ParseOutcome::PARSED;
 }
 
 // stream/start's sections, each parsed straight into the caller's optional rather than into a
 // local that is then moved in: both copies would otherwise be live at once in the protocol task's
-// frame. Each returns true when its section is absent or valid, and false when it is malformed.
+// frame. The player and visualizer parsers return true when their section is absent or valid and
+// false when it is malformed; the artwork parser returns a ParseOutcome, REJECTED for more than
+// four channels.
 
 static bool process_stream_start_player(JsonObject payload,
                                         std::optional<PlayerStreamPayload>* player) {
@@ -891,36 +916,38 @@ static bool process_stream_start_player(JsonObject payload,
     return true;
 }
 
-static bool process_stream_start_artwork(JsonObject payload,
-                                         std::optional<ServerArtworkStreamObject>* artwork) {
+static ParseOutcome process_stream_start_artwork(
+    JsonObject payload, std::optional<ServerArtworkStreamObject>* artwork) {
     if (!payload["artwork"].is<JsonObject>()) {
-        return true;
+        return ParseOutcome::PARSED;
     }
     // roles/artwork/v1.md "stream/start artwork object": the channels array is required, and never
     // longer than 4, the slots a binary message's type byte can address.
     if (!payload["artwork"]["channels"].is<JsonArray>()) {
         SS_LOGE(TAG, "Invalid stream/start message: artwork object without a channels array");
-        return false;
+        return ParseOutcome::IGNORED;
     }
     JsonArray channels_array = payload["artwork"]["channels"].as<JsonArray>();
     if (channels_array.size() > ARTWORK_MAX_SLOTS) {
-        SS_LOGE(TAG, "Invalid stream/start message: %zu artwork channels, at most %zu",
+        SS_LOGW(TAG,
+                "Invalid stream/start message: %zu artwork channels, at most %zu; closing "
+                "connection",
                 channels_array.size(), ARTWORK_MAX_SLOTS);
-        return false;
+        return ParseOutcome::REJECTED;
     }
     auto& channels = artwork->emplace().channels.emplace();
     for (JsonObject channel_json : channels_array) {
         ServerArtworkChannelObject channel{};
         if (!process_artwork_channel_object(channel_json, &channel)) {
-            return false;
+            return ParseOutcome::IGNORED;
         }
         if (!channel.is_complete()) {
             SS_LOGE(TAG, "Invalid stream/start message: incomplete artwork channel");
-            return false;
+            return ParseOutcome::IGNORED;
         }
         channels.push_back(channel);
     }
-    return true;
+    return ParseOutcome::PARSED;
 }
 
 static bool process_stream_start_visualizer(JsonObject payload,
@@ -990,10 +1017,10 @@ static bool process_stream_start_visualizer(JsonObject payload,
     return true;
 }
 
-bool process_stream_start_message(JsonObject root, EnumSet<SendspinRole> roles,
-                                  StreamStartMessage* stream_msg) {
+ParseOutcome process_stream_start_message(JsonObject root, EnumSet<SendspinRole> roles,
+                                          StreamStartMessage* stream_msg) {
     if (stream_msg == nullptr) {
-        return true;
+        return ParseOutcome::PARSED;
     }
 
     // Only the sections of `roles` are parsed, so a section no role takes is neither copied nor
@@ -1001,10 +1028,15 @@ bool process_stream_start_message(JsonObject root, EnumSet<SendspinRole> roles,
     // message and resets every section, so a well-formed section beside it never starts half the
     // stream the server asked for.
     JsonObject payload = root["payload"];
-    const bool valid = (!roles.contains(SendspinRole::PLAYER) ||
+    const ParseOutcome artwork = roles.contains(SendspinRole::ARTWORK)
+                                     ? process_stream_start_artwork(payload, &stream_msg->artwork)
+                                     : ParseOutcome::PARSED;
+    if (artwork == ParseOutcome::REJECTED) {
+        return ParseOutcome::REJECTED;
+    }
+    const bool valid = artwork == ParseOutcome::PARSED &&
+                       (!roles.contains(SendspinRole::PLAYER) ||
                         process_stream_start_player(payload, &stream_msg->player)) &&
-                       (!roles.contains(SendspinRole::ARTWORK) ||
-                        process_stream_start_artwork(payload, &stream_msg->artwork)) &&
                        (!roles.contains(SendspinRole::VISUALIZER) ||
                         process_stream_start_visualizer(payload, &stream_msg->visualizer));
     if (!valid) {
@@ -1019,24 +1051,24 @@ bool process_stream_start_message(JsonObject root, EnumSet<SendspinRole> roles,
             }
         }
     }
-    return valid;
+    return valid ? ParseOutcome::PARSED : ParseOutcome::IGNORED;
 }
 
-bool process_stream_end_message(JsonObject root, StreamEndMessage* end_msg) {
+ParseOutcome process_stream_end_message(JsonObject root, StreamEndMessage* end_msg) {
     if (end_msg == nullptr) {
-        return true;
+        return ParseOutcome::PARSED;
     }
     return read_stream_roles(root["payload"]["roles"], "stream/end", &end_msg->roles);
 }
 
-bool process_stream_clear_message(JsonObject root, StreamClearMessage* clear_msg) {
+ParseOutcome process_stream_clear_message(JsonObject root, StreamClearMessage* clear_msg) {
     if (clear_msg == nullptr) {
-        return true;
+        return ParseOutcome::PARSED;
     }
     const JsonVariantConst from = root["payload"]["from_timestamp"];
     if (!from.isNull() && !from.is<int64_t>()) {
         SS_LOGE(TAG, "Invalid stream/clear message: from_timestamp is not an integer");
-        return false;
+        return ParseOutcome::IGNORED;
     }
     clear_msg->from_timestamp =
         from.isNull() ? std::nullopt : std::optional<int64_t>(from.as<int64_t>());

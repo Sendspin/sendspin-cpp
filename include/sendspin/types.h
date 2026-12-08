@@ -43,7 +43,7 @@ enum class SendspinGoodbyeReason : uint8_t {
 /// SendspinClient::server_information(), whose views' lifetime it documents
 struct ServerInformation {
     std::string_view server_id{};
-    /// At most 64 bytes in UTF-8, cut at a character boundary
+    /// At most 64 bytes in UTF-8
     std::string_view name{};
 };
 
@@ -62,10 +62,9 @@ enum class SendspinPlaybackState : uint8_t {
 /// group_state() documents.
 struct GroupState {
     std::optional<SendspinPlaybackState> playback_state{};
-    /// 43 base64url characters, or empty when cleared; a server id in another form is reported as
-    /// its SHA-256 in base64url
+    /// 43 base64url characters
     std::optional<std::string_view> group_id{};
-    /// At most 64 bytes in UTF-8, cut at a character boundary
+    /// At most 64 bytes in UTF-8, or empty when cleared
     std::optional<std::string_view> group_name{};
 };
 

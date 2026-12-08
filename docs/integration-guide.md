@@ -337,7 +337,7 @@ The `TrackMetadata` contains these fields (all optional except `timestamp`):
 
 `MetadataProgressObject` contains `track_progress` (ms), `track_duration` (ms), and `playback_speed`.
 
-The text views are valid for the duration of the callback: copy a field the listener needs after it returns. The text fields are bounded in UTF-8 bytes as roles/metadata/v1.md "server/state metadata object" caps them. A server that sends a longer one has it cut to the cap at a UTF-8 character boundary, with one warning per connection. A text field turned off in `MetadataRoleConfig` is always `nullopt`.
+The text views are valid for the duration of the callback: copy a field the listener needs after it returns. The text fields are bounded in UTF-8 bytes as roles/metadata/v1.md "server/state metadata object" caps them. A server that sends a longer one, or any other value outside its range, has the connection closed (messaging.md "Out-of-range values"). A text field turned off in `MetadataRoleConfig` is always `nullopt`.
 
 Every `on_track_metadata()` call carries the full state of the track being described, not a set of changes: a field the server left out of that update is `nullopt`, whatever an earlier update reported for it, and a state without `progress` means there is no position to show. Listeners that mirror metadata into display state should therefore overwrite every displayed value on each call (using e.g. `value_or("")`) rather than merging into what they already show.
 
@@ -712,10 +712,7 @@ Receives client-level events. All callbacks fire on the main loop thread.
 struct MyClientListener : SendspinClientListener {
     // Called when the server's group/update messages are applied, with only the fields changed
     // by those since the last call (playback state, group id, group name); client.group_state()
-    // returns the merged state. The views are valid for the duration of the callback. An empty
-    // group_id means the group was cleared. A non-empty server group_id that is not 43 base64url
-    // characters arrives as base64url of its SHA-256, which still names one group; a future
-    // release closes the connection on such an id instead.
+    // returns the merged state. The views are valid for the duration of the callback.
     void on_group_state(const GroupState& changes) override {
         if (changes.playback_state) update_playback_indicator(*changes.playback_state);
         if (changes.group_name) update_group_display(*changes.group_name);

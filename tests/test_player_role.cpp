@@ -1134,7 +1134,7 @@ namespace {
 
 // roles/player/v1.md "client/state player object": output_delay_ms is at most 5000. Spelled out
 // rather than read from the production constant, which is what the clamp is being checked against.
-constexpr uint16_t MAX_OUTPUT_DELAY_MS = 5000;
+constexpr uint16_t SPEC_MAX_OUTPUT_DELAY_MS = 5000;
 
 // The OUTPUT_DELAY blob holding `delay_ms`: a native uint16_t.
 std::vector<uint8_t> delay_blob(uint16_t delay_ms) {
@@ -1289,13 +1289,13 @@ TEST(PlayerRoleOutputDelay, RequestOverTheSpecMaximumIsClamped) {
     DelayClient fixture(provider);
 
     fixture.player->update_output_delay(60000);
-    EXPECT_EQ(fixture.player->get_output_delay_ms(), MAX_OUTPUT_DELAY_MS);
-    EXPECT_EQ(persisted_delay(provider), MAX_OUTPUT_DELAY_MS)
+    EXPECT_EQ(fixture.player->get_output_delay_ms(), SPEC_MAX_OUTPUT_DELAY_MS);
+    EXPECT_EQ(persisted_delay(provider), SPEC_MAX_OUTPUT_DELAY_MS)
         << "the clamped value must be what is stored";
 
     // Control: a value inside the range reaches the player unchanged.
-    fixture.player->update_output_delay(MAX_OUTPUT_DELAY_MS - 1);
-    EXPECT_EQ(fixture.player->get_output_delay_ms(), MAX_OUTPUT_DELAY_MS - 1);
+    fixture.player->update_output_delay(SPEC_MAX_OUTPUT_DELAY_MS - 1);
+    EXPECT_EQ(fixture.player->get_output_delay_ms(), SPEC_MAX_OUTPUT_DELAY_MS - 1);
 }
 
 // The configured initial delay is held to the same maximum as a requested one, so a player with
@@ -1307,8 +1307,9 @@ TEST(PlayerRoleOutputDelay, InitialValueOverTheSpecMaximumIsClamped) {
         uint16_t expected_delay_ms;
     };
     const Row rows[] = {
-        {"Control: under the spec maximum", MAX_OUTPUT_DELAY_MS - 1, MAX_OUTPUT_DELAY_MS - 1},
-        {"above the spec maximum", 60000, MAX_OUTPUT_DELAY_MS},
+        {"Control: under the spec maximum", SPEC_MAX_OUTPUT_DELAY_MS - 1,
+         SPEC_MAX_OUTPUT_DELAY_MS - 1},
+        {"above the spec maximum", 60000, SPEC_MAX_OUTPUT_DELAY_MS},
     };
     for (const Row& row : rows) {
         SCOPED_TRACE(row.name);
@@ -1368,7 +1369,7 @@ TEST(PlayerRoleOutputDelay, PersistedValueIsLoadedOnlyWithinTheSpecRange) {
         uint16_t expected_delay_ms;
     };
     const Row rows[] = {
-        {"Control: at the spec maximum", MAX_OUTPUT_DELAY_MS, MAX_OUTPUT_DELAY_MS},
+        {"Control: at the spec maximum", SPEC_MAX_OUTPUT_DELAY_MS, SPEC_MAX_OUTPUT_DELAY_MS},
         {"above the spec maximum", 60000, 0},
     };
 

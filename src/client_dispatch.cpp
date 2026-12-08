@@ -508,9 +508,14 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
 #endif
 
             StreamStartMessage stream_msg;
-            if (!parsed.extract([take, &stream_msg](JsonObject root) {
-                    return process_stream_start_message(root, take, &stream_msg);
-                })) {
+            const ParseOutcome outcome = parsed.extract([take, &stream_msg](JsonObject root) {
+                return process_stream_start_message(root, take, &stream_msg);
+            });
+            if (outcome == ParseOutcome::REJECTED) {
+                this->connection_manager_->close_on_malformed_message(conn);
+                break;
+            }
+            if (outcome == ParseOutcome::IGNORED) {
                 SS_LOGE(TAG, "Failed to parse stream/start message");
                 end_streams(stream_msg.rejected_roles);
                 break;
@@ -538,7 +543,10 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
         }
         case SendspinServerToClientMessageType::STREAM_END: {
             StreamEndMessage end_msg;
-            if (parsed.extract<process_stream_end_message>(&end_msg)) {
+            const ParseOutcome outcome = parsed.extract<process_stream_end_message>(&end_msg);
+            if (outcome == ParseOutcome::REJECTED) {
+                this->connection_manager_->close_on_malformed_message(conn);
+            } else if (outcome == ParseOutcome::PARSED) {
                 const EnumSet<SendspinRole> roles = end_msg.roles.value_or(EnumSet<SendspinRole>{
                     SendspinRole::PLAYER, SendspinRole::ARTWORK, SendspinRole::VISUALIZER});
                 SS_LOGD(TAG, "Stream ended - player:%d artwork:%d visualizer:%d",
@@ -550,7 +558,10 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
         }
         case SendspinServerToClientMessageType::STREAM_CLEAR: {
             StreamClearMessage clear_msg;
-            if (parsed.extract<process_stream_clear_message>(&clear_msg)) {
+            const ParseOutcome outcome = parsed.extract<process_stream_clear_message>(&clear_msg);
+            if (outcome == ParseOutcome::REJECTED) {
+                this->connection_manager_->close_on_malformed_message(conn);
+            } else if (outcome == ParseOutcome::PARSED) {
                 // messaging.md "stream/clear": only player and visualizer streams clear, and an
                 // omitted roles list clears both.
                 const auto clears = [&clear_msg](SendspinRole role) {
@@ -590,7 +601,10 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
         }
         case SendspinServerToClientMessageType::SERVER_HELLO: {
             ServerHelloMessage hello_msg;
-            if (parsed.extract<process_server_hello_message>(&hello_msg)) {
+            const ParseOutcome outcome = parsed.extract<process_server_hello_message>(&hello_msg);
+            if (outcome == ParseOutcome::REJECTED) {
+                this->connection_manager_->close_on_malformed_message(conn);
+            } else if (outcome == ParseOutcome::PARSED) {
                 // server_id comes from the Noise handshake result (already set on the
                 // connection); server/hello supplies the friendly name.
                 conn->set_server_name(hello_msg.name);
@@ -606,7 +620,11 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
         }
         case SendspinServerToClientMessageType::SERVER_ACTIVATE: {
             ServerActivateMessage activate_msg;
-            if (parsed.extract<process_server_activate_message>(&activate_msg)) {
+            const ParseOutcome outcome =
+                parsed.extract<process_server_activate_message>(&activate_msg);
+            if (outcome == ParseOutcome::REJECTED) {
+                this->connection_manager_->close_on_malformed_message(conn);
+            } else if (outcome == ParseOutcome::PARSED) {
                 SS_LOGD(TAG, "server/activate received (playback=%d, pairing=%d)",
                         activate_msg.activities.contains(SendspinActivity::PLAYBACK),
                         activate_msg.activities.contains(SendspinActivity::PAIRING));
@@ -663,68 +681,63 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
             // of their combined size in this frame (the protocol task's stack is a fixed budget on
             // ESP-IDF), and the metadata section handed to its role's slot there, its text copied
             // straight from the document. Each section's role gate is decided first, so a section
-            // no role takes is not parsed.
+            // no role takes is not parsed. A value outside its limit in any section is a protocol
+            // error the client MUST close the connection on (messaging.md "Out-of-range values"),
+            // so nothing in the message is applied: the metadata section, which reaches its slot
+            // as it is parsed, goes last and only when the others passed.
+            ParseOutcome controller_outcome = ParseOutcome::IGNORED;
+            ParseOutcome color_outcome = ParseOutcome::IGNORED;
+            ParseOutcome metadata_outcome = ParseOutcome::IGNORED;
 #ifdef SENDSPIN_ENABLE_CONTROLLER
             const bool take_controller =
                 this->controller_ &&
                 role_accepts_traffic(*this->connection_manager_, conn, SendspinRole::CONTROLLER);
             ControllerStatePayload controller_state;
-            bool controller_valid = false;
 #endif
 #ifdef SENDSPIN_ENABLE_METADATA
             const bool take_metadata =
                 this->metadata_ &&
                 role_accepts_traffic(*this->connection_manager_, conn, SendspinRole::METADATA);
-            MetadataStateOutcome metadata_outcome = MetadataStateOutcome::IGNORED;
 #endif
 #ifdef SENDSPIN_ENABLE_COLOR
             const bool take_color = this->color_ && role_accepts_traffic(*this->connection_manager_,
                                                                          conn, SendspinRole::COLOR);
             ServerColorStateObject color_state;
-            bool color_valid = false;
 #endif
             parsed.extract([&]([[maybe_unused]] JsonObject root) {
 #ifdef SENDSPIN_ENABLE_CONTROLLER
-                controller_valid =
-                    take_controller && process_server_state_controller(root, &controller_state);
-#endif
-#ifdef SENDSPIN_ENABLE_METADATA
-                if (take_metadata) {
-                    metadata_outcome = this->metadata_->impl_->handle_server_state(root);
+                if (take_controller) {
+                    controller_outcome = process_server_state_controller(root, &controller_state);
                 }
 #endif
 #ifdef SENDSPIN_ENABLE_COLOR
-                color_valid = take_color && process_server_state_color(root, &color_state);
+                if (take_color) {
+                    color_outcome = process_server_state_color(root, &color_state);
+                }
+#endif
+#ifdef SENDSPIN_ENABLE_METADATA
+                if (take_metadata && controller_outcome != ParseOutcome::REJECTED &&
+                    color_outcome != ParseOutcome::REJECTED) {
+                    metadata_outcome = this->metadata_->impl_->handle_server_state(root);
+                }
 #endif
             });
 
-#ifdef SENDSPIN_ENABLE_METADATA
-            if (metadata_outcome == MetadataStateOutcome::REJECTED) {
-                // messaging.md "Out-of-range values": a text field over its cap is a protocol
-                // error the client MUST close the connection on, so nothing else in the message is
-                // applied. Closed silently, like every other protocol error the receive path finds
-                // (see close_silently()).
-                conn->close_silently();
+            if (controller_outcome == ParseOutcome::REJECTED ||
+                color_outcome == ParseOutcome::REJECTED ||
+                metadata_outcome == ParseOutcome::REJECTED) {
+                this->connection_manager_->close_on_malformed_message(conn);
                 break;
             }
-#endif
 
 #ifdef SENDSPIN_ENABLE_CONTROLLER
-            if (controller_valid) {
+            if (controller_outcome == ParseOutcome::PARSED) {
                 this->controller_->impl_->handle_server_state(controller_state);
             }
 #endif
 
-#ifdef SENDSPIN_ENABLE_METADATA
-            if (metadata_outcome == MetadataStateOutcome::CUT && conn->note_metadata_cut()) {
-                SS_LOGW(TAG, "Server sent metadata text over its cap (roles/metadata/v1.md "
-                             "\"server/state metadata object\"); cut to it, a future release "
-                             "closes the connection");
-            }
-#endif
-
 #ifdef SENDSPIN_ENABLE_COLOR
-            if (color_valid) {
+            if (color_outcome == ParseOutcome::PARSED) {
                 this->color_->impl_->handle_server_state(color_state);
             }
 #endif
@@ -732,13 +745,14 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
         }
         case SendspinServerToClientMessageType::SERVER_COMMAND: {
             // One parse serves both role objects, as for server/state: each is parsed only when
-            // its role takes it, and a malformed one never affects the other.
+            // its role takes it, and a malformed one never affects the other, though a value
+            // outside its limit in the player object closes the connection with neither applied.
 #ifdef SENDSPIN_ENABLE_PLAYER
             const bool take_player =
                 this->player_ &&
                 role_accepts_traffic(*this->connection_manager_, conn, SendspinRole::PLAYER);
             ServerCommandMessage cmd_msg;
-            bool player_valid = false;
+            ParseOutcome player_outcome = ParseOutcome::IGNORED;
 #endif
 #ifdef SENDSPIN_ENABLE_SOURCE
             const bool take_source =
@@ -749,14 +763,21 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
 #endif
             parsed.extract([&]([[maybe_unused]] JsonObject root) {
 #ifdef SENDSPIN_ENABLE_PLAYER
-                player_valid = take_player && process_server_command_message(root, &cmd_msg);
+                if (take_player) {
+                    player_outcome = process_server_command_message(root, &cmd_msg);
+                }
 #endif
 #ifdef SENDSPIN_ENABLE_SOURCE
                 source_valid = take_source && process_server_command_source(root, &source_cmd);
 #endif
             });
 #ifdef SENDSPIN_ENABLE_PLAYER
-            if (player_valid && cmd_msg.player.has_value() &&
+            if (player_outcome == ParseOutcome::REJECTED) {
+                // messaging.md "Out-of-range values": nothing in the message is applied
+                this->connection_manager_->close_on_malformed_message(conn);
+                break;
+            }
+            if (player_outcome == ParseOutcome::PARSED && cmd_msg.player.has_value() &&
                 cmd_msg.player->output_delay_ms.has_value() &&
                 this->withholds_paired_only_commands(*conn)) {
                 // roles/player/v1.md "Output delay": not in the supported_commands this unpaired
@@ -764,7 +785,7 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
                 SS_LOGD(TAG, "Ignoring set_output_delay on an unpaired session");
                 cmd_msg.player->output_delay_ms.reset();
             }
-            if (player_valid) {
+            if (player_outcome == ParseOutcome::PARSED) {
                 this->player_->impl_->handle_server_command(cmd_msg);
             }
 #endif
@@ -778,28 +799,21 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
             break;
         }
         case SendspinServerToClientMessageType::GROUP_UPDATE: {
+            GroupUpdateMessage group_msg;
+            if (!parsed.extract<process_group_update_message>(&group_msg)) {
+                // messaging.md "group/update": a group_id that is absent or not 43 base64url
+                // characters, like a group_name over its cap (messaging.md "Out-of-range values"),
+                // is a protocol error the client MUST close the connection on, whichever connection
+                // sent it.
+                this->connection_manager_->close_on_malformed_message(conn);
+                break;
+            }
             // group/update describes the group of the connection the client reports from: the
             // primary admitted connection.
             AdmittedEntry* primary = this->connection_manager_->primary();
             if (primary == nullptr || primary->conn.get() != conn) {
                 SS_LOGD(TAG, "Ignoring group/update from a connection that is not the primary");
                 break;
-            }
-            GroupUpdateMessage group_msg;
-            if (!parsed.extract<process_group_update_message>(&group_msg)) {
-                // messaging.md "group/update": a group_id that is absent or not 43 base64url
-                // characters is a protocol error the client MUST close the connection on. Closed
-                // silently, like every other protocol error the receive path finds (see
-                // close_silently()). One the client had no memory to normalize closes it too,
-                // rather than applying the rest of the update under the previous group's id; on the
-                // next connection the server sends the group again after its first server/activate.
-                conn->close_silently();
-                break;
-            }
-            if (group_msg.group_id_normalized && conn->note_group_id_normalized()) {
-                SS_LOGW(TAG, "Server sent a group_id that is not 43 base64url characters "
-                             "(messaging.md \"group/update\"); normalized, a future release "
-                             "closes the connection");
             }
             this->merge_group_update(group_msg.group);
             break;

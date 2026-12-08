@@ -147,13 +147,12 @@ void MetadataRole::Impl::build_hello_fields(ClientHelloMessage& msg) {
     msg.supported_roles.push_back(SendspinRole::METADATA);
 }
 
-MetadataStateOutcome MetadataRole::Impl::handle_server_state(JsonObject root) {
+ParseOutcome MetadataRole::Impl::handle_server_state(JsonObject root) {
     const uint32_t generation = this->cleanup_generation.load(std::memory_order_acquire);
-    // Parsed, and rejected or cut (logged), with no lock held; only the copy runs under it.
+    // Parsed, and rejected (logged), with no lock held; only the copy runs under it.
     MetadataStateView parsed;
-    const MetadataStateOutcome outcome =
-        process_server_state_metadata(root, this->layout.kept, &parsed);
-    if (outcome == MetadataStateOutcome::PARSED || outcome == MetadataStateOutcome::CUT) {
+    const ParseOutcome outcome = process_server_state_metadata(root, this->layout.kept, &parsed);
+    if (outcome == ParseOutcome::PARSED) {
         // messaging.md "server/state": each included metadata object is the role's full state,
         // never an overlay on the one before it, so it replaces the place's state whole.
         this->event_state->slot.arrive(

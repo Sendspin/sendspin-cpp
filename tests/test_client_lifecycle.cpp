@@ -3583,7 +3583,7 @@ TEST(MetadataSlot, ThreeBlocksCarryEveryStateToTheListenerInOrder) {
     const auto arrive = [&impl, &state_json](const char* title, int64_t timestamp) {
         JsonDocument doc;
         ASSERT_FALSE(deserializeJson(doc, state_json(title, timestamp)));
-        ASSERT_EQ(impl.handle_server_state(doc.as<JsonObject>()), MetadataStateOutcome::PARSED);
+        ASSERT_EQ(impl.handle_server_state(doc.as<JsonObject>()), ParseOutcome::PARSED);
     };
     uint32_t before_teardown = 0;
     std::vector<std::string> delivered;
@@ -3603,7 +3603,7 @@ TEST(MetadataSlot, ThreeBlocksCarryEveryStateToTheListenerInOrder) {
                 MetadataStateView parsed;
                 ASSERT_EQ(process_server_state_metadata(doc.as<JsonObject>(), impl.layout.kept,
                                                         &parsed),
-                          MetadataStateOutcome::PARSED);
+                          ParseOutcome::PARSED);
                 impl.event_state->slot.arrive(
                     [&impl, &parsed](MetadataStateBuffer& place) {
                         impl.fill_place(place, parsed);

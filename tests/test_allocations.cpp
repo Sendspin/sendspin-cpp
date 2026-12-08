@@ -701,10 +701,9 @@ TEST(Allocations, AcceptToAdmissionAndPerMessagePaths) {
     EXPECT_EQ(controller.get_controller_state().supported_commands.size(),
               CONTROLLER_COMMAND_COUNT);
 
-    // A UUID group_id the protocol task normalizes and a group_name, then a conforming id alone,
-    // which clears the delta's name, then the id with another name, each applied by the main loop
-    // before the next is sent.
-    const std::string_view normalized_id = "FjYvVmOHs89abpL7Cphsdsog6zoMEsvfvQspUB4MGN8";
+    // A group_id and a group_name, then another id alone, which clears the delta's name, then that
+    // id with another name, each applied by the main loop before the next is sent.
+    const std::string_view first_id = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmn-_0";
     const std::string_view conforming_id = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN-_0";
     const std::string_view last_name = "Allocation Test Upstairs Bedroom Group";
     const int group_updates_before = burst_listener.group_updates;
@@ -712,11 +711,11 @@ TEST(Allocations, AcceptToAdmissionAndPerMessagePaths) {
     {
         TestOwned test_owned;
         ASSERT_TRUE(server->send_app_json(
-            R"({"type":"group/update","payload":{"playback_state":"playing",)"
-            R"("group_id":"3f2504e0-4f89-41d3-9a0c-0305e82c3301",)"
-            R"("group_name":"Allocation Test Kitchen and Living Room"}})"));
+            R"({"type":"group/update","payload":{"playback_state":"playing","group_id":")" +
+            std::string(first_id) +
+            R"(","group_name":"Allocation Test Kitchen and Living Room"}})"));
     }
-    pump_while_not(client, [&] { return client.group_state().group_id == normalized_id; });
+    pump_while_not(client, [&] { return client.group_state().group_id == first_id; });
     {
         TestOwned test_owned;
         ASSERT_TRUE(server->send_app_json(
@@ -735,7 +734,7 @@ TEST(Allocations, AcceptToAdmissionAndPerMessagePaths) {
     EXPECT_EQ(burst_listener.group_updates - group_updates_before, 3);
     EXPECT_EQ(burst_listener.view_name_size, last_name.size());
 
-    // A first state carrying every text field, its title over the cap, then a second without an
+    // A first state carrying every text field, its title at the cap, then a second without an
     // artist, then one scheduled a little ahead, which normally waits in the role's slot as its
     // pending state until a later tick finds it due, then one with no text at all, each applied
     // by the main loop before the next is sent. The server clock is the client's, both in this
@@ -750,7 +749,7 @@ TEST(Allocations, AcceptToAdmissionAndPerMessagePaths) {
     {
         TestOwned test_owned;
         ASSERT_TRUE(server->send_app_json(metadata_state(
-            1, R"(,"title":")" + std::string(MAX_METADATA_TEXT_BYTES + 1, 't') +
+            1, R"(,"title":")" + std::string(MAX_METADATA_TEXT_BYTES, 't') +
                    R"(","artist":"Allocation Test Artist Name","album_artist":)"
                    R"("Allocation Test Album Artist","album":"Allocation Test Album Title")" +
                    artwork_url)));

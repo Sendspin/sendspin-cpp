@@ -85,7 +85,8 @@ constexpr uint16_t PLAYBACK_DROPPED_AFTER_END_TEST_PORT = 19049;
 /// A group/update the protocol task processes after whatever the server sent before it, so its
 /// inbox bit marks those messages as applied.
 constexpr const char* GROUP_UPDATE_JSON =
-    R"({"type":"group/update","payload":{"playback_state":"playing"}})";
+    R"({"type":"group/update","payload":{"playback_state":"playing",)"
+    R"("group_id":"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN-_0"}})";
 
 /// How long a scenario pumps to give a callback that must NOT fire every chance to fire.
 constexpr int SETTLE_MS = 300;

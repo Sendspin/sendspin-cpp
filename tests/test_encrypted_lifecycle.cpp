@@ -2398,11 +2398,10 @@ MetadataCopy copy_of(const TrackMetadata& m) {
 
 }  // namespace
 
-// MetadataRoleConfig: the listener is handed the text fields the role keeps and no value
-// for the others, and a kept field over its cap (roles/metadata/v1.md "server/state metadata
-// object") is cut to it at a character boundary, on every state that carries one: the warning the
-// connection logs once does not stand in for the value. A state without text has none.
-TEST(EncryptedLifecycle, MetadataKeepsTheConfiguredFieldsCutToTheirCaps) {
+// MetadataRoleConfig: the listener is handed the text fields the role keeps and no value for the
+// others, each at most its cap (roles/metadata/v1.md "server/state metadata object"). A state
+// without text has none.
+TEST(EncryptedLifecycle, MetadataKeepsTheConfiguredFields) {
     struct CopyingListener : MetadataRoleListener {
         std::vector<MetadataCopy> views;
         void on_track_metadata(const TrackMetadata& metadata) override {
@@ -2426,17 +2425,13 @@ TEST(EncryptedLifecycle, MetadataKeepsTheConfiguredFieldsCutToTheirCaps) {
                R"(","year":1999,"track":4,"progress":{"track_progress":10,)"
                R"("track_duration":2000,"playback_speed":1000}}}})";
     };
-    // U+00E9 straddles the title's cap, so the cut lands before it.
-    const std::string straddling = std::string(MAX_METADATA_TEXT_BYTES - 1, 'a') + "\xC3\xA9";
-    const std::string long_url = "http://example.com/" + std::string(MAX_METADATA_URL_BYTES, 'u');
-    // Control: within their caps, the kept fields arrive as sent.
+    const std::string title_at_cap = std::string(MAX_METADATA_TEXT_BYTES - 2, 'a') + "\xC3\xA9";
+    const std::string url_at_cap(MAX_METADATA_URL_BYTES, 'u');
     bundle.deliver(conn, state(1, "Song", "http://example.com/art.jpg"));
     bundle.pump();
-    bundle.deliver(conn, state(2, straddling, long_url));
+    bundle.deliver(conn, state(2, title_at_cap, url_at_cap));
     bundle.pump();
-    bundle.deliver(conn, state(3, std::string(MAX_METADATA_TEXT_BYTES + 1, 'b'), "http://x"));
-    bundle.pump();
-    bundle.deliver(conn, R"({"type":"server/state","payload":{"metadata":{"timestamp":4}}})");
+    bundle.deliver(conn, R"({"type":"server/state","payload":{"metadata":{"timestamp":3}}})");
     bundle.pump();
 
     struct Expected {
@@ -2446,9 +2441,7 @@ TEST(EncryptedLifecycle, MetadataKeepsTheConfiguredFieldsCutToTheirCaps) {
     };
     const Expected expected[] = {
         {"Song", "http://example.com/art.jpg", 1999},
-        {straddling.substr(0, MAX_METADATA_TEXT_BYTES - 1),
-         long_url.substr(0, MAX_METADATA_URL_BYTES), 1999},
-        {std::string(MAX_METADATA_TEXT_BYTES, 'b'), "http://x", 1999},
+        {title_at_cap, url_at_cap, 1999},
         {std::nullopt, std::nullopt, std::nullopt},
     };
     ASSERT_EQ(listener.views.size(), std::size(expected));
@@ -2780,7 +2773,8 @@ TEST(EncryptedLifecycle, EveryRoleMessageTypeRunsThroughItsHandler) {
                       R"("sample_rate":44100,"channels":2,"bit_depth":16}}})"),
           std::string(R"({"type":"stream/clear","payload":{}})"),
           std::string(R"({"type":"stream/end","payload":{}})"),
-          std::string(R"({"type":"group/update","payload":{"group_name":"Kitchen"}})"),
+          std::string(R"({"type":"group/update","payload":{"group_name":"Kitchen",)"
+                      R"("group_id":"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN-_0"}})"),
           metadata_state_json(1, "Trailing")}) {
         bundle.deliver(conn, json);
     }
@@ -2802,6 +2796,85 @@ TEST(EncryptedLifecycle, EveryRoleMessageTypeRunsThroughItsHandler) {
         << "the group/update never reached its handler";
 }
 
+// messaging.md "Out-of-range values": a message with a value outside its limit closes the
+// connection (seen through accepts_app_sends(): the stand-in's is_connected() is always true), and
+// nothing in it is applied, a server/state's metadata included, though its role takes it as the
+// message is parsed. Each type has a Control row at its limit.
+TEST(EncryptedLifecycle, AMessageWithAValueOutsideItsLimitClosesAndAppliesNothing) {
+    const auto state = [](int volume, const std::string& title) {
+        return R"({"type":"server/state","payload":{"controller":{"supported_commands":["play"],)"
+               R"("volume":)" +
+               std::to_string(volume) + R"(,"muted":false},"metadata":{"timestamp":1,"title":")" +
+               title + R"("}}})";
+    };
+    const auto stream = [](const char* type, const char* roles) {
+        return std::string(R"({"type":")") + type + R"(","payload":{"roles":)" + roles + "}}";
+    };
+    const std::string title_over_cap(MAX_METADATA_TEXT_BYTES + 1, 't');
+    const auto command = [](int volume) {
+        return R"({"type":"server/command","payload":{"player":{"command":"volume","volume":)" +
+               std::to_string(volume) + "}}}";
+    };
+    const auto group = [](size_t name_bytes) {
+        return R"({"type":"group/update","payload":{)"
+               R"("group_id":"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN-_0","group_name":")" +
+               std::string(name_bytes, 'g') + R"("}})";
+    };
+    const auto hello = [](size_t name_bytes) {
+        return R"({"type":"server/hello","payload":{"name":")" + std::string(name_bytes, 'n') +
+               R"("}})";
+    };
+    struct Row {
+        const char* what;
+        std::string json;
+        bool closes;
+        bool state_applied;  // The server/state's metadata and controller state
+        bool admitted = true;  // Otherwise not the primary, whose group/update is not merged
+    };
+    const Row rows[] = {
+        {"Control: server/state, controller volume 100", state(100, "Song"), false, true},
+        {"server/state, controller volume 101", state(101, "Song"), true, false},
+        {"server/state, metadata title over its cap", state(100, title_over_cap), true, false},
+        {"Control: server/command, volume 100", command(100), false, false},
+        {"server/command, volume 101", command(101), true, false},
+        {"Control: group/update, 64-byte group_name", group(MAX_FRIENDLY_NAME_BYTES), false, false},
+        {"group/update, 65-byte group_name", group(MAX_FRIENDLY_NAME_BYTES + 1), true, false},
+        {"Control: group/update not from the primary", group(MAX_FRIENDLY_NAME_BYTES), false,
+         false, false},
+        {"group/update not from the primary, 65-byte group_name",
+         group(MAX_FRIENDLY_NAME_BYTES + 1), true, false, false},
+        {"Control: stream/end naming the player", stream("stream/end", R"(["player"])"), false,
+         false},
+        {"stream/end with no roles", stream("stream/end", "[]"), true, false},
+        {"Control: stream/clear naming the player", stream("stream/clear", R"(["player"])"),
+         false, false},
+        {"stream/clear with no roles", stream("stream/clear", "[]"), true, false},
+        {"Control: server/hello, 64-byte name", hello(MAX_FRIENDLY_NAME_BYTES), false, false},
+        {"server/hello, 65-byte name", hello(MAX_FRIENDLY_NAME_BYTES + 1), true, false},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.what);
+        DispatchTestClient bundle("Out Of Range Test Client");
+        DispatchTestConnection& conn = bundle.connection();
+        if (row.admitted) {
+            bundle.admit(conn);
+        }
+        bundle.deliver(conn, row.json);
+        // The main loop alone, as it runs beside the protocol task: a protocol tick would reap the
+        // closed connection first and drop what its roles had taken.
+        pump_for(bundle.client_ref(), 20);
+        EXPECT_EQ(conn.accepts_app_sends(), !row.closes);
+        EXPECT_EQ(bundle.listener.updates, row.state_applied ? 1 : 0);
+        if (!row.admitted) {
+            EXPECT_FALSE(bundle.client_ref().group_state().group_name.has_value())
+                << "a group/update not from the primary was merged";
+        }
+        const ControllerRole& controller = *bundle.client_ref().controller();
+        EXPECT_EQ(!controller.get_controller_state().supported_commands.empty(),
+                  row.state_applied);
+    }
+}
+
 namespace {
 
 // A group state or delta as the listener or getter handed it, its text copied, so rows compare
@@ -2818,12 +2891,9 @@ GroupCopy copy_of(const GroupState& group) {
 
 }  // namespace
 
-// messaging.md "group/update": the delta the listener is handed and the client's group state carry
-// a conforming group_id as sent, and a UUID, which a server not yet sending the specified format
-// sends, as base64url of its SHA-256 (the value GroupIdIsKeptNormalizedOrRejected derives). The
-// delta carries only the fields its message did, while the group state keeps the others; an empty
-// group_id and a null group_name clear their fields to empty, and a group_name over its cap is
-// cut.
+// messaging.md "group/update": the delta the listener is handed carries only the fields its
+// message did, while the group state keeps the others, and a null group_name clears its field to
+// empty.
 TEST(EncryptedLifecycle, GroupUpdateReachesTheListenerAsDeltaAndMergedState) {
     struct DeltaListener : SendspinClientListener {
         std::optional<GroupCopy> view_delta;
@@ -2838,10 +2908,8 @@ TEST(EncryptedLifecycle, GroupUpdateReachesTheListenerAsDeltaAndMergedState) {
     DispatchTestConnection& conn = bundle.connection();
     bundle.admit(conn);
 
-    const std::string conforming = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN-_0";
-    const std::string normalized = "FjYvVmOHs89abpL7Cphsdsog6zoMEsvfvQspUB4MGN8";
-    const std::string long_name = std::string(MAX_FRIENDLY_NAME_BYTES, 'n') + "tail";
-    const std::string cut_name = long_name.substr(0, MAX_FRIENDLY_NAME_BYTES);
+    const std::string first = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN-_0";
+    const std::string second = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmn-_0";
     constexpr auto PLAYING = SendspinPlaybackState::PLAYING;
     constexpr auto STOPPED = SendspinPlaybackState::STOPPED;
     struct Row {
@@ -2851,22 +2919,17 @@ TEST(EncryptedLifecycle, GroupUpdateReachesTheListenerAsDeltaAndMergedState) {
         GroupCopy state;
     };
     const Row rows[] = {
-        {"Control: a conforming id is held as sent",
-         R"("playback_state":"playing","group_id":")" + conforming + R"(","group_name":"Kitchen")",
-         {PLAYING, conforming, "Kitchen"},
-         {PLAYING, conforming, "Kitchen"}},
-        {"a UUID is normalized, and the delta carries it alone",
-         R"("group_id":"3f2504e0-4f89-41d3-9a0c-0305e82c3301")",
-         {std::nullopt, normalized, std::nullopt},
-         {PLAYING, normalized, "Kitchen"}},
-        {"an empty id and a null name clear their fields",
-         R"("playback_state":"stopped","group_id":"","group_name":null)",
-         {STOPPED, "", ""},
-         {STOPPED, "", ""}},
-        {"a name over its cap is cut",
-         R"("group_name":")" + long_name + R"(")",
-         {std::nullopt, std::nullopt, cut_name},
-         {STOPPED, "", cut_name}},
+        {"Control: every field",
+         R"("playback_state":"playing","group_id":")" + first + R"(","group_name":"Kitchen")",
+         {PLAYING, first, "Kitchen"},
+         {PLAYING, first, "Kitchen"}},
+        {"the id alone", R"("group_id":")" + second + R"(")",
+         {std::nullopt, second, std::nullopt},
+         {PLAYING, second, "Kitchen"}},
+        {"a null name clears its field",
+         R"("playback_state":"stopped","group_id":")" + second + R"(","group_name":null)",
+         {STOPPED, second, ""},
+         {STOPPED, second, ""}},
     };
     for (const Row& row : rows) {
         SCOPED_TRACE(row.what);
@@ -3635,7 +3698,8 @@ TEST(EncryptedLifecycle, APlayingGroupDoesNotMakeAnIdleServerTheLastPlaybackOne)
         manager.note_playback_activity(conn.get());
     }
 
-    const std::string playing = R"({"type":"group/update","payload":{"playback_state":"playing"}})";
+    const std::string playing = R"({"type":"group/update","payload":{"playback_state":"playing",)"
+                                R"("group_id":"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN-_0"}})";
     conn->last_receive_time_us_.store(static_cast<uint32_t>(platform_time_us()),
                                       std::memory_order_relaxed);
     client.process_json_message(*conn, playing.data(), playing.size(), platform_time_us());

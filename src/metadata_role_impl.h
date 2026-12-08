@@ -91,7 +91,7 @@ struct MetadataRole::Impl : RoleTeardown {
     /// text from the document into the block of the place it takes (fill_place()). Protocol task,
     /// inside ParsedJsonMessage::extract(), the only window the document is alive.
     /// @return What the parse made of it; a REJECTED or IGNORED object reaches no slot.
-    MetadataStateOutcome handle_server_state(JsonObject root);
+    ParseOutcome handle_server_state(JsonObject root);
     /// @brief Writes `parsed` into `place`, its text into the block `place` names. Runs under the
     /// Inbox mutex (ScheduledStateSlot::arrive()): a pure data copy of at most a text block, the
     /// largest critical section the Inbox has.
