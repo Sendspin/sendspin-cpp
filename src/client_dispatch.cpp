@@ -512,7 +512,7 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
                 return process_stream_start_message(root, take, &stream_msg);
             });
             if (outcome == ParseOutcome::REJECTED) {
-                conn->close_silently();
+                this->connection_manager_->close_on_malformed_message(conn);
                 break;
             }
             if (outcome == ParseOutcome::IGNORED) {
@@ -597,7 +597,7 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
             ServerHelloMessage hello_msg;
             const ParseOutcome outcome = parsed.extract<process_server_hello_message>(&hello_msg);
             if (outcome == ParseOutcome::REJECTED) {
-                conn->close_silently();
+                this->connection_manager_->close_on_malformed_message(conn);
             } else if (outcome == ParseOutcome::PARSED) {
                 // server_id comes from the Noise handshake result (already set on the
                 // connection); server/hello supplies the friendly name.
@@ -617,7 +617,7 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
             const ParseOutcome outcome =
                 parsed.extract<process_server_activate_message>(&activate_msg);
             if (outcome == ParseOutcome::REJECTED) {
-                conn->close_silently();
+                this->connection_manager_->close_on_malformed_message(conn);
             } else if (outcome == ParseOutcome::PARSED) {
                 SS_LOGD(TAG, "server/activate received (playback=%d, pairing=%d)",
                         activate_msg.activities.contains(SendspinActivity::PLAYBACK),
@@ -720,9 +720,7 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
             if (controller_outcome == ParseOutcome::REJECTED ||
                 color_outcome == ParseOutcome::REJECTED ||
                 metadata_outcome == ParseOutcome::REJECTED) {
-                // Closed silently, like every other protocol error the receive path finds (see
-                // close_silently()).
-                conn->close_silently();
+                this->connection_manager_->close_on_malformed_message(conn);
                 break;
             }
 
@@ -741,7 +739,8 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
         }
         case SendspinServerToClientMessageType::SERVER_COMMAND: {
             // One parse serves both role objects, as for server/state: each is parsed only when
-            // its role takes it, and a malformed one never affects the other.
+            // its role takes it, and a malformed one never affects the other, though a value
+            // outside its limit in the player object closes the connection with neither applied.
 #ifdef SENDSPIN_ENABLE_PLAYER
             const bool take_player =
                 this->player_ &&
@@ -769,7 +768,7 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
 #ifdef SENDSPIN_ENABLE_PLAYER
             if (player_outcome == ParseOutcome::REJECTED) {
                 // messaging.md "Out-of-range values": nothing in the message is applied
-                conn->close_silently();
+                this->connection_manager_->close_on_malformed_message(conn);
                 break;
             }
             if (player_outcome == ParseOutcome::PARSED && cmd_msg.player.has_value() &&
@@ -794,20 +793,20 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
             break;
         }
         case SendspinServerToClientMessageType::GROUP_UPDATE: {
+            GroupUpdateMessage group_msg;
+            if (!parsed.extract<process_group_update_message>(&group_msg)) {
+                // messaging.md "group/update": a group_id that is absent or not 43 base64url
+                // characters, like a group_name over its cap (messaging.md "Out-of-range values"),
+                // is a protocol error the client MUST close the connection on, whichever connection
+                // sent it.
+                this->connection_manager_->close_on_malformed_message(conn);
+                break;
+            }
             // group/update describes the group of the connection the client reports from: the
             // primary admitted connection.
             AdmittedEntry* primary = this->connection_manager_->primary();
             if (primary == nullptr || primary->conn.get() != conn) {
                 SS_LOGD(TAG, "Ignoring group/update from a connection that is not the primary");
-                break;
-            }
-            GroupUpdateMessage group_msg;
-            if (!parsed.extract<process_group_update_message>(&group_msg)) {
-                // messaging.md "group/update": a group_id that is absent or not 43 base64url
-                // characters, like a group_name over its cap (messaging.md "Out-of-range values"),
-                // is a protocol error the client MUST close the connection on. Closed silently,
-                // like every other protocol error the receive path finds (see close_silently()).
-                conn->close_silently();
                 break;
             }
             this->merge_group_update(group_msg.group);

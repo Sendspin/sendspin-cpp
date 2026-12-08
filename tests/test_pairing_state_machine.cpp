@@ -1654,11 +1654,12 @@ TEST_F(PairingStateMachineTest, DynamicCodeMalformedFrameDuringSessionClosesSile
     }
 }
 
-// A malformed message of any type (messaging.md "Binary message type structure") closes the
-// connection silently; one that ends a pairing attempt reports it as UNKNOWN. Controls: with no
-// attempt, or after the server acked pair-finalize (the attempt already ended at on_paired), the
-// close reports none. Reaches SendspinClient::process_json_message() and json_arena_ (private) to
-// hand the client a malformed body as process_inbound() does, arena reset first.
+// A malformed message of any type (messaging.md "Binary message type structure"), like a value
+// outside its limit (messaging.md "Out-of-range values"), closes the connection silently; one that
+// ends a pairing attempt reports it as UNKNOWN. Controls: with no attempt, or after the server
+// acked pair-finalize (the attempt already ended at on_paired), the close reports none. Reaches
+// SendspinClient::process_json_message() and json_arena_ (private) to hand the client a malformed
+// body as process_inbound() does, arena reset first.
 TEST_F(PairingStateMachineTest, AMalformedMessageEndsThePairingAttemptItCloses) {
     struct Row {
         const char* name;
@@ -1666,12 +1667,20 @@ TEST_F(PairingStateMachineTest, AMalformedMessageEndsThePairingAttemptItCloses) 
         bool attempt;
         bool finalized;
         int expected_failed;
+        std::string body;
     };
-    // The aborting row runs last, so no earlier row's attempt is charged to the window.
+    // An activate the attempt would otherwise take as a leftover and restart, keeping the
+    // connection open, but for its one active_roles entry outside the role id limits.
+    const std::string out_of_range =
+        R"({"type":"server/activate","payload":{"activities":["pairing"],)"
+        R"("pairing":{"method":"static_pairing_code"},"active_roles":["player @v1"]}})";
+    // The aborting rows run last, so no earlier row's attempt is charged to the window.
     const Row rows[] = {
-        {"Control: no attempt", "server-malformed-idle", false, false, 0},
-        {"Control: finalized", "server-malformed-finalized", true, true, 0},
-        {"attempt in progress", "server-malformed-attempt", true, false, 1},
+        {"Control: no attempt", "server-malformed-idle", false, false, 0, "[]"},
+        {"Control: finalized", "server-malformed-finalized", true, true, 0, "[]"},
+        {"attempt in progress", "server-malformed-attempt", true, false, 1, "[]"},
+        {"an out-of-range value in an attempt", "server-out-of-range-attempt", true, false, 1,
+         out_of_range},
     };
     const std::string code = "13572468";
     this->configure_static_pairing_code(code);
@@ -1700,7 +1709,8 @@ TEST_F(PairingStateMachineTest, AMalformedMessageEndsThePairingAttemptItCloses) 
         const int failed_before = this->listener_.count(PairingEventKind::FAILED);
 
         this->client_->json_arena_->reset();
-        this->client_->process_json_message(*conn, "[]", 2, platform_time_us());
+        this->client_->process_json_message(*conn, row.body.data(), row.body.size(),
+                                            platform_time_us());
         this->pump();
 
         EXPECT_EQ(conn->sent_text_.size(), frames_before) << "the close sends nothing";

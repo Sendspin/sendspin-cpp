@@ -891,7 +891,9 @@ ParseOutcome process_server_state_controller(JsonObject root,
 
 // stream/start's sections, each parsed straight into the caller's optional rather than into a
 // local that is then moved in: both copies would otherwise be live at once in the protocol task's
-// frame. Each returns true when its section is absent or valid, and false when it is malformed.
+// frame. The player and visualizer parsers return true when their section is absent or valid and
+// false when it is malformed; the artwork parser returns a ParseOutcome, REJECTED for more than
+// four channels.
 
 static bool process_stream_start_player(JsonObject payload,
                                         std::optional<PlayerStreamPayload>* player) {

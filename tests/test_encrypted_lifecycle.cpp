@@ -2824,29 +2824,43 @@ TEST(EncryptedLifecycle, AMessageWithAValueOutsideItsLimitClosesAndAppliesNothin
         const char* what;
         std::string json;
         bool closes;
-        int metadata_updates;
+        bool state_applied;  // The server/state's metadata and controller state
+        bool admitted = true;  // Otherwise not the primary, whose group/update is not merged
     };
     const Row rows[] = {
-        {"Control: server/state, controller volume 100", state(100), false, 1},
-        {"server/state, controller volume 101", state(101), true, 0},
-        {"Control: server/command, volume 100", command(100), false, 0},
-        {"server/command, volume 101", command(101), true, 0},
-        {"Control: group/update, 64-byte group_name", group(MAX_FRIENDLY_NAME_BYTES), false, 0},
-        {"group/update, 65-byte group_name", group(MAX_FRIENDLY_NAME_BYTES + 1), true, 0},
-        {"Control: server/hello, 64-byte name", hello(MAX_FRIENDLY_NAME_BYTES), false, 0},
-        {"server/hello, 65-byte name", hello(MAX_FRIENDLY_NAME_BYTES + 1), true, 0},
+        {"Control: server/state, controller volume 100", state(100), false, true},
+        {"server/state, controller volume 101", state(101), true, false},
+        {"Control: server/command, volume 100", command(100), false, false},
+        {"server/command, volume 101", command(101), true, false},
+        {"Control: group/update, 64-byte group_name", group(MAX_FRIENDLY_NAME_BYTES), false, false},
+        {"group/update, 65-byte group_name", group(MAX_FRIENDLY_NAME_BYTES + 1), true, false},
+        {"Control: group/update not from the primary", group(MAX_FRIENDLY_NAME_BYTES), false,
+         false, false},
+        {"group/update not from the primary, 65-byte group_name",
+         group(MAX_FRIENDLY_NAME_BYTES + 1), true, false, false},
+        {"Control: server/hello, 64-byte name", hello(MAX_FRIENDLY_NAME_BYTES), false, false},
+        {"server/hello, 65-byte name", hello(MAX_FRIENDLY_NAME_BYTES + 1), true, false},
     };
     for (const Row& row : rows) {
         SCOPED_TRACE(row.what);
         DispatchTestClient bundle("Out Of Range Test Client");
         DispatchTestConnection& conn = bundle.connection();
-        bundle.admit(conn);
+        if (row.admitted) {
+            bundle.admit(conn);
+        }
         bundle.deliver(conn, row.json);
         // The main loop alone, as it runs beside the protocol task: a protocol tick would reap the
         // closed connection first and drop what its roles had taken.
         pump_for(bundle.client_ref(), 20);
         EXPECT_EQ(conn.accepts_app_sends(), !row.closes);
-        EXPECT_EQ(bundle.listener.updates, row.metadata_updates);
+        EXPECT_EQ(bundle.listener.updates, row.state_applied ? 1 : 0);
+        if (!row.admitted) {
+            EXPECT_FALSE(bundle.client_ref().group_state().group_name.has_value())
+                << "a group/update not from the primary was merged";
+        }
+        const ControllerRole& controller = *bundle.client_ref().controller();
+        EXPECT_EQ(!controller.get_controller_state().supported_commands.empty(),
+                  row.state_applied);
     }
 }
 

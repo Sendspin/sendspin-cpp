@@ -61,9 +61,12 @@ bool parse(const std::string& json, JsonDocument& doc, JsonObject& root) {
 const EnumSet<SendspinRole> STREAM_START_ROLES{SendspinRole::PLAYER, SendspinRole::ARTWORK,
                                                SendspinRole::VISUALIZER};
 
-// Whether process_stream_start_message() parsed the message.
+// Whether process_stream_start_message() parsed the message. A malformed message ends its streams
+// rather than closing the connection, so it is never REJECTED here.
 bool stream_start_accepted(JsonObject root, EnumSet<SendspinRole> roles, StreamStartMessage* msg) {
-    return process_stream_start_message(root, roles, msg) == ParseOutcome::PARSED;
+    const ParseOutcome outcome = process_stream_start_message(root, roles, msg);
+    EXPECT_NE(outcome, ParseOutcome::REJECTED);
+    return outcome == ParseOutcome::PARSED;
 }
 
 const EnumSet<MetadataField> ALL_METADATA_FIELDS{
@@ -488,7 +491,8 @@ TEST(Protocol, StateObjectTimestampMustBeAnInteger) {
                           doc, root));
         ServerColorStateObject color;
         color.primary = RgbColor{1, 2, 3};
-        EXPECT_EQ(process_server_state_color(root, &color) == ParseOutcome::PARSED, row.accepted);
+        EXPECT_EQ(process_server_state_color(root, &color),
+                  row.accepted ? ParseOutcome::PARSED : ParseOutcome::IGNORED);
         ASSERT_TRUE(color.primary.has_value());
         const RgbColor expected_primary = row.accepted ? RgbColor{10, 20, 30} : RgbColor{1, 2, 3};
         EXPECT_EQ(color.primary.value(), expected_primary);
@@ -2147,10 +2151,9 @@ TEST(Protocol, ServerActivateReadsActiveRoles) {
                               row.roles_json + "}}",
                           doc, root));
         ServerActivateMessage msg;
-        const bool accepted =
-            process_server_activate_message(root, &msg) == ParseOutcome::PARSED;
-        EXPECT_EQ(accepted, row.accepted);
-        if (!accepted || !row.accepted) {
+        const ParseOutcome outcome = process_server_activate_message(root, &msg);
+        EXPECT_EQ(outcome, row.accepted ? ParseOutcome::PARSED : ParseOutcome::IGNORED);
+        if (outcome != ParseOutcome::PARSED || !row.accepted) {
             continue;
         }
         EXPECT_EQ(msg.active_roles.has_value(), row.has_roles);
