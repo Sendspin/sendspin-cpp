@@ -543,7 +543,10 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
         }
         case SendspinServerToClientMessageType::STREAM_END: {
             StreamEndMessage end_msg;
-            if (parsed.extract<process_stream_end_message>(&end_msg)) {
+            const ParseOutcome outcome = parsed.extract<process_stream_end_message>(&end_msg);
+            if (outcome == ParseOutcome::REJECTED) {
+                this->connection_manager_->close_on_malformed_message(conn);
+            } else if (outcome == ParseOutcome::PARSED) {
                 const EnumSet<SendspinRole> roles = end_msg.roles.value_or(EnumSet<SendspinRole>{
                     SendspinRole::PLAYER, SendspinRole::ARTWORK, SendspinRole::VISUALIZER});
                 SS_LOGD(TAG, "Stream ended - player:%d artwork:%d visualizer:%d",
@@ -555,7 +558,10 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
         }
         case SendspinServerToClientMessageType::STREAM_CLEAR: {
             StreamClearMessage clear_msg;
-            if (parsed.extract<process_stream_clear_message>(&clear_msg)) {
+            const ParseOutcome outcome = parsed.extract<process_stream_clear_message>(&clear_msg);
+            if (outcome == ParseOutcome::REJECTED) {
+                this->connection_manager_->close_on_malformed_message(conn);
+            } else if (outcome == ParseOutcome::PARSED) {
                 // messaging.md "stream/clear": only player and visualizer streams clear, and an
                 // omitted roles list clears both.
                 const auto clears = [&clear_msg](SendspinRole role) {

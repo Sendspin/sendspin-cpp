@@ -125,15 +125,20 @@ static std::optional<bool> read_bool_field(JsonVariantConst var, const char* nam
 /// @brief Reads a stream/end or stream/clear `roles` list into `out`: nullopt when absent or null,
 /// otherwise the stream roles it names ('player', 'artwork', 'visualizer'), any other entry
 /// ignored.
-/// @return false (logged) when `roles` is present but not an array.
-static bool read_stream_roles(JsonVariantConst var, const char* type, StreamRoles* out) {
+/// @return IGNORED (logged) when `roles` is present but not an array; REJECTED (logged) when it is
+/// empty, since messaging.md "stream/end" and "stream/clear" make it a non-empty list.
+static ParseOutcome read_stream_roles(JsonVariantConst var, const char* type, StreamRoles* out) {
     if (var.isNull()) {
         *out = std::nullopt;
-        return true;
+        return ParseOutcome::PARSED;
     }
     if (!var.is<JsonArrayConst>()) {
         SS_LOGE(TAG, "Invalid %s message: roles is not an array", type);
-        return false;
+        return ParseOutcome::IGNORED;
+    }
+    if (var.as<JsonArrayConst>().size() == 0) {
+        SS_LOGW(TAG, "Invalid %s message: roles is empty; closing connection", type);
+        return ParseOutcome::REJECTED;
     }
     EnumSet<SendspinRole> roles;
     for (JsonVariantConst role : var.as<JsonArrayConst>()) {
@@ -147,7 +152,7 @@ static bool read_stream_roles(JsonVariantConst var, const char* type, StreamRole
         }
     }
     *out = roles;
-    return true;
+    return ParseOutcome::PARSED;
 }
 
 /// @brief Reads a friendly name into `out`: messaging.md "server/hello" and "group/update" cap one
@@ -1049,21 +1054,21 @@ ParseOutcome process_stream_start_message(JsonObject root, EnumSet<SendspinRole>
     return valid ? ParseOutcome::PARSED : ParseOutcome::IGNORED;
 }
 
-bool process_stream_end_message(JsonObject root, StreamEndMessage* end_msg) {
+ParseOutcome process_stream_end_message(JsonObject root, StreamEndMessage* end_msg) {
     if (end_msg == nullptr) {
-        return true;
+        return ParseOutcome::PARSED;
     }
     return read_stream_roles(root["payload"]["roles"], "stream/end", &end_msg->roles);
 }
 
-bool process_stream_clear_message(JsonObject root, StreamClearMessage* clear_msg) {
+ParseOutcome process_stream_clear_message(JsonObject root, StreamClearMessage* clear_msg) {
     if (clear_msg == nullptr) {
-        return true;
+        return ParseOutcome::PARSED;
     }
     const JsonVariantConst from = root["payload"]["from_timestamp"];
     if (!from.isNull() && !from.is<int64_t>()) {
         SS_LOGE(TAG, "Invalid stream/clear message: from_timestamp is not an integer");
-        return false;
+        return ParseOutcome::IGNORED;
     }
     clear_msg->from_timestamp =
         from.isNull() ? std::nullopt : std::optional<int64_t>(from.as<int64_t>());

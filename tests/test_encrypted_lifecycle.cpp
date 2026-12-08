@@ -2801,12 +2801,16 @@ TEST(EncryptedLifecycle, EveryRoleMessageTypeRunsThroughItsHandler) {
 // nothing in it is applied, a server/state's metadata included, though its role takes it as the
 // message is parsed. Each type has a Control row at its limit.
 TEST(EncryptedLifecycle, AMessageWithAValueOutsideItsLimitClosesAndAppliesNothing) {
-    const auto state = [](int volume) {
+    const auto state = [](int volume, const std::string& title) {
         return R"({"type":"server/state","payload":{"controller":{"supported_commands":["play"],)"
                R"("volume":)" +
-               std::to_string(volume) +
-               R"(,"muted":false},"metadata":{"timestamp":1,"title":"Song"}}})";
+               std::to_string(volume) + R"(,"muted":false},"metadata":{"timestamp":1,"title":")" +
+               title + R"("}}})";
     };
+    const auto stream = [](const char* type, const char* roles) {
+        return std::string(R"({"type":")") + type + R"(","payload":{"roles":)" + roles + "}}";
+    };
+    const std::string title_over_cap(MAX_METADATA_TEXT_BYTES + 1, 't');
     const auto command = [](int volume) {
         return R"({"type":"server/command","payload":{"player":{"command":"volume","volume":)" +
                std::to_string(volume) + "}}}";
@@ -2828,8 +2832,9 @@ TEST(EncryptedLifecycle, AMessageWithAValueOutsideItsLimitClosesAndAppliesNothin
         bool admitted = true;  // Otherwise not the primary, whose group/update is not merged
     };
     const Row rows[] = {
-        {"Control: server/state, controller volume 100", state(100), false, true},
-        {"server/state, controller volume 101", state(101), true, false},
+        {"Control: server/state, controller volume 100", state(100, "Song"), false, true},
+        {"server/state, controller volume 101", state(101, "Song"), true, false},
+        {"server/state, metadata title over its cap", state(100, title_over_cap), true, false},
         {"Control: server/command, volume 100", command(100), false, false},
         {"server/command, volume 101", command(101), true, false},
         {"Control: group/update, 64-byte group_name", group(MAX_FRIENDLY_NAME_BYTES), false, false},
@@ -2838,6 +2843,12 @@ TEST(EncryptedLifecycle, AMessageWithAValueOutsideItsLimitClosesAndAppliesNothin
          false, false},
         {"group/update not from the primary, 65-byte group_name",
          group(MAX_FRIENDLY_NAME_BYTES + 1), true, false, false},
+        {"Control: stream/end naming the player", stream("stream/end", R"(["player"])"), false,
+         false},
+        {"stream/end with no roles", stream("stream/end", "[]"), true, false},
+        {"Control: stream/clear naming the player", stream("stream/clear", R"(["player"])"),
+         false, false},
+        {"stream/clear with no roles", stream("stream/clear", "[]"), true, false},
         {"Control: server/hello, 64-byte name", hello(MAX_FRIENDLY_NAME_BYTES), false, false},
         {"server/hello, 65-byte name", hello(MAX_FRIENDLY_NAME_BYTES + 1), true, false},
     };

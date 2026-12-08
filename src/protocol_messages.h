@@ -1385,12 +1385,13 @@ ParseOutcome process_stream_start_message(JsonObject root, EnumSet<SendspinRole>
                                           StreamStartMessage* stream_msg);
 
 /// @brief Parses a stream/end JSON message into the provided struct
-/// @return false (logged) when `roles` is present but not an array, which rejects the message.
-bool process_stream_end_message(JsonObject root, StreamEndMessage* end_msg);
+/// @return IGNORED (logged) when `roles` is present but not an array; REJECTED when it is empty.
+ParseOutcome process_stream_end_message(JsonObject root, StreamEndMessage* end_msg);
 
 /// @brief Parses a stream/clear JSON message into the provided struct
-/// @return false (logged) when `roles` is present but not an array, which rejects the message.
-bool process_stream_clear_message(JsonObject root, StreamClearMessage* clear_msg);
+/// @return IGNORED (logged) when `roles` is present but not an array or `from_timestamp` not an
+/// integer; REJECTED when `roles` is empty.
+ParseOutcome process_stream_clear_message(JsonObject root, StreamClearMessage* clear_msg);
 
 /// @brief Builds a client/hello message
 void build_client_hello_message(const ClientHelloMessage* msg, JsonDocument& doc);

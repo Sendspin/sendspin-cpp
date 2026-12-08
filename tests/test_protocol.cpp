@@ -875,21 +875,24 @@ TEST(Protocol, StreamStartRejectsAnArtworkSectionWithoutChannels) {
 
 // messaging.md "stream/end" and "stream/clear": `roles` names the unversioned stream roles; an
 // omitted list applies to every role, and an entry that names none of them is ignored. A `roles`
-// that is present but not an array is malformed and rejects the message.
+// that is present but not an array is malformed and ignored, and an empty one is outside the list's
+// length limit (messaging.md "Out-of-range values").
 TEST(Protocol, StreamEndAndClearRolesParse) {
     struct Row {
         const char* payload;
-        bool accepted;
+        ParseOutcome outcome;
         std::optional<EnumSet<SendspinRole>> expected;
     };
+    const auto P = ParseOutcome::PARSED;
     const Row rows[] = {
-        {R"({})", true, std::nullopt},
-        {R"({"roles":null})", true, std::nullopt},
-        {R"({"roles":["player"]})", true, EnumSet<SendspinRole>{SendspinRole::PLAYER}},
-        {R"({"roles":["artwork","visualizer"]})", true,
+        {R"({})", P, std::nullopt},
+        {R"({"roles":null})", P, std::nullopt},
+        {R"({"roles":["player"]})", P, EnumSet<SendspinRole>{SendspinRole::PLAYER}},
+        {R"({"roles":["artwork","visualizer"]})", P,
          EnumSet<SendspinRole>{SendspinRole::ARTWORK, SendspinRole::VISUALIZER}},
-        {R"({"roles":["player@v1","controller",7]})", true, EnumSet<SendspinRole>{}},
-        {R"({"roles":"player"})", false, std::nullopt},
+        {R"({"roles":["player@v1","controller",7]})", P, EnumSet<SendspinRole>{}},
+        {R"({"roles":"player"})", ParseOutcome::IGNORED, std::nullopt},
+        {R"({"roles":[]})", ParseOutcome::REJECTED, std::nullopt},
     };
     for (const Row& row : rows) {
         SCOPED_TRACE(row.payload);
@@ -901,18 +904,18 @@ TEST(Protocol, StreamEndAndClearRolesParse) {
                 std::string(R"({"type":")") + type + R"(","payload":)" + row.payload + "}";
             ASSERT_TRUE(parse(json.c_str(), doc, root));
             StreamRoles roles;
-            bool accepted = false;
+            ParseOutcome outcome = ParseOutcome::IGNORED;
             if (std::string_view(type) == "stream/end") {
                 StreamEndMessage msg;
-                accepted = process_stream_end_message(root, &msg);
+                outcome = process_stream_end_message(root, &msg);
                 roles = msg.roles;
             } else {
                 StreamClearMessage msg;
-                accepted = process_stream_clear_message(root, &msg);
+                outcome = process_stream_clear_message(root, &msg);
                 roles = msg.roles;
             }
-            EXPECT_EQ(accepted, row.accepted);
-            if (row.accepted) {
+            EXPECT_EQ(outcome, row.outcome);
+            if (row.outcome == ParseOutcome::PARSED) {
                 EXPECT_EQ(roles, row.expected);
             }
         }
@@ -943,7 +946,8 @@ TEST(Protocol, StreamClearFromTimestampParse) {
                                  row.payload + "}";
         ASSERT_TRUE(parse(json.c_str(), doc, root));
         StreamClearMessage msg;
-        EXPECT_EQ(process_stream_clear_message(root, &msg), row.accepted);
+        EXPECT_EQ(process_stream_clear_message(root, &msg),
+                  row.accepted ? ParseOutcome::PARSED : ParseOutcome::IGNORED);
         if (row.accepted) {
             EXPECT_EQ(msg.from_timestamp, row.expected);
         }
@@ -1115,6 +1119,7 @@ TEST(Protocol, ValuesOutsideTheirLimitsAreRejected) {
         {"a 65-byte server name", hello,
          server_hello(std::string(MAX_FRIENDLY_NAME_BYTES + 1, 'n'), R"(["en"])"), R},
         {"9 languages", hello, server_hello("srv", R"(["a","b","c","d","e","f","g","h","i"])"), R},
+        {"Control: one language", hello, server_hello("srv", R"(["en"])"), P},
         {"no languages", hello, server_hello("srv", "[]"), R},
         {"a 36-byte language tag", hello, server_hello("srv", R"([")" + tag + R"(t"])"), R},
         {"Control: a 64-byte active_roles entry", activate, active_role(role), P},
