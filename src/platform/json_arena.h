@@ -407,13 +407,13 @@ public:
     }
 
     /// @brief extract() through one of the protocol's process_*() parsers: fills @p out and
-    /// returns whether the message was valid. The parser is a template argument so the call to
-    /// it is direct, which keeps it visible to the static stack analysis (tools/stack_usage/)
+    /// returns what the parser returned. The parser is a template argument so the call to it is
+    /// direct, which keeps it visible to the static stack analysis (tools/stack_usage/)
     template <auto Parser, typename T>
-    bool extract(T* out) {
-        const bool valid = Parser(this->root(), out);
+    auto extract(T* out) {
+        const auto result = Parser(this->root(), out);
         this->release();
-        return valid;
+        return result;
     }
 
     /// @brief Destroys the document, wiping and freeing its blocks

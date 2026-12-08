@@ -182,8 +182,8 @@ checklists in `.claude/skills/` apply these standards to a diff.
   (`InlineText`, `InlineVector`, `EnumSet`, `std::array`), or viewed
   (`std::span`, `std::string_view`) when it is configuration fixed from
   `add_*()`, and text from a peer
-  is bounded where it is parsed: read in place, refused past its cap, or cut to
-  its field's size. Peer text a log line prints that no field bounds (a type, a
+  is bounded where it is parsed: read in place, or refused past its cap. Peer
+  text a log line prints that no field bounds (a type, a
   reason, an unrecognized value) is cut to `PEER_TEXT_LOG_BYTES`
   (`peer_text_for_log()`). Bounded text in a public type or callback built
   for views (`TrackMetadata`, `GroupState`, `ServerInformation`, the pairing

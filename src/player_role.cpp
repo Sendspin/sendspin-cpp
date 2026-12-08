@@ -48,9 +48,6 @@ static constexpr size_t BINARY_SEND_AHEAD_SIZE = 4;
 /// @brief Bytes an audio chunk spends on its header, after the message type byte.
 static constexpr size_t AUDIO_CHUNK_HEADER_SIZE =
     sendspin::BINARY_TIMESTAMP_SIZE + BINARY_SEND_AHEAD_SIZE;
-/// @brief Upper bound on output_delay_ms, which roles/player/v1.md "client/state player object"
-/// limits to 0-5000
-static constexpr uint16_t MAX_OUTPUT_DELAY_MS = 5000U;
 /// @brief Upper bound on min_buffer_ms, which roles/player/v1.md "client/state player object"
 /// limits to 0-5000
 static constexpr uint16_t MAX_MIN_BUFFER_MS = 5000U;

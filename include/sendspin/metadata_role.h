@@ -42,8 +42,8 @@ struct MetadataProgressObject {
 /// @brief Track metadata and playback state received from the server, handed to
 /// MetadataRoleListener::on_track_metadata()
 ///
-/// Each text field views at most 255 bytes of UTF-8 (artwork_url 2048), cut at a character
-/// boundary, and has no value when its MetadataRoleConfig flag is false. The views are valid for
+/// Each text field views at most 255 bytes of UTF-8 (artwork_url 2048), and has no value when its
+/// MetadataRoleConfig flag is false. The views are valid for
 /// the duration of the callback; copy what is needed past it.
 struct TrackMetadata {
     int64_t timestamp{};

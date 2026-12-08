@@ -34,6 +34,7 @@
 #include "sendspin/visualizer_role.h"
 #include <ArduinoJson.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -196,6 +197,17 @@ inline std::optional<SendspinRole> role_from_string(std::string_view name) {
         }
     }
     return std::nullopt;
+}
+
+/// @brief Longest role-version identifier, in bytes (README.md "Role versioning")
+constexpr size_t MAX_ROLE_ID_BYTES = 64;
+
+/// @brief Whether `id` keeps to README.md "Role versioning": at most MAX_ROLE_ID_BYTES of ASCII
+/// 0x21-0x7E other than `"` and `\`
+inline bool is_within_role_id_limits(std::string_view id) {
+    return id.size() <= MAX_ROLE_ID_BYTES && std::all_of(id.begin(), id.end(), [](char c) {
+               return c >= '!' && c <= '~' && c != '"' && c != '\\';
+           });
 }
 
 /// @brief A server/activate active_roles set, as the client acts on it: the roles this library
@@ -549,6 +561,10 @@ static_assert(std::is_trivially_copyable_v<PlayerStreamPayload>,
 /// @brief Protocol maximum for every volume field: volume is 0-100 on the wire.
 static constexpr uint8_t VOLUME_MAX = 100;
 
+/// @brief Protocol maximum for output_delay_ms, which roles/player/v1.md "client/state player
+/// object" and "server/command player object" limit to 0-5000
+static constexpr uint16_t MAX_OUTPUT_DELAY_MS = 5000U;
+
 /// @brief Most channels an audio format may carry: 1-8 in player supported_formats and source
 /// client-stream/start, 1 or 2 for opus (roles/player/v1.md "client/hello player@v1 support
 /// object", roles/source/v1.md "client-stream/start source object").
@@ -798,20 +814,18 @@ struct MetadataStateView {
     std::array<const char*, METADATA_FIELD_COUNT> text{};
 };
 
-/// @brief What metadata_text_from_wire() made of a text field of a server/state metadata object
-enum class MetadataTextOutcome : uint8_t {
-    ABSENT,    ///< Absent, null or not a string (logged): the state carries no value
-    KEPT,      ///< Within its cap: held as sent
-    CUT,       ///< While not strict, over its cap: held cut to it at a UTF-8 character boundary
-    REJECTED,  ///< While strict, over its cap: a protocol error
+/// @brief What a reader made of an optional field with a fixed range or length limit
+enum class FieldOutcome : uint8_t {
+    ABSENT,    ///< Absent, null or of the wrong type (logged): no value
+    KEPT,      ///< Within its limit
+    REJECTED,  ///< Outside its limit: a protocol error (messaging.md "Out-of-range values")
 };
 
-/// @brief What process_server_state_metadata() made of a server/state metadata object
-enum class MetadataStateOutcome : uint8_t {
-    IGNORED,   ///< Absent, or rejected for its timestamp (logged): nothing to apply
-    PARSED,    ///< Parsed, every text field within its cap
-    CUT,       ///< Parsed, a text field over its cap cut to it (or dropped, when not kept)
-    REJECTED,  ///< A text field over its cap while METADATA_STRICT: a protocol error
+/// @brief What a parser made of a message or of one role object in it
+enum class ParseOutcome : uint8_t {
+    IGNORED,   ///< Absent, or malformed (logged): not applied
+    PARSED,    ///< Parsed
+    REJECTED,  ///< A field outside its limit: the client closes the connection
 };
 
 // --- artwork_role.h ---
@@ -1165,10 +1179,10 @@ static_assert(static_cast<uint8_t>(SendspinCodecFormat::UNSUPPORTED) < 8,
 
 /// @brief Longest friendly name, in UTF-8 bytes: messaging.md "server/hello" and "client/hello"
 /// cap `name`, "client/hello" each `device_info` string and "group/update" `group_name` at 64
-/// bytes, and a client truncates a longer one at a UTF-8 character boundary.
+/// bytes.
 constexpr size_t MAX_FRIENDLY_NAME_BYTES = 64;
 
-/// @brief The server's friendly name from server/hello, cut to MAX_FRIENDLY_NAME_BYTES
+/// @brief The server's friendly name from server/hello
 using ServerName = InlineText<MAX_FRIENDLY_NAME_BYTES>;
 
 /// @brief Parsed server/hello handshake message received at connection startup.
@@ -1198,8 +1212,8 @@ struct ServerActivateMessage {
 };
 
 /// @brief A parsed group/update delta: GroupState with its text held inline, which the public
-/// object views. A field the message does not carry is nullopt, and an empty text clears the field
-/// (the wire's null).
+/// object views. A field the message does not carry is nullopt, and an empty group_name clears the
+/// field (the wire's null).
 struct GroupUpdatePayload {
     std::optional<SendspinPlaybackState> playback_state{};
     std::optional<IdText> group_id{};
@@ -1212,17 +1226,6 @@ static_assert(std::is_trivially_copyable_v<GroupUpdatePayload>,
 /// @brief Parsed group/update message containing the group state delta
 struct GroupUpdateMessage {
     GroupUpdatePayload group{};
-    /// The group_id was not 43 base64url characters and was normalized (group_id_from_wire())
-    bool group_id_normalized{false};
-};
-
-/// @brief What group_id_from_wire() made of a wire group_id
-enum class GroupIdOutcome : uint8_t {
-    KEPT,        ///< Conforming, or while not strict empty or null: held as sent (empty clears)
-    NORMALIZED,  ///< Not conforming: held as base64url(SHA-256(the bytes sent)), no padding
-    IGNORED,     ///< While not strict, absent or not a string or null: left out of the delta
-    REJECTED,    ///< While strict, absent or not conforming: a protocol error
-    FAILED,      ///< The digest could not be computed (its hash state was not allocated)
 };
 
 /// @brief Parsed stream/start message with per-role stream parameters
@@ -1306,10 +1309,10 @@ SendspinServerToClientMessageType determine_message_type(JsonObject root);
 
 /// @brief Parses a server/hello JSON message into the provided struct.
 /// server_id comes from the Noise handshake result, not from server/hello.
-bool process_server_hello_message(JsonObject root, ServerHelloMessage* hello_msg);
+ParseOutcome process_server_hello_message(JsonObject root, ServerHelloMessage* hello_msg);
 
 /// @brief Parses a server/activate JSON message into the provided struct.
-bool process_server_activate_message(JsonObject root, ServerActivateMessage* activate_msg);
+ParseOutcome process_server_activate_message(JsonObject root, ServerActivateMessage* activate_msg);
 
 /// @brief A server/time reply (messaging.md "server/time"), every field in microseconds
 struct ServerTimeMessage {
@@ -1330,14 +1333,10 @@ bool process_server_time_message(JsonObject root, ServerTimeMessage* time_msg);
 void compute_time_exchange(const ServerTimeMessage& time_msg, int64_t client_sent,
                            int64_t client_received, int64_t* offset, int64_t* max_error);
 
-/// @brief Makes a group_id the client holds of the `group_id` member the server sent (messaging.md
-/// "group/update": 43 base64url characters, carried by every message). A conforming id is held as
-/// sent. When `strict`, any other value, null or absent included, is rejected. Otherwise an absent
-/// id or a value that is not a string is ignored, an empty string or null clears the id, and any
-/// other string is held as base64url of its SHA-256, so an id of any length and alphabet still
-/// names its group with a conforming one.
-/// @param out Receives the id for KEPT and NORMALIZED; left untouched otherwise.
-GroupIdOutcome group_id_from_wire(JsonVariantConst var, bool strict, IdText* out);
+/// @brief Reads the `group_id` member of a group/update into `out` (messaging.md "group/update":
+/// 43 base64url characters, carried by every message)
+/// @return false, leaving `out` untouched, when the id is absent or not in that format
+bool group_id_from_wire(JsonVariantConst var, IdText* out);
 
 /// @brief Parses a group/update JSON message into the provided struct
 /// @return false when the message is a protocol error the client closes the connection on
@@ -1347,46 +1346,43 @@ bool process_group_update_message(JsonObject root, GroupUpdateMessage* group_msg
 /// current one
 void apply_group_update_deltas(GroupUpdatePayload* current, const GroupUpdatePayload& updates);
 
-/// @brief Parses a server/command JSON message into the provided struct
-bool process_server_command_message(JsonObject root, ServerCommandMessage* cmd_msg);
+/// @brief Parses the player section of a server/command JSON message into the provided struct
+ParseOutcome process_server_command_message(JsonObject root, ServerCommandMessage* cmd_msg);
 
 /// @brief Parses the source section of a server/command JSON message; false when the section
 /// is absent or invalid
 bool process_server_command_source(JsonObject root, ServerSourceCommandObject* source_cmd);
 
 /// @brief Reads a text field of a server/state metadata object, at most `cap` bytes
-/// (roles/metadata/v1.md "server/state metadata object"). While not `strict`, a longer one is cut
-/// to `cap` at a UTF-8 character boundary; while `strict` it is rejected (messaging.md
-/// "Out-of-range values").
-/// @param out Views the text in the document for KEPT and CUT; left untouched otherwise.
-MetadataTextOutcome metadata_text_from_wire(JsonVariantConst var, const char* name, size_t cap,
-                                            bool strict, std::string_view* out);
+/// (roles/metadata/v1.md "server/state metadata object")
+/// @param out Views the text in the document for KEPT; left untouched otherwise.
+FieldOutcome metadata_text_from_wire(JsonVariantConst var, const char* name, size_t cap,
+                                     std::string_view* out);
 
 /// @brief Parses the metadata section of a server/state JSON message into `metadata`, viewing
 /// each text field `kept` holds in the document and dropping the others
-MetadataStateOutcome process_server_state_metadata(JsonObject root, EnumSet<MetadataField> kept,
-                                                   MetadataStateView* metadata);
+ParseOutcome process_server_state_metadata(JsonObject root, EnumSet<MetadataField> kept,
+                                           MetadataStateView* metadata);
 
-/// @brief Parses the color section of a server/state JSON message; true if the section was
-/// present and parsed
+/// @brief Parses the color section of a server/state JSON message
 ///
 /// The color and controller sections are parsed each into a caller-owned struct, not into an
 /// aggregate a parser frame would copy out of. The caller holds both live together for one parse,
 /// a combined frame on the protocol task, whose stack is bounded on ESP-IDF (at least
 /// SendspinClientConfig::DEFAULT_PROTOCOL_TASK_STACK_SIZE).
-bool process_server_state_color(JsonObject root, ServerColorStateObject* color);
+ParseOutcome process_server_state_color(JsonObject root, ServerColorStateObject* color);
 
-/// @brief Parses the controller section of a server/state JSON message; true if the section was
-/// present and parsed
-bool process_server_state_controller(JsonObject root, ControllerStatePayload* controller_state);
+/// @brief Parses the controller section of a server/state JSON message
+ParseOutcome process_server_state_controller(JsonObject root,
+                                             ControllerStatePayload* controller_state);
 
 /// @brief Parses the sections of a stream/start JSON message that `roles` names into the provided
 /// struct
 /// @param roles The roles whose sections are parsed; any other section is skipped unvalidated.
-/// @return false (logged, every section reset, `rejected_roles` filled) when a parsed section is
-/// malformed, which rejects the message.
-bool process_stream_start_message(JsonObject root, EnumSet<SendspinRole> roles,
-                                  StreamStartMessage* stream_msg);
+/// @return IGNORED (logged, every section reset, `rejected_roles` filled) when a parsed section is
+/// malformed, which ends the streams it names; REJECTED when one holds a value outside its limit.
+ParseOutcome process_stream_start_message(JsonObject root, EnumSet<SendspinRole> roles,
+                                          StreamStartMessage* stream_msg);
 
 /// @brief Parses a stream/end JSON message into the provided struct
 /// @return false (logged) when `roles` is present but not an array, which rejects the message.

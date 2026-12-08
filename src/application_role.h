@@ -30,10 +30,9 @@
 
 namespace sendspin {
 
-/// @brief Longest application-specific role name start() accepts, in bytes: README.md "Role
-/// versioning" caps a role-version identifier at 64 bytes, and the cap sizes the stack buffer
-/// client/hello builds each "<role>_support" key in.
-constexpr size_t MAX_APPLICATION_ROLE_NAME_BYTES = 64;
+/// @brief Longest application-specific role name start() accepts, in bytes: the role-version
+/// identifier cap, which sizes the stack buffer client/hello builds each "<role>_support" key in.
+constexpr size_t MAX_APPLICATION_ROLE_NAME_BYTES = MAX_ROLE_ID_BYTES;
 
 /// @brief Deepest support object start() accepts, in nesting levels with the object itself level
 /// 1: client/hello's root and payload objects sit above it, within MAX_CLIENT_HELLO_NESTING.
@@ -41,22 +40,17 @@ constexpr uint8_t MAX_SUPPORT_OBJECT_NESTING = MAX_CLIENT_HELLO_NESTING - 2;
 
 /// @brief Whether `role` is an application-specific role name: `_`, a name, `@`, a version
 ///
-/// README.md "Application-Specific Roles" requires the leading `_` and an explicit version. The
-/// characters are held to visible ASCII other than `"` and `\`, which JSON escapes, so the name
-/// and its "<role>_support" key go on the wire as written, and the length to
-/// MAX_APPLICATION_ROLE_NAME_BYTES. An application-specific version of a defined role
-/// (`player@_exp`) is not accepted: the library implements the defined roles itself.
+/// README.md "Application-Specific Roles" requires the leading `_` and an explicit version, and
+/// is_within_role_id_limits() keeps out the characters JSON escapes, so the name and its
+/// "<role>_support" key go on the wire as written. An application-specific version of a defined
+/// role (`player@_exp`) is not accepted: the library implements the defined roles itself.
 inline bool is_valid_application_role_name(const std::string& role) {
-    if (role.size() < 4 || role.size() > MAX_APPLICATION_ROLE_NAME_BYTES || role[0] != '_') {
+    if (role.size() < 4 || role[0] != '_' || !is_within_role_id_limits(role)) {
         return false;
     }
     size_t at = std::string::npos;
     for (size_t i = 0; i < role.size(); ++i) {
-        const char c = role[i];
-        if (c < '!' || c > '~' || c == '"' || c == '\\') {
-            return false;
-        }
-        if (c == '@') {
+        if (role[i] == '@') {
             if (at != std::string::npos) {
                 return false;
             }
