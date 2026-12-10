@@ -19,7 +19,11 @@
 
 #include <cstdint>
 
-#ifdef ESP_PLATFORM
+#if defined(__ZEPHYR__)
+
+#include "platform/zephyr/time.h"
+
+#elif defined(ESP_PLATFORM)
 
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
