@@ -21,6 +21,7 @@
 #include "platform/types.h"
 #include "sendspin/config.h"
 #include "sendspin/types.h"
+#include "ws_frame_chunks.h"
 #include "yield_window.h"
 #include <esp_websocket_client.h>
 
@@ -128,11 +129,16 @@ protected:
     /// @brief Handles websocket disconnected event
     void handle_disconnected();
 
-    /// @brief Handles websocket data event: copies the chunk into the message's destination and
-    /// hands a complete message to the protocol task
+    /// @brief Handles websocket data event: checks the chunk against its frame (frame_chunks_),
+    /// copies it into the message's destination and hands a complete message to the protocol task
     /// @param data Pointer to websocket event data.
     /// @param receive_time Timestamp when the event was received (for time synchronization).
     void handle_data(const esp_websocket_event_data_t* data, int64_t receive_time);
+
+    /// @brief Refuses a chunk that does not fit its frame without writing it: logs it, gives up on
+    /// the message being received and closes the connection (fail_inbound())
+    /// @param data The refused chunk's event data.
+    void refuse_chunk(const esp_websocket_event_data_t* data);
 
     /// @brief Handles websocket error event
     void handle_error();
@@ -149,6 +155,11 @@ protected:
     /// @brief Keeps frame receives out of the yield windows during a burst. Websocket task only.
     YieldPacer receive_pacer_;
 
+    /// @brief The frame whose chunks are being received: every chunk is checked against it before
+    /// it is written, so none lands outside the destination sized for the frame. Reset with
+    /// chunk_dest_. Websocket task only.
+    WsFrameChunks frame_chunks_;
+
     // 64-bit fields
 
     /// @brief When the last frame's receive ended, or 0 before the first. Websocket task only.
@@ -159,8 +170,9 @@ protected:
     /// @brief The ESP-IDF websocket client handle
     esp_websocket_client_handle_t client_{nullptr};
 
-    /// @brief Where the current single-frame message's chunks go, or nullptr while none is
-    /// being received (or it is dropped). Websocket task only.
+    /// @brief Where the current single-frame message's chunks go, sized for
+    /// frame_chunks_.frame_len() bytes, or nullptr while none is being received (or it is dropped;
+    /// frame_chunks_ still follows a dropped frame). Websocket task only.
     uint8_t* chunk_dest_{nullptr};
 
     // 32-bit fields

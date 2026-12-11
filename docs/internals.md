@@ -283,6 +283,10 @@ Encryption is mandatory, so every application message arrives as a binary Noise 
 ```api
 Transport thread (IXWebSocket / esp_http_server / esp_websocket_client)
   │
+  ├─ esp_websocket_client delivers a frame's payload in chunks: each is checked against the
+  │  frame before it is written (WsFrameChunks, src/ws_frame_chunks.h), and one whose header,
+  │  frame length, offset or length does not fit the frame its destination was sized for
+  │  closes the connection unwritten
   ├─ An empty message closes the connection, admitted or not
   ├─ Admitted connection: receives the message straight into an InboundRing item
   │  (waits up to INBOUND_ACQUIRE_TIMEOUT_MS for room, else closes the connection with a
