@@ -13,13 +13,16 @@
 // limitations under the License.
 
 /// @file test_inline_text.cpp
-/// @brief Tests for utf8_truncate(), is_valid_utf8() and InlineText: cuts on a character boundary,
-/// RFC 3629's byte ranges, and refusal of text that does not fit
+/// @brief Tests for utf8_truncate(), is_valid_utf8(), InlineText and the peer-text log escape: cuts
+/// on a character boundary, RFC 3629's byte ranges, refusal of text that does not fit, and no
+/// control byte left for a terminal to act on
 
 #include "inline_text.h"
 
 #include <gtest/gtest.h>
 
+#include <array>
+#include <string>
 #include <string_view>
 
 namespace sendspin {
@@ -104,6 +107,101 @@ TEST(InlineText, AssignRefusesTextOverItsCapacity) {
     EXPECT_FALSE(text.assign("abcde"));
     EXPECT_TRUE(text.empty());
     EXPECT_STREQ(text.c_str(), "");
+}
+
+// Every byte a terminal could act on is replaced by a visible escape: a C0 control, DEL and a byte
+// outside well-formed UTF-8 by \xHH, a C1 control by \u00HH. Printable text, multi-byte UTF-8
+// included, is copied as it is. Each control range's edge is a row on both sides.
+TEST(InlineText, EscapeTextForLogReplacesControlCharacters) {
+    struct Case {
+        const char* what;
+        std::string_view text;
+        std::string_view escaped;
+    };
+    const Case cases[] = {
+        {"Control: printable ASCII", "Artist - Title [1]", "Artist - Title [1]"},
+        // U+00E9, U+20AC and U+1F3B5: 2, 3 and 4 bytes
+        {"Control: multi-byte printable UTF-8", "\xC3\xA9\xE2\x82\xAC\xF0\x9F\x8E\xB5",
+         "\xC3\xA9\xE2\x82\xAC\xF0\x9F\x8E\xB5"},
+        {"ESC starting an SGR sequence", "\x1B[1;31mred", "\\x1b[1;31mred"},
+        {"CR and LF", "a\r\nb", "a\\x0d\\x0ab"},
+        {"embedded NUL", std::string_view("a\0b", 3), "a\\x00b"},
+        {"highest C0 control", "\x1F", "\\x1f"},
+        {"Control: space, the first printable byte", " ", " "},
+        {"DEL", "a\x7F", "a\\x7f"},
+        {"C1 CSI (U+009B)", "\xC2\x9B" "2J", "\\u009b2J"},
+        {"lowest C1 control (U+0080)", "\xC2\x80", "\\u0080"},
+        {"highest C1 control (U+009F)", "\xC2\x9F", "\\u009f"},
+        {"Control: U+00A0, the first character past C1", "\xC2\xA0", "\xC2\xA0"},
+        {"a lone 0x9B, CSI to an 8-bit terminal", "\x9B" "2J", "\\x9b2J"},
+        {"a character cut short", "a\xE2\x82", "a\\xe2\\x82"},
+        {"an overlong form", "\xC0\xAF", "\\xc0\\xaf"},
+    };
+    for (const Case& c : cases) {
+        std::array<char, 64> out{};
+        const size_t size = escape_text_for_log(c.text, out);
+        EXPECT_EQ(std::string_view(out.data(), size), c.escaped) << c.what;
+    }
+}
+
+// Output that runs out of room ends before the escape or character that does not fit, never
+// inside it, so a log line never prints half an escape or a broken UTF-8 sequence.
+TEST(InlineText, EscapeTextForLogNeverSplitsAnEscapeOrACharacter) {
+    struct Case {
+        const char* what;
+        std::string_view text;
+        size_t room;
+        std::string_view kept;
+    };
+    const Case cases[] = {
+        {"a byte escape one byte short", "a\x1B", 4, "a"},
+        {"Control: a byte escape that fits", "a\x1B", 5, "a\\x1b"},
+        {"a C1 escape one byte short", "a\xC2\x9B", 6, "a"},
+        {"Control: a C1 escape that fits", "a\xC2\x9B", 7, "a\\u009b"},
+        {"a 2-byte character one byte short", "ab\xC3\xA9", 3, "ab"},
+        {"Control: a 2-byte character that fits", "ab\xC3\xA9", 4, "ab\xC3\xA9"},
+        {"an escape after one that did not fit", "\x1B" "a", 3, ""},
+    };
+    for (const Case& c : cases) {
+        std::array<char, 16> out{};
+        const size_t size = escape_text_for_log(c.text, std::span<char>(out.data(), c.room));
+        EXPECT_EQ(std::string_view(out.data(), size), c.kept) << c.what;
+    }
+}
+
+// PeerLogText cuts the text to its bound on a character boundary first and escapes what
+// is left, so every escape of the kept text fits: text at the bound made only of controls, the
+// most it can grow, comes out whole.
+TEST(InlineText, PeerLogTextCutsThenEscapes) {
+    std::string escaped_esc_run;
+    for (size_t i = 0; i < PEER_TEXT_LOG_BYTES; ++i) {
+        escaped_esc_run += "\\x1b";
+    }
+    struct Case {
+        const char* what;
+        std::string text;
+        std::string escaped;
+    };
+    const Case cases[] = {
+        {"Control: short text", "pairing_code_mismatch", "pairing_code_mismatch"},
+        {"controls at the bound, the most the text grows", std::string(PEER_TEXT_LOG_BYTES, '\x1B'),
+         escaped_esc_run},
+        {"controls past the bound", std::string(PEER_TEXT_LOG_BYTES + 1, '\x1B'), escaped_esc_run},
+        // 30 + 1 + 2 bytes: the C1 character straddles the bound, so the cut drops it whole and
+        // no half of its escape is printed.
+        {"a C1 character straddling the bound",
+         std::string(PEER_TEXT_LOG_BYTES - 2, 'x') + "\x1B\xC2\x9B",
+         std::string(PEER_TEXT_LOG_BYTES - 2, 'x') + "\\x1b"},
+    };
+    for (const Case& c : cases) {
+        const PeerLogText<> logged(c.text);
+        EXPECT_EQ(std::string_view(logged.data(), logged.size()), c.escaped) << c.what;
+    }
+
+    // A field bounded where it is parsed prints at its own bound.
+    const std::string id(PEER_TEXT_LOG_BYTES + 8, 'k');
+    const PeerLogText<PEER_TEXT_LOG_BYTES + 8> bounded(id + "\x1B");
+    EXPECT_EQ(std::string_view(bounded.data(), bounded.size()), id);
 }
 
 }  // namespace

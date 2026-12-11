@@ -16,6 +16,7 @@
 
 #include "sendspin/config.h"
 #include "sendspin/types.h"
+#include "terminal_text.h"
 #include <ftxui/component/component.hpp>
 #include <ftxui/component/component_base.hpp>
 #include <ftxui/component/event.hpp>
@@ -1168,7 +1169,9 @@ void update_polled_state(TuiState& state, SendspinClient& client) {
     state.player_volume = client.player() ? client.player()->get_volume() : 0;
     state.player_muted = client.player() ? client.player()->get_muted() : false;
 #endif
-    state.group_name = client.group_state().group_name.value_or("");
+    // The server's text, escaped like the track metadata (terminal_text.h)
+    state.group_name =
+        sendspin_examples::escape_for_terminal(client.group_state().group_name.value_or(""));
 
 #ifdef SENDSPIN_ENABLE_CONTROLLER
     if (client.controller()) {

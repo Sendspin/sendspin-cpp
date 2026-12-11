@@ -54,7 +54,7 @@ src/platform/               - Platform abstraction headers and host-only source 
 src/esp/                    - ESP-IDF networking implementations and headers
 src/host/                   - Host (IXWebSocket) networking implementations and headers
 cmake/                      - CMake modules (sources.cmake, host.cmake)
-examples/common/            - Shared host-example helpers (PortAudio sink, file-backed persistence provider)
+examples/common/            - Shared host-example helpers (PortAudio sink, file-backed persistence provider, terminal escaping for server text)
 examples/basic_client/      - Standalone host example with PortAudio audio output
 examples/tui_client/        - Terminal UI host example with PortAudio audio output
 examples/source_client/     - Host example streaming the default PortAudio input (source role)

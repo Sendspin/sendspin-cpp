@@ -2268,18 +2268,53 @@ TEST(EncryptedLifecycle, ServerTimeIsTakenOnlyAsTheReplyToTheFrameInFlight) {
 }
 
 // Any connection keyed with the published Sentinel PSK can send a message of a type no handler
-// takes; its warning prints at most PEER_TEXT_LOG_BYTES of that type.
-TEST(EncryptedLifecycle, AnUnhandledTypeIsLoggedOnlyUpToTheBound) {
+// takes; its warning prints at most PEER_TEXT_LOG_BYTES of that type, escaped. The type opens with
+// an ESC, which counts as one of those bytes and prints as \x1b.
+TEST(EncryptedLifecycle, AnUnhandledTypeIsLoggedEscapedAndOnlyUpToTheBound) {
     DispatchTestClient bundle("Unhandled Type Log Test Client");
     DispatchTestConnection& conn = bundle.connection();
 
-    const std::string type(4 * PEER_TEXT_LOG_BYTES, 'x');
+    const std::string tail(4 * PEER_TEXT_LOG_BYTES, 'x');
     StderrCapture capture;
-    bundle.deliver(conn, R"({"type":")" + type + R"(","payload":{}})");
+    bundle.deliver(conn, R"({"type":"\u001b)" + tail + R"(","payload":{}})");
     const std::string log = capture.release();
-    EXPECT_NE(log.find(type.substr(0, PEER_TEXT_LOG_BYTES)), std::string::npos)
+    EXPECT_NE(log.find("\\x1b" + tail.substr(0, PEER_TEXT_LOG_BYTES - 1)), std::string::npos)
         << "Control: the type is logged at all: " << log;
-    EXPECT_EQ(log.find(type.substr(0, PEER_TEXT_LOG_BYTES + 1)), std::string::npos) << log;
+    EXPECT_EQ(log.find("\\x1b" + tail.substr(0, PEER_TEXT_LOG_BYTES)), std::string::npos) << log;
+    EXPECT_EQ(log.find('\x1B'), std::string::npos) << log;
+}
+
+// The server's name on server/hello and the group name on group/update are its own text, bounded
+// at parse but free of any character rule, so their debug log lines print them escaped.
+TEST(EncryptedLifecycle, ServerAndGroupNamesAreLoggedEscaped) {
+    struct Row {
+        const char* what;
+        std::string json;
+    };
+    const Row rows[] = {
+        {"server/hello name",
+         R"({"type":"server/hello","payload":{"name":"\u001b[2Jname\r\n\u009b"}})"},
+        {"group/update group_name",
+         R"({"type":"group/update","payload":{)"
+         R"("group_id":"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN-_0",)"
+         R"("group_name":"\u001b[2Jname\r\n\u009b"}})"},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.what);
+        DispatchTestClient bundle("Name Log Test Client");
+        DispatchTestConnection& conn = bundle.connection();
+        bundle.admit(conn);
+        StderrCapture capture;  // Restores the log level it found when it ends
+        platform_set_log_level(SS_LOG_DEBUG);  // Both lines log at debug
+        bundle.deliver(conn, row.json);
+        // The group update is logged where the main loop drains it.
+        pump_for(bundle.client_ref(), 20);
+        const std::string log = capture.release();
+        EXPECT_NE(log.find("\\x1b[2Jname\\x0d\\x0a\\u009b"), std::string::npos)
+            << "Control: the name is logged at all: " << log;
+        EXPECT_EQ(log.find('\x1B'), std::string::npos) << log;
+        EXPECT_EQ(log.find("\xC2\x9B"), std::string::npos) << log;
+    }
 }
 
 // messaging.md "Binary message type structure": a JSON body (type 0) that is not a valid UTF-8 JSON
