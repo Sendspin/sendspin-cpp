@@ -239,6 +239,33 @@ incoming audio and visualization data, and the source ignores a start. Player co
 `on_visualizer_stream_end()`, `on_streaming_stopped()`), firing nothing for a stream the server had
 already ended; the artwork, metadata, controller and color roles carry on.
 
+### Text from the server is untrusted
+
+Every string the library hands you from a server is that server's own text: the track metadata
+(`TrackMetadata`'s text fields, `artwork_url` among them), the group name
+(`GroupState::group_name`) and the server's name (`ServerInformation::name`). With unpaired access
+on, any server on the network can send it. The library bounds each field and checks that it is
+UTF-8, but it does not filter the characters in it, so a field may hold control characters (ESC,
+CR, LF, the C1 controls such as U+009B) and embedded NULs. Before you use one:
+
+- Escape it before writing it to a terminal or a log. Written as it is, an ESC or a C1 CSI starts
+  an escape sequence that can recolor or rewrite earlier output, set the window title, write the
+  clipboard or plant a link, and a CR or LF forges a log line of its own. Replace every C0 control,
+  DEL and C1 control with a visible form such as `\x1b`; `examples/common/terminal_text.h` has
+  `escape_for_terminal()`, a standalone escaper the host examples use. Escape for whatever else
+  shows it too: HTML-escape it for a web page, and drop or replace what a display cannot draw.
+- Treat each view as length-delimited bytes, not a C string. An embedded NUL cuts a `%s` or a
+  `c_str()` short; print a view with `%.*s` and its size.
+- Check `artwork_url` before fetching it: accept only the schemes you fetch (`http`, `https`) and
+  only a host you expect, such as the server's own address. Otherwise a server can point the device
+  at any host it can reach, a router's or another device's admin page among them.
+
+`ServerInformation::server_id`, `GroupState::group_id` and the `server_id` the pairing callbacks
+pass are not free text: the library takes each only as 43 base64url characters.
+
+The library's own log lines print a server's text bounded in length and escaped: a C0 control, DEL
+or a byte outside well-formed UTF-8 as `\xHH`, a C1 control as `\u00HH`.
+
 ### PlayerRoleListener (Required if Using Player Role)
 
 Override `on_audio_output()`. It is pure virtual, like

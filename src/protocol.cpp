@@ -185,9 +185,9 @@ static std::optional<E> read_enum_field(JsonVariantConst var, const char* name,
     const auto text = var.as<std::string_view>();
     std::optional<E> value = from_string(text);
     if (!value) {
-        const std::string_view logged = peer_text_for_log(text);
-        SS_LOGW(TAG, "Ignoring field '%s': unknown value '%.*s'", name,
-                static_cast<int>(logged.size()), logged.data());
+        log_peer_text(text, [name](int size, const char* data) {
+            SS_LOGW(TAG, "Ignoring field '%s': unknown value '%.*s'", name, size, data);
+        });
     }
     return value;
 }
@@ -1488,9 +1488,9 @@ bool process_pair_abort_message(JsonObject root, PairAbortMessage* abort_msg) {
     const auto reason_str = root["payload"]["reason"].as<std::string_view>();
     auto reason = pair_abort_reason_from_string(reason_str);
     if (!reason.has_value()) {
-        const std::string_view logged = peer_text_for_log(reason_str);
-        SS_LOGW(TAG, "pair/abort: unrecognized reason '%.*s'", static_cast<int>(logged.size()),
-                logged.data());
+        log_peer_text(reason_str, [](int size, const char* data) {
+            SS_LOGW(TAG, "pair/abort: unrecognized reason '%.*s'", size, data);
+        });
         return false;
     }
 

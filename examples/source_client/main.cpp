@@ -40,6 +40,7 @@
 #include "sendspin/source_role.h"
 #include "sendspin/types.h"
 #include "file_persistence_provider.h"
+#include "terminal_text.h"
 
 #include <getopt.h>
 #include <portaudio.h>
@@ -558,20 +559,22 @@ int main(int argc, char* argv[]) {
             fprintf(stderr, ">>> High-performance networking released\n");
         }
 
+        // Every server string is escaped before it reaches the terminal (terminal_text.h).
         void on_pairing_attempt(std::string_view server_id) override {
-            fprintf(stderr, ">>> Pairing started with server: %.*s\n",
-                    static_cast<int>(server_id.size()), server_id.data());
+            fprintf(stderr, ">>> Pairing started with server: %s\n",
+                    sendspin_examples::escape_for_terminal(server_id).c_str());
         }
 
         void on_paired(std::string_view server_id) override {
-            fprintf(stderr, ">>> Pairing succeeded with server: %.*s\n",
-                    static_cast<int>(server_id.size()), server_id.data());
+            fprintf(stderr, ">>> Pairing succeeded with server: %s\n",
+                    sendspin_examples::escape_for_terminal(server_id).c_str());
         }
 
         void on_pairing_aborted(std::string_view server_id,
                                 SendspinPairAbortReason reason) override {
-            fprintf(stderr, ">>> Pairing failed with server: %.*s (reason %d)\n",
-                    static_cast<int>(server_id.size()), server_id.data(), static_cast<int>(reason));
+            fprintf(stderr, ">>> Pairing failed with server: %s (reason %d)\n",
+                    sendspin_examples::escape_for_terminal(server_id).c_str(),
+                    static_cast<int>(reason));
         }
 
         void on_pairing_code(std::string_view code, SendspinPairingCodeFormat /*format*/) override {

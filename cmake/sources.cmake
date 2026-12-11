@@ -21,8 +21,9 @@ function(sendspin_get_sources BASE_DIR)
         ${BASE_DIR}/src/audio_stream_info.cpp
         ${BASE_DIR}/src/transfer_buffer.cpp
 
-        # Protocol
+        # Protocol, and the escape every log line printing a peer's text applies to it
         ${BASE_DIR}/src/protocol.cpp
+        ${BASE_DIR}/src/inline_text.cpp
 
         # Time synchronization
         ${BASE_DIR}/src/time_filter.cpp

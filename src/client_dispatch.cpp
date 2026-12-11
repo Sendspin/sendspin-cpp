@@ -613,8 +613,14 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
                 // needs to be scheduled here.
                 conn->set_server_hello_received(true);
 
-                SS_LOGD(TAG, "Connected to server '%s' (server_id=%s)",
-                        conn->get_server_name().c_str(), conn->get_server_id().c_str());
+                // The server_id is a canonical public key (NoiseHandshake checks it); the name is
+                // the server's own text.
+                const char* const server_id = conn->get_server_id().c_str();
+                log_peer_text<MAX_FRIENDLY_NAME_BYTES>(
+                    conn->get_server_name().view(), [server_id](int size, const char* data) {
+                        SS_LOGD(TAG, "Connected to server '%.*s' (server_id=%s)", size, data,
+                                server_id);
+                    });
             }
             break;
         }
@@ -934,11 +940,12 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
         default: {
             // messaging.md "Communication": a well-formed message of an unrecognized type is
             // ignored. Nothing acts on it, so its type is read in place.
-            const std::string_view type = parsed.read([](JsonObject root) {
-                return peer_text_for_log(root["type"] | std::string_view("unknown"));
+            parsed.read([](JsonObject root) {
+                log_peer_text(root["type"] | std::string_view("unknown"),
+                              [](int size, const char* data) {
+                                  SS_LOGW(TAG, "Unhandled server message type: %.*s", size, data);
+                              });
             });
-            SS_LOGW(TAG, "Unhandled server message type: %.*s", static_cast<int>(type.size()),
-                    type.data());
         }
     }
 }

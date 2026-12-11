@@ -53,7 +53,9 @@ struct PendingPlayerCommands {
 };
 
 /// @brief Shared state between SendspinClient callbacks and the TUI render thread.
-/// All fields are protected by the mutex.
+/// All fields are protected by the mutex. Text from a server or the network (the track metadata,
+/// the group name, a discovered server's name) is held escaped by escape_for_terminal()
+/// (terminal_text.h), so no control byte reaches the terminal or the layout.
 struct TuiState {
     mutable std::mutex mutex;
 

@@ -540,6 +540,28 @@ TEST(NoiseHandshakeDriver, UnexpectedPeerTextIsLoggedOnlyUpToTheBound) {
     }
 }
 
+// WhiteHats audit 5.1 "ANSI injection": a server/error reason arrives before any authentication,
+// so the log line that prints it escapes every control byte in it. Forged as the audit did: a
+// newline, then an SGR sequence opening a fake log line.
+TEST(NoiseHandshakeDriver, AServerErrorReasonIsLoggedEscaped) {
+    Identity client_id = Identity::generate().value();
+    RecordStore rs(nullptr);
+    TestArena arena;
+    NoiseHandshake nh(client_id, rs, NOISE_SUITE_CHACHAPOLY, arena);
+    std::optional<NoiseHandshakeResult> completed;
+    nh.build_client_init();
+
+    StderrCapture capture;
+    EXPECT_EQ(nh.on_text_frame(
+                      R"({"type":"server/error","payload":{"reason":"\n\u001b[1;31m[FORGED LOG]"}})",
+                      [](const JsonDocument&) { return true; }, completed),
+              HandshakeFrameResult::ABORT);
+    const std::string log = capture.release();
+    EXPECT_NE(log.find("reason='\\x0a\\x1b[1;31m[FORGED LOG]'"), std::string::npos)
+        << "Control: the reason is logged at all: " << log;
+    EXPECT_EQ(log.find('\x1B'), std::string::npos) << log;
+}
+
 // A noise/handshake data field longer than any message 1 the client could read is refused before
 // its buffer is allocated, so a pre-admission frame cannot make the client hold a peer-sized decode
 // buffer.
