@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -262,6 +263,224 @@ TEST(FieldArithmetic, MulByInverseIsCanonicalOneAcrossManyInputs) {
         field25519::Fp x = field25519::fp_from_le(buf.data());
         field25519::Fp prod = field25519::fp_mul(x, field25519::fp_inv(x));
         EXPECT_EQ(to_hex(field25519::fp_to_le(prod)), one_hex) << "seed=" << seed;
+    }
+}
+
+// --- field25519 constant-time primitives against a reference ---
+//
+// The field arithmetic computes every carry and borrow from the top bits of 32-bit halves and
+// chooses with masks, so that no branch depends on a value (field25519.h "Constant time"). These
+// tests hold it to plain arithmetic: 128-bit integers for the carry primitives, and for the field
+// operations a deliberately naive mod-p reference (compare-and-subtract reduction, double-and-add
+// multiplication) that shares nothing with the production fold, over operands at every carry,
+// borrow and reduction edge.
+
+namespace {
+
+using U256 = std::array<uint64_t, 4>;  // little-endian limbs, like field25519::Fp
+
+constexpr U256 REF_P = {0xFFFFFFFFFFFFFFEDULL, 0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL,
+                        0x7FFFFFFFFFFFFFFFULL};
+constexpr U256 REF_TWO_P = {0xFFFFFFFFFFFFFFDAULL, 0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL,
+                            0xFFFFFFFFFFFFFFFFULL};
+
+/// a >= b.
+bool ref_geq(const U256& a, const U256& b) {
+    for (int i = 3; i >= 0; --i) {
+        if (a[i] != b[i]) {
+            return a[i] > b[i];
+        }
+    }
+    return true;
+}
+
+/// a - b mod 2^256.
+U256 ref_sub(const U256& a, const U256& b) {
+    U256 r{};
+    unsigned __int128 borrow = 0;
+    for (int i = 0; i < 4; ++i) {
+        const unsigned __int128 d = static_cast<unsigned __int128>(a[i]) - b[i] - borrow;
+        r[i] = static_cast<uint64_t>(d);
+        borrow = (d >> 64) != 0 ? 1 : 0;
+    }
+    return r;
+}
+
+/// a mod p, for any a below 2^256.
+U256 ref_mod(U256 a) {
+    while (ref_geq(a, REF_P)) {
+        a = ref_sub(a, REF_P);
+    }
+    return a;
+}
+
+/// (a + b) mod p, for a and b below p.
+U256 ref_add_mod(const U256& a, const U256& b) {
+    U256 r{};
+    unsigned __int128 carry = 0;
+    for (int i = 0; i < 4; ++i) {
+        const unsigned __int128 s = static_cast<unsigned __int128>(a[i]) + b[i] + carry;
+        r[i] = static_cast<uint64_t>(s);
+        carry = s >> 64;
+    }
+    // a + b < 2p < 2^256, so there is no carry out of the top limb.
+    return ref_mod(r);
+}
+
+/// (a * b) mod p, for any a and b below 2^256, by double-and-add over b's bits.
+U256 ref_mul_mod(const U256& a, const U256& b) {
+    const U256 a_red = ref_mod(a);
+    U256 r{};
+    for (int bit = 255; bit >= 0; --bit) {
+        r = ref_add_mod(r, r);
+        if ((b[bit / 64] >> (bit % 64)) & 1) {
+            r = ref_add_mod(r, a_red);
+        }
+    }
+    return r;
+}
+
+field25519::Fp to_fp(const U256& a) {
+    return {{a[0], a[1], a[2], a[3]}};
+}
+
+U256 from_fp(const field25519::Fp& a) {
+    return {a.limbs[0], a.limbs[1], a.limbs[2], a.limbs[3]};
+}
+
+std::string u256_hex(const U256& a) {
+    return to_hex(field25519::fp_to_le(to_fp(a)));
+}
+
+/// Operands at the edges: around 0, p, 2p and 2^256, at every 32- and 64-bit limb boundary, the
+/// all-ones and alternating patterns, plus a deterministic spread of arbitrary values.
+std::vector<U256> edge_operands() {
+    constexpr uint64_t ONES = 0xFFFFFFFFFFFFFFFFULL;
+    std::vector<U256> v = {
+        {0, 0, 0, 0},
+        {1, 0, 0, 0},
+        {2, 0, 0, 0},
+        {18, 0, 0, 0},
+        {19, 0, 0, 0},
+        {37, 0, 0, 0},
+        {38, 0, 0, 0},
+        {243331, 0, 0, 0},  // A/2, the Elligator2 correction term
+        {0xFFFFFFFFULL, 0, 0, 0},
+        {0x100000000ULL, 0, 0, 0},
+        {ONES, 0, 0, 0},
+        {0, 1, 0, 0},
+        {0, 0xFFFFFFFF00000000ULL, 0, 0},
+        {ONES, ONES, 0, 0},
+        {0, 0, 0, 0x8000000000000000ULL},                       // 2^255 = p + 19
+        {ONES, ONES, ONES, 0x7FFFFFFFFFFFFFFFULL},              // 2^255 - 1 = p + 18
+        {ONES, ONES, ONES, ONES},                               // 2^256 - 1 = 2p + 37
+        REF_TWO_P,
+        {0xFFFFFFFFFFFFFFD9ULL, ONES, ONES, ONES},              // 2p - 1
+        {0x5555555555555555ULL, 0xAAAAAAAAAAAAAAAAULL, 0x5555555555555555ULL,
+         0xAAAAAAAAAAAAAAAAULL},
+        {0x00000000FFFFFFFFULL, 0xFFFFFFFF00000000ULL, 0x00000000FFFFFFFFULL,
+         0x7FFFFFFF00000000ULL},
+    };
+    // p - 2, p - 1, p, p + 1 and p + 37.
+    for (uint64_t delta : {static_cast<uint64_t>(-2), static_cast<uint64_t>(-1), uint64_t{0},
+                           uint64_t{1}, uint64_t{37}}) {
+        U256 x = REF_P;
+        x[0] += delta;
+        v.push_back(x);
+    }
+    uint64_t s = 0x9E3779B97F4A7C15ULL;
+    for (int n = 0; n < 12; ++n) {
+        U256 x{};
+        for (auto& limb : x) {
+            s ^= s >> 30;
+            s *= 0xBF58476D1CE4E5B9ULL;
+            s ^= s >> 27;
+            limb = s;
+        }
+        v.push_back(x);
+    }
+    return v;
+}
+
+}  // namespace
+
+TEST(FieldArithmetic, CarryPrimitivesMatchWideArithmetic) {
+    // Each value pairs a top bit with every low-bit pattern that changes whether a 32-bit half
+    // carries or borrows into the next.
+    const std::vector<uint64_t> values = {
+        0,
+        1,
+        0x7FFFFFFFULL,
+        0x80000000ULL,
+        0xFFFFFFFEULL,
+        0xFFFFFFFFULL,
+        0x100000000ULL,
+        0x7FFFFFFFFFFFFFFFULL,
+        0x8000000000000000ULL,
+        0x80000000FFFFFFFFULL,
+        0xFFFFFFFF00000000ULL,
+        0xFFFFFFFFFFFFFFFEULL,
+        0xFFFFFFFFFFFFFFFFULL,
+        0x123456789ABCDEF0ULL,
+    };
+    for (uint64_t a : values) {
+        for (uint64_t b : values) {
+            const auto wide_a = static_cast<unsigned __int128>(a);
+            const auto product = wide_a * b;
+            uint64_t hi = 0;
+            uint64_t lo = 0;
+            field25519::mul64_wide(a, b, hi, lo);
+            EXPECT_EQ(lo, static_cast<uint64_t>(product)) << std::hex << a << " * " << b;
+            EXPECT_EQ(hi, static_cast<uint64_t>(product >> 64)) << std::hex << a << " * " << b;
+
+            for (uint64_t c : {uint64_t{0}, uint64_t{1}}) {
+                const auto sum = wide_a + b + c;
+                uint64_t carry = 2;
+                EXPECT_EQ(field25519::adc64(a, b, c, carry), static_cast<uint64_t>(sum))
+                    << std::hex << a << " + " << b << " + " << c;
+                EXPECT_EQ(carry, static_cast<uint64_t>(sum >> 64))
+                    << std::hex << a << " + " << b << " + " << c;
+
+                const auto diff = wide_a - b - c;
+                uint64_t borrow = 2;
+                EXPECT_EQ(field25519::sbb64(a, b, c, borrow), static_cast<uint64_t>(diff))
+                    << std::hex << a << " - " << b << " - " << c;
+                EXPECT_EQ(borrow, (diff >> 64) != 0 ? 1U : 0U)
+                    << std::hex << a << " - " << b << " - " << c;
+            }
+        }
+    }
+}
+
+TEST(FieldArithmetic, OperationsMatchReferenceOnEdgeOperands) {
+    const std::vector<U256> operands = edge_operands();
+    for (const U256& a : operands) {
+        const U256 a_mod = ref_mod(a);
+        EXPECT_EQ(from_fp(field25519::fp_reduce_full(to_fp(a))), a_mod)
+            << "fp_reduce_full " << u256_hex(a);
+        // fp_reduce takes values below 2p.
+        if (!ref_geq(a, REF_TWO_P)) {
+            EXPECT_EQ(from_fp(field25519::fp_reduce(to_fp(a))), a_mod) << "fp_reduce " << u256_hex(a);
+        }
+        for (uint64_t s : {uint64_t{0}, uint64_t{1}, uint64_t{2}, uint64_t{38}, uint64_t{486662},
+                           (uint64_t{1} << 26) - 1}) {
+            EXPECT_EQ(from_fp(field25519::fp_scale(to_fp(a), s)), ref_mul_mod(a, {s, 0, 0, 0}))
+                << "fp_scale " << u256_hex(a) << " by " << s;
+        }
+        for (const U256& b : operands) {
+            EXPECT_EQ(from_fp(field25519::fp_mul(to_fp(a), to_fp(b))), ref_mul_mod(a, b))
+                << "fp_mul " << u256_hex(a) << " * " << u256_hex(b);
+            // fp_add and fp_sub take canonical operands.
+            const U256 b_mod = ref_mod(b);
+            EXPECT_EQ(from_fp(field25519::fp_add(to_fp(a_mod), to_fp(b_mod))),
+                      ref_add_mod(a_mod, b_mod))
+                << "fp_add " << u256_hex(a_mod) << " + " << u256_hex(b_mod);
+            // a - b = a + (p - b) mod p, with p - b taken as 0 when b is 0.
+            const U256 neg_b = ref_mod(ref_sub(REF_P, b_mod));
+            EXPECT_EQ(from_fp(field25519::fp_sub(to_fp(a_mod), to_fp(b_mod))),
+                      ref_add_mod(a_mod, neg_b))
+                << "fp_sub " << u256_hex(a_mod) << " - " << u256_hex(b_mod);
+        }
     }
 }
 

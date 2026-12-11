@@ -80,7 +80,7 @@ Headers in `src/platform/` use `#ifdef ESP_PLATFORM` to provide unified APIs acr
 - `thread.h`: threading utilities
 - `time.h`: time utilities
 - `base64.h`: base64 encoding/decoding
-- `compiler.h`: compiler hints and platform-specific macros
+- `compiler.h`: compiler hints and platform-specific macros, plus `value_barrier()`, which hides a value from the optimizer so constant-time code (the CPace field arithmetic in `src/crypto/field25519.h`) is not compiled back into branches
 - `crypto.h`: SHA-256/SHA-512, HMAC-SHA-512, X25519, one-shot ChaChaPoly AEAD, CSPRNG, constant-time compare and secure zero
 - `secure_zero.h`: secret erasure that survives dead-store elimination, for callers that only wipe a buffer
 - `json_arena.h`: bounded internal-RAM bump-arena ArduinoJson allocator, wiping every block it frees, that backs every JSON document the protocol task parses or builds, plus `ParsedJsonMessage`, the extract-then-release reader every parsed message goes through
