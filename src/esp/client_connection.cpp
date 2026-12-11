@@ -48,6 +48,8 @@ static constexpr uint8_t WS_OP_BINARY = 0x02U;
 static constexpr uint8_t WS_OP_CLOSE = 0x08U;
 static constexpr uint8_t WS_OP_PING = 0x09U;
 static constexpr uint8_t WS_OP_PONG = 0x0AU;
+// Folded into the opcode for WsFrameChunks, whose header every chunk of a frame repeats
+static constexpr uint8_t WS_FIN_BIT = 0x80U;
 
 // ============================================================================
 // Constructor / Destructor
@@ -229,8 +231,7 @@ void SendspinClientConnection::handle_connected() {
 void SendspinClientConnection::handle_disconnected() {
     SS_LOGD(TAG, "WebSocket disconnected from %s", this->url_.c_str());
     this->connected_ = false;
-    this->chunk_dest_ = nullptr;
-    this->abandon_inbound_message();
+    this->abandon_frame();
     // The protocol task reports the loss once the messages before it are processed.
     this->notify_transport_closed();
 }
@@ -242,8 +243,7 @@ void SendspinClientConnection::handle_data(const esp_websocket_event_data_t* dat
     // manager drops the connection off this task; drop them here, completing a ring item a
     // message was being received into.
     if (!this->connected_) {
-        this->chunk_dest_ = nullptr;
-        this->abandon_inbound_message();
+        this->abandon_frame();
         return;
     }
 
@@ -258,19 +258,34 @@ void SendspinClientConnection::handle_data(const esp_websocket_event_data_t* dat
         return;
     }
     const bool is_text = data->op_code == WS_OP_TEXT;
+
+    // esp_websocket_client delivers one frame's payload across as many events as its buffer
+    // needs, each reporting the chunk's offset in the frame and the frame's length. Neither is
+    // trusted: a transport that abandons a frame part-way leaves the client's offset behind, and
+    // the next frame's chunks then report it against their own length. Each chunk is checked
+    // against the frame its destination was sized for before anything is written, and one that
+    // does not fit closes the connection.
+    if (data->payload_offset < 0 || data->data_len < 0 || data->payload_len < 0) {
+        this->refuse_chunk(data);
+        return;
+    }
     const auto offset = static_cast<size_t>(data->payload_offset);
     const auto chunk_len = static_cast<size_t>(data->data_len);
     const auto frame_len = static_cast<size_t>(data->payload_len);
-    // esp_websocket_client delivers one frame's payload across as many events as its buffer
-    // needs; the frame is done once its last chunk is in.
-    const bool frame_done = offset + chunk_len >= frame_len;
+    const auto header = static_cast<uint8_t>(data->op_code | (data->fin ? WS_FIN_BIT : 0U));
+    const WsFrameChunks::Chunk chunk =
+        this->frame_chunks_.accept(header, frame_len, offset, chunk_len);
+    if (!chunk.valid) {
+        this->refuse_chunk(data);
+        return;
+    }
 
     if (!continuation && data->fin) {
         // A single-frame message, the only kind a conforming peer sends: its chunks are copied
         // from the client's buffer straight into the message's destination, a ring item once the
         // connection is admitted. The destination is chosen on the first chunk, from the frame's
-        // full length.
-        if (offset == 0) {
+        // full length, which frame_chunks_ holds every later chunk to.
+        if (chunk.first) {
             // While a burst keeps the socket readable, frame after frame, this task never blocks.
             // Its pause also holds back the server's sends, and with them lwIP's and the Wi-Fi
             // driver's work.
@@ -284,13 +299,15 @@ void SendspinClientConnection::handle_data(const esp_websocket_event_data_t* dat
             this->receive_pacer_.start_unit(platform_time_us());
             this->chunk_dest_ = target.route == InboundRoute::RECEIVE ? target.data : nullptr;
         }
+        // A dropped message's chunks still pass through frame_chunks_, which must see each one
+        // to find where the frame ends
         if (this->chunk_dest_ == nullptr) {
             return;
         }
         if (chunk_len > 0) {
             std::memcpy(this->chunk_dest_ + offset, data->data_ptr, chunk_len);
         }
-        if (frame_done) {
+        if (chunk.last) {
             this->chunk_dest_ = nullptr;
             this->end_inbound_message(true, receive_time);
             this->last_frame_end_us_ = platform_time_us();
@@ -299,9 +316,11 @@ void SendspinClientConnection::handle_data(const esp_websocket_event_data_t* dat
         return;
     }
 
-    // A chunk of a multi-frame message (the rare path; see begin_inbound_fragment()).
-    const bool first = !continuation && offset == 0;
-    const bool last = data->fin && frame_done;
+    // A chunk of a multi-frame message (the rare path; see begin_inbound_fragment()). Each frame's
+    // chunks are checked like a single frame's; the fallback buffer is sized from the chunk's own
+    // length, the only one this path writes by.
+    const bool first = !continuation && chunk.first;
+    const bool last = data->fin && chunk.last;
     const InboundTarget target = this->begin_inbound_fragment(chunk_len, first, is_text);
     if (target.route == InboundRoute::RECEIVE) {
         if (chunk_len > 0) {
@@ -311,6 +330,32 @@ void SendspinClientConnection::handle_data(const esp_websocket_event_data_t* dat
     } else if (target.route == InboundRoute::DROP) {
         this->end_inbound_fragment(0, last, receive_time);
     }
+}
+
+void SendspinClientConnection::refuse_chunk(const esp_websocket_event_data_t* data) {
+    if (this->frame_chunks_.in_frame()) {
+        SS_LOGE(TAG,
+                "WebSocket chunk does not fit its frame (opcode 0x%x, frame %d bytes, offset %d, "
+                "%d bytes; expected offset %zu of a %zu-byte frame); closing",
+                static_cast<unsigned>(data->op_code), data->payload_len, data->payload_offset,
+                data->data_len, this->frame_chunks_.next_offset(), this->frame_chunks_.frame_len());
+    } else {
+        SS_LOGE(TAG,
+                "WebSocket chunk does not start a frame (opcode 0x%x, frame %d bytes, offset %d, "
+                "%d bytes); closing",
+                static_cast<unsigned>(data->op_code), data->payload_len, data->payload_offset,
+                data->data_len);
+    }
+    this->abandon_frame();
+    // Closing stops this handler from taking further chunks (connected_ is cleared), so this logs
+    // once per connection.
+    this->fail_inbound();
+}
+
+void SendspinClientConnection::abandon_frame() {
+    this->chunk_dest_ = nullptr;
+    this->frame_chunks_.reset();
+    this->abandon_inbound_message();
 }
 
 void SendspinClientConnection::handle_error() {
@@ -324,8 +369,7 @@ void SendspinClientConnection::handle_finished() {
     // posts DISCONNECTED), and a released connection's reap waits for the close it reports. A
     // repeat after DISCONNECTED is harmless.
     this->connected_ = false;
-    this->chunk_dest_ = nullptr;
-    this->abandon_inbound_message();
+    this->abandon_frame();
     this->notify_transport_closed();
 }
 
