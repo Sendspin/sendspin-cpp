@@ -42,8 +42,11 @@ enum class SendspinGoodbyeReason : uint8_t {
 /// @brief Server identity fields received in server/hello messages, returned by
 /// SendspinClient::server_information(), whose views' lifetime it documents
 struct ServerInformation {
+    /// 43 base64url characters
     std::string_view server_id{};
-    /// At most 64 bytes in UTF-8
+    /// At most 64 bytes in UTF-8: the server's own, untrusted text, which may hold control
+    /// characters and embedded NULs, so escape it before logging or displaying it
+    /// (docs/integration-guide.md "Text from the server is untrusted")
     std::string_view name{};
 };
 
@@ -64,7 +67,9 @@ struct GroupState {
     std::optional<SendspinPlaybackState> playback_state{};
     /// 43 base64url characters
     std::optional<std::string_view> group_id{};
-    /// At most 64 bytes in UTF-8, or empty when cleared
+    /// At most 64 bytes in UTF-8, or empty when cleared: the server's own, untrusted text, which
+    /// may hold control characters and embedded NULs, so escape it before logging or displaying it
+    /// (docs/integration-guide.md "Text from the server is untrusted")
     std::optional<std::string_view> group_name{};
 };
 

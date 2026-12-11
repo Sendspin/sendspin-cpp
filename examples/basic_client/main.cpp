@@ -42,6 +42,7 @@
 #include "sendspin/player_role.h"
 #include "sendspin/types.h"
 #include "file_persistence_provider.h"
+#include "terminal_text.h"
 // The audio sink exists to feed the player, so it follows the player's compile gate as well as
 // PortAudio's availability.
 #if defined(SENDSPIN_HAS_PORTAUDIO) && defined(SENDSPIN_ENABLE_PLAYER)
@@ -417,11 +418,13 @@ int main(int argc, char* argv[]) {
         const SendspinClient& client;
 
         void on_track_metadata(const TrackMetadata& md) override {
-            // Nothing a server drives is shown during the pairing out-channel hold.
+            // Nothing a server drives is shown during the pairing out-channel hold. The text is the
+            // server's, so it is escaped before it reaches the terminal (terminal_text.h).
             if (md.title.has_value() && !this->client.is_output_held()) {
-                const std::string_view artist = md.artist.value_or("Unknown");
-                fprintf(stderr, ">>> Metadata: %.*s - %.*s\n", static_cast<int>(artist.size()),
-                        artist.data(), static_cast<int>(md.title->size()), md.title->data());
+                const std::string artist =
+                    sendspin_examples::escape_for_terminal(md.artist.value_or("Unknown"));
+                const std::string title = sendspin_examples::escape_for_terminal(*md.title);
+                fprintf(stderr, ">>> Metadata: %s - %s\n", artist.c_str(), title.c_str());
             }
         }
     };
@@ -434,22 +437,24 @@ int main(int argc, char* argv[]) {
             }
         }
 
+        // Every server string is escaped before it reaches the terminal (terminal_text.h).
         void on_pairing_attempt(std::string_view server_id) override {
-            fprintf(stderr, ">>> Pairing started with server: %.*s\n",
-                    static_cast<int>(server_id.size()), server_id.data());
+            fprintf(stderr, ">>> Pairing started with server: %s\n",
+                    sendspin_examples::escape_for_terminal(server_id).c_str());
         }
 
         void on_paired(std::string_view server_id) override {
-            fprintf(stderr, ">>> Pairing succeeded with server: %.*s\n",
-                    static_cast<int>(server_id.size()), server_id.data());
+            fprintf(stderr, ">>> Pairing succeeded with server: %s\n",
+                    sendspin_examples::escape_for_terminal(server_id).c_str());
             fprintf(stderr, "    Long-term record stored. Future connections from this server\n");
             fprintf(stderr, "    will be paired sessions.\n");
         }
 
         void on_pairing_aborted(std::string_view server_id,
                                 SendspinPairAbortReason reason) override {
-            fprintf(stderr, ">>> Pairing failed with server: %.*s (reason %d)\n",
-                    static_cast<int>(server_id.size()), server_id.data(), static_cast<int>(reason));
+            fprintf(stderr, ">>> Pairing failed with server: %s (reason %d)\n",
+                    sendspin_examples::escape_for_terminal(server_id).c_str(),
+                    static_cast<int>(reason));
         }
 
         void on_pairing_code(std::string_view code, SendspinPairingCodeFormat format) override {

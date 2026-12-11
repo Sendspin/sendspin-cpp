@@ -45,6 +45,11 @@ struct MetadataProgressObject {
 /// Each text field views at most 255 bytes of UTF-8 (artwork_url 2048), and has no value when its
 /// MetadataRoleConfig flag is false. The views are valid for
 /// the duration of the callback; copy what is needed past it.
+///
+/// Every text field is the server's own, untrusted text: it may hold control characters (ESC, CR,
+/// LF, the C1 controls) and embedded NULs. Escape it before logging or displaying it, print it by
+/// its size rather than as a C string, and check artwork_url's scheme and host before fetching it
+/// (docs/integration-guide.md "Text from the server is untrusted").
 struct TrackMetadata {
     int64_t timestamp{};
     std::optional<std::string_view> title{};

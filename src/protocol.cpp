@@ -167,6 +167,14 @@ static bool read_friendly_name(JsonVariantConst var, const char* field, ServerNa
     return true;
 }
 
+// Shared by every read_enum_field() instantiation, so the escape is compiled once rather than once
+// per enum type.
+static void log_unknown_enum_value(const char* name, std::string_view text) {
+    log_peer_text(text, [name](int size, const char* data) {
+        SS_LOGW(TAG, "Ignoring field '%s': unknown value '%.*s'", name, size, data);
+    });
+}
+
 /// @brief Reads an enum field parsed from a wire string via `from_string`. Absent or null returns
 /// nullopt silently; a present non-string, or a string that `from_string` does not recognize, is
 /// logged and returns nullopt. The caller picks the policy: an optional field leaves its current
@@ -185,9 +193,7 @@ static std::optional<E> read_enum_field(JsonVariantConst var, const char* name,
     const auto text = var.as<std::string_view>();
     std::optional<E> value = from_string(text);
     if (!value) {
-        const std::string_view logged = peer_text_for_log(text);
-        SS_LOGW(TAG, "Ignoring field '%s': unknown value '%.*s'", name,
-                static_cast<int>(logged.size()), logged.data());
+        log_unknown_enum_value(name, text);
     }
     return value;
 }
@@ -1488,9 +1494,9 @@ bool process_pair_abort_message(JsonObject root, PairAbortMessage* abort_msg) {
     const auto reason_str = root["payload"]["reason"].as<std::string_view>();
     auto reason = pair_abort_reason_from_string(reason_str);
     if (!reason.has_value()) {
-        const std::string_view logged = peer_text_for_log(reason_str);
-        SS_LOGW(TAG, "pair/abort: unrecognized reason '%.*s'", static_cast<int>(logged.size()),
-                logged.data());
+        log_peer_text(reason_str, [](int size, const char* data) {
+            SS_LOGW(TAG, "pair/abort: unrecognized reason '%.*s'", size, data);
+        });
         return false;
     }
 

@@ -14,6 +14,7 @@
 
 #include "client_connection.h"
 
+#include "inline_text.h"
 #include "platform/logging.h"
 #include "platform/time.h"
 #include "platform/types.h"
@@ -30,6 +31,12 @@
 namespace sendspin {
 
 static const char* const TAG = "sendspin.client_connection";
+
+// Most bytes of an IXWebSocket error reason a log line prints. A reason can quote the URL and the
+// server's HTTP status line or a header value, none of which IXWebSocket bounds, so a longer one
+// is cut and its start kept. The escaped copy, four times this, sits on IXWebSocket's own thread,
+// which is host-only.
+static constexpr size_t IX_ERROR_REASON_LOG_BYTES = 256;
 
 // ============================================================================
 // Constructor / Destructor
@@ -186,14 +193,20 @@ void SendspinClientConnection::setup_callbacks() {
                 break;
             }
 
-            case ix::WebSocketMessageType::Error:
-                SS_LOGE(TAG, "WebSocket error on connection to %s: %s", this->url_.c_str(),
-                        msg->errorInfo.reason.c_str());
+            case ix::WebSocketMessageType::Error: {
+                // IXWebSocket's reason can quote the server's HTTP status line, so it is the
+                // peer's text.
+                const char* const url = this->url_.c_str();
+                log_peer_text<IX_ERROR_REASON_LOG_BYTES>(
+                    msg->errorInfo.reason, [url](int size, const char* data) {
+                        SS_LOGE(TAG, "WebSocket error on connection to %s: %.*s", url, size, data);
+                    });
                 // With automatic reconnection off, IXWebSocket reports a failed connect or
                 // upgrade as an Error and its thread then exits without a Close event, so this
                 // is the close of a connection that never opened.
                 this->notify_transport_closed();
                 break;
+            }
 
             default:
                 break;

@@ -22,6 +22,7 @@
 #include "crypto/pairing_token.h"
 #include "inbound_ring.h"
 #include "inbox.h"
+#include "inline_text.h"
 #include "pairing_offers.h"
 #include "platform/base64.h"
 #include "platform/crypto.h"
@@ -1198,15 +1199,19 @@ void SendspinClient::drain_inbox() {
         if (es.group_slot.take(payload)) {
             apply_group_update_deltas(&es.group_state, payload);
 
-            // Both texts are bounded at parse (IdText, ServerName), so they print whole.
+            // Both texts are bounded at parse (IdText, ServerName), so they print whole. The id is
+            // base64url (process_group_update_message() checks it); the name is the server's own
+            // text.
             const GroupState group = this->group_state();
             const std::string_view id = group.group_id.value_or("");
-            const std::string_view name = group.group_name.value_or("");
-            SS_LOGD(TAG, "Group update - state: %s, id: %.*s, name: %.*s",
-                    group.playback_state.has_value() ? to_cstr(group.playback_state.value())
-                                                     : "unchanged",
-                    static_cast<int>(id.size()), id.data(), static_cast<int>(name.size()),
-                    name.data());
+            const char* const state = group.playback_state.has_value()
+                                          ? to_cstr(group.playback_state.value())
+                                          : "unchanged";
+            log_peer_text<ServerName::capacity()>(
+                group.group_name.value_or(""), [state, id](int size, const char* data) {
+                    SS_LOGD(TAG, "Group update - state: %s, id: %.*s, name: %.*s", state,
+                            static_cast<int>(id.size()), id.data(), size, data);
+                });
 
             if (this->listener_) {
                 this->listener_->on_group_state(group_state_of(payload));

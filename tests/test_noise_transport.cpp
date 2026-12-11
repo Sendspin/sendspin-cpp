@@ -509,9 +509,11 @@ TEST(NoiseHandshakeDriver, ServerErrorWhileAwaitingServerInitAborts) {
 }
 
 // The handshake's frames are unauthenticated, so the text it logs from them, an unexpected type
-// or a server/error reason, is cut to PEER_TEXT_LOG_BYTES.
-TEST(NoiseHandshakeDriver, UnexpectedPeerTextIsLoggedOnlyUpToTheBound) {
-    const std::string text(4 * PEER_TEXT_LOG_BYTES, 'x');
+// or a server/error reason, is cut to PEER_TEXT_LOG_BYTES and escaped. The text opens with an ESC,
+// which counts as one of those bytes and prints as \x1b.
+TEST(NoiseHandshakeDriver, UnexpectedPeerTextIsLoggedEscapedAndOnlyUpToTheBound) {
+    const std::string tail(4 * PEER_TEXT_LOG_BYTES, 'x');
+    const std::string text = "\\u001b" + tail;  // as the JSON spells it
     struct Row {
         const char* name;
         std::string frame;
@@ -534,10 +536,33 @@ TEST(NoiseHandshakeDriver, UnexpectedPeerTextIsLoggedOnlyUpToTheBound) {
         EXPECT_EQ(nh.on_text_frame(row.frame, [](const JsonDocument&) { return true; }, completed),
                   HandshakeFrameResult::ABORT);
         const std::string log = capture.release();
-        EXPECT_NE(log.find(text.substr(0, PEER_TEXT_LOG_BYTES)), std::string::npos)
+        EXPECT_NE(log.find("\\x1b" + tail.substr(0, PEER_TEXT_LOG_BYTES - 1)), std::string::npos)
             << "Control: the text is logged at all: " << log;
-        EXPECT_EQ(log.find(text.substr(0, PEER_TEXT_LOG_BYTES + 1)), std::string::npos) << log;
+        EXPECT_EQ(log.find("\\x1b" + tail.substr(0, PEER_TEXT_LOG_BYTES)), std::string::npos)
+            << log;
+        EXPECT_EQ(log.find('\x1B'), std::string::npos) << log;
     }
+}
+
+// A server/error reason arrives before any authentication, so the log line that prints it escapes
+// every control byte in it: here a newline, then an SGR sequence opening a second line.
+TEST(NoiseHandshakeDriver, AServerErrorReasonIsLoggedEscaped) {
+    Identity client_id = Identity::generate().value();
+    RecordStore rs(nullptr);
+    TestArena arena;
+    NoiseHandshake nh(client_id, rs, NOISE_SUITE_CHACHAPOLY, arena);
+    std::optional<NoiseHandshakeResult> completed;
+    nh.build_client_init();
+
+    StderrCapture capture;
+    EXPECT_EQ(nh.on_text_frame(
+                      R"({"type":"server/error","payload":{"reason":"\n\u001b[1;31m[ERROR LINE]"}})",
+                      [](const JsonDocument&) { return true; }, completed),
+              HandshakeFrameResult::ABORT);
+    const std::string log = capture.release();
+    EXPECT_NE(log.find("\\x0a\\x1b[1;31m[ERROR LINE]"), std::string::npos)
+        << "Control: the reason is logged at all: " << log;
+    EXPECT_EQ(log.find('\x1B'), std::string::npos) << log;
 }
 
 // A noise/handshake data field longer than any message 1 the client could read is refused before
