@@ -109,7 +109,8 @@ inline std::array<uint8_t, 32> fp_to_le(const Fp& a) {
 // - value_barrier() keeps the optimizer from turning sums, masks and multipliers back into
 //   comparisons, branches or shift-and-add sequences.
 // No `unsigned __int128`, which 32-bit targets lack: one code path on every platform, so the host
-// tests validate what runs on the device.
+// tests validate what runs on the device. tests/constant_time/check_branches.py checks the
+// generated code in CI.
 // ============================================================================
 
 /// @brief The low 32 bits of `x`.

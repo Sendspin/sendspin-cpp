@@ -121,6 +121,13 @@ jobs:
       - name: Run tests
         run: ctest --test-dir build-tests --output-on-failure
 
+      - name: Check the field arithmetic for conditional branches
+        run: |
+          for cxx in g++ clang++; do
+            python3 tests/constant_time/check_branches.py --target host --cxx "$cxx" \
+              --noise-include build-tests/_deps/noise_c-src/include
+          done
+
   test-no-opus:
     name: Build and test without Opus
     runs-on: ubuntu-26.04
@@ -250,6 +257,16 @@ jobs:
         run: |
           . "$IDF_PATH/export.sh" > /dev/null
           python check_build.py --flac ${{ matrix.config.flac }} --opus ${{ matrix.config.opus }}
+
+      # Once per ESP-IDF version, for its own GCC: the configuration does not reach this code
+      - name: Check the field arithmetic for conditional branches
+        if: matrix.config.name == 'default'
+        run: |
+          . "$IDF_PATH/export.sh" > /dev/null
+          for target in esp32 esp32s3 riscv; do
+            python ../constant_time/check_branches.py --target "$target" \
+              --noise-include managed_components/esphome__noise-c/include
+          done
 
   ci:
     name: CI

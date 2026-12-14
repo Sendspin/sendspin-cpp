@@ -60,6 +60,7 @@ examples/tui_client/        - Terminal UI host example with PortAudio audio outp
 examples/source_client/     - Host example streaming the default PortAudio input (source role)
 tests/                      - Host unit tests (GoogleTest)
 tests/esp_idf/              - Build-only ESP-IDF project checking the component's codec dependencies
+tests/constant_time/        - Script checking the field arithmetic compiles to no conditional branch
 tools/stack_usage/          - Script and indirect-call tables that derive the ESP task stack defaults from -fcallgraph-info
 docs/                       - integration-guide.md (consumer guide), internals.md (how the parts fit together: threads, cross-thread channels, tick order, memory, cross-file invariants), playback-sync.md (clock sync and audio alignment), conventions.md (normative design standards)
 .claude/skills/             - Review checklists applying the standards to a diff (docs-sync, embedded-review, house-patterns, test-standards)
