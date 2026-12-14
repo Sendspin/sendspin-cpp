@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Force-included ahead of each file check_branches.py compiles. fp_pow branches on its public
-// exponent, so it and fp_mul, its only callee, stay out of line: fp_pow's own code is then only
-// the exponent walk, and fp_mul is held to the no-branch rule like the rest.
+// Force-included ahead of each file check_branches.py compiles. fp_pow is inlined, so the constant
+// exponents of fp_inv and fp_legendre_pow fold its exponent walk away and any branch left depends
+// on the data; fp_mul, which it calls up to 512 times, stays out of line and is checked on its own.
 
 #pragma once
 
 namespace sendspin::field25519 {
 struct Fp;
 __attribute__((noinline)) Fp fp_mul(const Fp& a, const Fp& b);
-__attribute__((noinline)) Fp fp_pow(const Fp& base, const Fp& exp);
+__attribute__((always_inline)) inline Fp fp_pow(const Fp& base, const Fp& exp);
 }  // namespace sendspin::field25519

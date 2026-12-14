@@ -56,7 +56,8 @@ Fp ct_fp_scale(const Fp& a, uint64_t s) {
     return fp_scale(a, s);
 }
 
-// A variable exponent keeps fp_pow() itself emitted, not only clones for the constant ones
+// The check's control: with a variable exponent, fp_pow branches on each exponent bit and calls
+// fp_mul, so a disassembly or relocation the script stops reading fails rather than passes
 Fp ct_fp_pow(const Fp& base, const Fp& exp) {
     return fp_pow(base, exp);
 }

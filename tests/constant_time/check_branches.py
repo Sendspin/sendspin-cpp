@@ -15,15 +15,16 @@
 """Checks that the GF(2^255-19) arithmetic compiles to code with no conditional branches.
 
 Compiles field_ops.cpp and src/crypto/cpace.cpp against a copy of src/crypto/field25519.h with
-every loop fully unrolled, so any conditional branch left depends on the data, then disassembles
-each function:
-- every function of field_ops.cpp, and cpace_elligator2() and the field functions of cpace.cpp,
-  has no conditional branch and no call out of the object file (a libgcc helper, say) but
-  memcpy, memset and memmove;
-- fp_pow() branches on its public exponent by design, so it may have up to one conditional
-  branch per exponent bit; out_of_line.h keeps fp_mul(), its only callee, out of it. It must have
-  at least one, which shows the disassembly was read; a clone of it, made for a constant
-  exponent, has none.
+every loop fully unrolled, and with fp_pow inlined so the constant exponents of fp_inv and
+fp_legendre_pow fold its exponent walk away (out_of_line.h), so any conditional branch left
+depends on the data. Then, per function, from the disassembly:
+- every function of field_ops.cpp, cpace_elligator2() and every field function of cpace.cpp has
+  no conditional branch or indirect jump, and no call out of the object file (a libgcc helper,
+  say) but memcpy, memset and memmove;
+- ct_fp_pow(), the control, which runs fp_pow with a variable exponent, has a branch and a
+  relocation to fp_mul, so a disassembly or relocation the parser stops reading fails;
+- cpace_elligator2() and ct_fp_pow() are present.
+-Og ignores the unroll pragma, so only -O2 and -Os are checked.
 
 `python check_branches.py --target esp32|esp32s3|riscv|host --noise-include DIR`; `--cxx` names
 the host compiler. Exits nonzero on a violation.
@@ -47,7 +48,6 @@ TARGETS = {
     "riscv": ("riscv32-esp-elf-", ["-march=rv32imc_zicsr_zifencei", "-mabi=ilp32"]),
     "host": ("", []),
 }
-# -Og ignores the unroll pragma, leaving each loop's counter branch in place
 OPT_LEVELS = ("-O2", "-Os")
 
 # Conditional branches and hardware loops, by objdump mnemonic (Xtensa narrow forms end in .n)
@@ -60,15 +60,16 @@ BRANCH = {
     "x86": re.compile(r"^(j(?!mp)[a-z]+|loop[a-z]*)$"),
     "arm64": re.compile(r"^(bc?\.[a-z]+|cb[a-z]+|tbn?z)$"),
 }
+# Indirect jumps other than returns: a jump table is a branch on its index
+INDIRECT = {"xtensa": {"jx"}, "riscv": {"jr", "c.jr"}, "arm64": {"br", "braa", "brab"}}
 # x86 prefixes objdump prints ahead of the mnemonic
 X86_PREFIXES = {"bnd", "notrack", "cs", "ds", "es", "ss", "rep", "repz", "repnz"}
 
 # Their branches follow addresses and the size, fixed here, never the bytes copied
 COPIES = {"memcpy", "memset", "memmove"}
-EXPONENT_BITS = 256
-FP_POW = ("sendspin::field25519::fp_pow(sendspin::field25519::Fp const&,"
-          " sendspin::field25519::Fp const&)")
-CPACE_CHECKED = ("sendspin::cpace_elligator2(", "sendspin::field25519::")
+CONTROL = "ct_fp_pow("
+ELLIGATOR = "sendspin::cpace_elligator2("
+CPACE_CHECKED = (ELLIGATOR, "sendspin::field25519::")
 
 
 def run(cmd: list[str]) -> str:
@@ -94,8 +95,8 @@ def architecture(objdump_out: str) -> str:
 
 
 def functions(obj: Path, objdump: str, nm: str) -> tuple[str, dict]:
-    """Returns the object's architecture and, per function, its conditional branches and the
-    symbols it references that are not defined in the object (calls out)."""
+    """Returns the object's architecture and, per function, its conditional branches and indirect
+    jumps, the symbols its relocations name, and those of them not defined in the object."""
     defined = set()  # mangled and demangled: Mach-O relocations name the mangled symbol
     for demangle in ([], ["-C"]):
         for line in run([nm, *demangle, "--defined-only", str(obj)]).splitlines():
@@ -111,16 +112,21 @@ def functions(obj: Path, objdump: str, nm: str) -> tuple[str, dict]:
         header = re.match(r"^[0-9a-f]+ <(.*)>:$", line)
         if header:
             name = header.group(1)
+            if name.startswith(".L"):
+                continue  # a local label (RISC-V keeps them for relaxation) inside the function
             current = None if name.startswith((".", "ltmp")) else funcs.setdefault(
-                name, {"branches": [], "external": set()})
+                name, {"branches": [], "refs": set(), "external": set()})
             continue
         if current is None:
             continue
         reloc = re.match(r"^\s*[0-9a-f]+:\s+(R_\w+|\w+_RELOC_\w+)\s+(.+?)([+-]0x[0-9a-f]+)?$", line)
         if reloc:
             symbol = reloc.group(2).strip()
-            if (symbol not in defined and symbol.removeprefix("_") not in COPIES and not symbol.startswith(".")
-                    and symbol not in COPIES | {"_GLOBAL_OFFSET_TABLE_", "*ABS*"}):
+            current["refs"].add(symbol)
+            # Mach-O symbols carry a leading underscore
+            if (symbol not in defined and not symbol.startswith(".")
+                    and symbol.removeprefix("_") not in COPIES
+                    and symbol not in ("_GLOBAL_OFFSET_TABLE_", "*ABS*")):
                 current["external"].add(symbol)
             continue
         insn = re.match(r"^\s*[0-9a-f]+:\s+(\S+)\s*(.*)$", line)
@@ -130,9 +136,14 @@ def functions(obj: Path, objdump: str, nm: str) -> tuple[str, dict]:
         while arch == "x86" and mnemonic in X86_PREFIXES and rest:
             mnemonic, _, rest = rest.partition(" ")
             rest = rest.strip()
-        operands = [o.strip() for o in rest.split(",")]
-        # An indirect x86 jump (a jump table) is a branch on its operand too
-        indirect = arch == "x86" and mnemonic.startswith("jmp") and rest.startswith("*")
+        # objdump appends a "# target" or "; target" comment to some operands
+        operands = [o.strip() for o in re.split(r"\s[#;]", rest)[0].split(",")]
+        indirect = (mnemonic.startswith("jmp") and rest.startswith("*") if arch == "x86"
+                    else mnemonic in INDIRECT.get(arch, ()))
+        # A RISC-V tail call is auipc then jr through the same register, to a relocated symbol
+        if (indirect and arch == "riscv" and previous[0] == "auipc"
+                and previous[1][0] == operands[0]):
+            indirect = False
         # An Xtensa hardware loop whose count was just set from an immediate runs a fixed count
         fixed_loop = (mnemonic == "loop" and previous[0] in ("movi", "movi.n")
                       and previous[1][0] == operands[0])
@@ -178,18 +189,22 @@ def main() -> int:
                 arch, funcs = functions(obj, objdump, nm)
                 checked = funcs if source.name == "field_ops.cpp" else {
                     name: f for name, f in funcs.items() if name.startswith(CPACE_CHECKED)}
-                if not checked:
-                    failures.append(f"{opt} {source.name}: no function to check")
-                if source.name == "field_ops.cpp" and FP_POW not in checked:
-                    failures.append(f"{arch} {opt} {FP_POW} not emitted")
+                required = CONTROL if source.name == "field_ops.cpp" else ELLIGATOR
+                if not any(name.startswith(required) for name in checked):
+                    failures.append(f"{arch} {opt} {required}...) not emitted")
                 for name, f in sorted(checked.items()):
-                    floor, limit = (1, EXPONENT_BITS) if name == FP_POW else (0, 0)
                     count = len(f["branches"])
-                    ok = floor <= count <= limit and not f["external"]
-                    print(f"{arch} {opt} {'ok  ' if ok else 'FAIL'} {count:4} branches"
-                          f" ({floor}-{limit}) {name}"
+                    if name.startswith(CONTROL):
+                        ok = count > 0 and any("fp_mul" in ref for ref in f["refs"])
+                        rule = "control: >0, calls fp_mul"
+                    else:
+                        ok = count == 0
+                        rule = "0"
+                    ok = ok and not f["external"]
+                    print(f"{arch} {opt} {'ok  ' if ok else 'FAIL'} {count:4} branches ({rule})"
+                          f" {name}"
                           + (f" calls out to {sorted(f['external'])}" if f["external"] else ""))
-                    if args.verbose and not floor <= count <= limit:
+                    if args.verbose and not ok:
                         print("\n".join(f"    {b}" for b in f["branches"]))
                     if not ok:
                         failures.append(f"{arch} {opt} {name}")
