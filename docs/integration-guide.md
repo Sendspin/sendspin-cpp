@@ -259,7 +259,8 @@ U+009B) and embedded NULs. Before you use one:
   (the NUL becomes `\x00`), then print the escaped text with `%.*s` and its size.
 - Check `artwork_url` before fetching it: accept only the schemes you fetch (`http`, `https`) and
   only a host you expect, such as the server's own address. Otherwise a server can point the device
-  at any host it can reach, a router's or another device's admin page among them.
+  at any host it can reach, a router's or another device's admin page among them. Turn redirects
+  off, or check every redirect target the same way.
 
 `ServerInformation::server_id`, `GroupState::group_id` and the `server_id` the pairing callbacks
 pass are not free text: the library takes each only as 43 base64url characters.

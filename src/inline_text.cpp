@@ -49,6 +49,9 @@ size_t escape_text_for_log(std::string_view text, std::span<char> out) {
     static constexpr size_t BYTE_PREFIX_LEN = sizeof(BYTE_PREFIX) - 1;
     static constexpr size_t C1_PREFIX_LEN = sizeof(C1_PREFIX) - 1;
     static constexpr size_t HEX_LEN = 2;
+    // PeerLogText's buffer holds LOG_ESCAPE_MAX_GROWTH bytes for each byte of text
+    static_assert(BYTE_PREFIX_LEN + HEX_LEN <= LOG_ESCAPE_MAX_GROWTH);
+    static_assert(C1_PREFIX_LEN + HEX_LEN <= 2 * LOG_ESCAPE_MAX_GROWTH);  // from 2 bytes
 
     char* const begin = out.data();
     char* const end = begin + out.size();

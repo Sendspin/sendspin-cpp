@@ -95,8 +95,20 @@ TEST(InlineText, IsValidUtf8FollowsRfc3629) {
         {"U+10FFFF", "\xF4\x8F\xBF\xBF", true},
         {"whole 3-byte character", std::string_view(CUT_SHORT, 3), true},
     };
+    // The host examples' escape_for_terminal() decodes with its own copy of these ranges
+    const auto terminal_valid = [](std::string_view text) {
+        while (!text.empty()) {
+            const size_t len = sendspin_examples::terminal_utf8_char_length(text);
+            if (len == 0) {
+                return false;
+            }
+            text.remove_prefix(len);
+        }
+        return true;
+    };
     for (const Case& c : cases) {
         EXPECT_EQ(is_valid_utf8(c.text), c.valid) << c.what;
+        EXPECT_EQ(terminal_valid(c.text), c.valid) << c.what;
     }
 }
 
@@ -164,7 +176,7 @@ TEST(InlineText, EscapeTextForLogNeverSplitsAnEscapeOrACharacter) {
         {"Control: a C1 escape that fits", "a\xC2\x9B", 7, "a\\u009b"},
         {"a 2-byte character one byte short", "ab\xC3\xA9", 3, "ab"},
         {"Control: a 2-byte character that fits", "ab\xC3\xA9", 4, "ab\xC3\xA9"},
-        {"an escape after one that did not fit", "\x1B" "a", 3, ""},
+        {"a character after an escape that did not fit is dropped too", "\x1B" "a", 3, ""},
     };
     for (const Case& c : cases) {
         std::array<char, 16> out{};
