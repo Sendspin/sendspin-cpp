@@ -35,7 +35,8 @@ namespace sendspin {
  * complete with the chunk that reaches its length, which the first one already does for a frame
  * of one chunk or an empty frame.
  *
- * The state is two lengths, (0, 0) between frames, with next_offset_ < frame_len_ inside one.
+ * The state is the frame's header and two lengths, all zero between frames, with
+ * next_offset_ < frame_len_ inside one.
  * Transport thread only.
  */
 class WsFrameChunks {

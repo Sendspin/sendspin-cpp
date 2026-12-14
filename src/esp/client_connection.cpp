@@ -254,7 +254,11 @@ void SendspinClientConnection::handle_data(const esp_websocket_event_data_t* dat
     // Determine frame type: text (0x01), binary (0x02), or continuation (0x00)
     const bool continuation = data->op_code == WS_OP_CONTINUATION;
     if (!continuation && data->op_code != WS_OP_TEXT && data->op_code != WS_OP_BINARY) {
-        // Control frames (ping, pong, close): ignore
+        // Control frames (ping, pong, close): ignored between frames. A frame's payload is
+        // contiguous on the wire, so one inside a data frame means the transport abandoned it.
+        if (this->frame_chunks_.in_frame()) {
+            this->refuse_chunk(data);
+        }
         return;
     }
     const bool is_text = data->op_code == WS_OP_TEXT;

@@ -61,8 +61,8 @@ struct Row {
 
 // Each chunk is valid only where it continues the frame in progress (same header and length,
 // starting where the previous chunk ended, ending within the frame) or, between frames, where it
-// starts one at offset 0. Every refused row's last event would be written past or outside its
-// frame's destination, or into the wrong frame's.
+// starts one at offset 0. Every refused row's last event breaks its frame's continuity (a gap, a
+// step back, a changed header or length, a restart) or would be written outside its destination.
 TEST(WsFrameChunks, AChunkIsValidOnlyWhereItContinuesItsFrame) {
     const Row rows[] = {
         {"Control: a frame in three chunks",
