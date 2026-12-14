@@ -199,9 +199,13 @@ std::optional<Msg1CoreResult> run_msg1_core(HandshakeKind kind, const Identity& 
         return std::nullopt;
     }
 
-    const char* const psk_id_text = psk_id_held ? psk_id.c_str() : "(longer than a psk_id)";
-    SS_LOGD(TAG, "%s: psk_id='%s' psk_category='%s'", log_prefix, psk_id_text,
-            to_cstr(*psk_category));
+    // The psk_id is the server's text, held only when it fits an IdText.
+    const std::string_view psk_id_text = psk_id_held ? psk_id.view() : "(longer than a psk_id)";
+    const char* const category = to_cstr(*psk_category);
+    log_peer_text<IdText::capacity()>(
+        psk_id_text, [log_prefix, category](int size, const char* data) {
+            SS_LOGD(TAG, "%s: psk_id='%.*s' psk_category='%s'", log_prefix, size, data, category);
+        });
 
     std::optional<ResolvedPsk> resolved =
         psk_id_held ? record_store.resolve_by_psk_id(psk_id.view(), psk_category.value())
@@ -224,8 +228,11 @@ std::optional<Msg1CoreResult> run_msg1_core(HandshakeKind kind, const Identity& 
         // authenticated credential-mismatch signal it can offer its operator (pairing.md
         // "Pairing Records": an evicted record needs no wire signal of its own). Failing here
         // instead would leave a client that lost its record reconnect-looping with no way back.
-        SS_LOGW(TAG, "%s: no '%s' PSK for psk_id='%s'; answering with the Sentinel PSK", log_prefix,
-                to_cstr(*psk_category), psk_id_text);
+        log_peer_text<IdText::capacity()>(
+            psk_id_text, [log_prefix, category](int size, const char* data) {
+                SS_LOGW(TAG, "%s: no '%s' PSK for psk_id='%.*s'; answering with the Sentinel PSK",
+                        log_prefix, category, size, data);
+            });
         resolved = record_store.resolve_by_psk_id(SENTINEL_PSK_ID, PskCategory::SENTINEL);
         if (!resolved.has_value()) {
             SS_LOGE(TAG, "%s: the Sentinel PSK did not resolve", log_prefix);
@@ -233,8 +240,11 @@ std::optional<Msg1CoreResult> run_msg1_core(HandshakeKind kind, const Identity& 
         }
     } else {
         // connection.md "Sentinel Fallback" applies to the initial handshake alone.
-        SS_LOGW(TAG, "%s: no '%s' PSK for psk_id='%s', aborting", log_prefix,
-                to_cstr(*psk_category), psk_id_text);
+        log_peer_text<IdText::capacity()>(
+            psk_id_text, [log_prefix, category](int size, const char* data) {
+                SS_LOGW(TAG, "%s: no '%s' PSK for psk_id='%.*s', aborting", log_prefix, category,
+                        size, data);
+            });
         return std::nullopt;
     }
 
@@ -327,12 +337,13 @@ std::string_view NoiseHandshake::build_client_init() {
 void NoiseHandshake::take_server_error(JsonObjectConst root, const char* log_context) {
     // The handshake aborts either way; recognizing the message is what gives the abort the
     // server's own account of the refusal. The frame is unauthenticated, so its text is read in
-    // place and logged only up to PEER_TEXT_LOG_BYTES, never copied.
+    // place and logged escaped and only up to PEER_TEXT_LOG_BYTES; nothing keeps it.
     const std::string_view text = root["payload"]["reason"] | std::string_view("");
     this->server_error_reason_ = server_error_reason_from_string(text);
-    const std::string_view logged = peer_text_for_log(text);
-    SS_LOGE(TAG, "%s: server/error, reason='%.*s'; the server refused the connection", log_context,
-            static_cast<int>(logged.size()), logged.data());
+    log_peer_text(text, [log_context](int size, const char* data) {
+        SS_LOGE(TAG, "%s: server/error, reason='%.*s'; the server refused the connection",
+                log_context, size, data);
+    });
 }
 
 HandshakeFrameResult NoiseHandshake::on_text_frame(
@@ -371,9 +382,9 @@ HandshakeFrameResult NoiseHandshake::on_text_frame(
             return false;
         }
         if (type != expected_type) {
-            const std::string_view logged = peer_text_for_log(type);
-            SS_LOGE(TAG, "%s: unexpected type '%.*s'", log_context, static_cast<int>(logged.size()),
-                    logged.data());
+            log_peer_text(type, [log_context](int size, const char* data) {
+                SS_LOGE(TAG, "%s: unexpected type '%.*s'", log_context, size, data);
+            });
             return false;
         }
         if (awaiting_server_init) {

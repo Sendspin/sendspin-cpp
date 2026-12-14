@@ -38,6 +38,15 @@
 #define SS_ALWAYS_INLINE
 #endif
 
+// Keeps a function out of its callers, so a buffer in its frame never lands in theirs
+#if defined(__GNUC__) || defined(__clang__)
+#define SS_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define SS_NOINLINE __declspec(noinline)
+#else
+#define SS_NOINLINE
+#endif
+
 namespace sendspin {
 
 /// @brief Return `x` unchanged, hiding its value from the optimizer so constant-time arithmetic

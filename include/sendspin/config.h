@@ -137,7 +137,8 @@ struct SendspinTracedMessage {
     /// clock SendspinClient::get_client_time() converts to.
     int64_t stamp_us{0};
     /// Valid only during the call. The pairing secrets (`long_term_psk`, `wrapped_psk`,
-    /// `wrapped_nonce_B`) read "<redacted>".
+    /// `wrapped_nonce_B`) read "<redacted>". An inbound message is untrusted and not
+    /// necessarily UTF-8 (docs/integration-guide.md "Text from the server is untrusted").
     const uint8_t* plaintext{nullptr};
     size_t plaintext_len{0};
     /// Inbound player audio chunk: its bytes of encoded audio; 0 for any other message

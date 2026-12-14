@@ -41,6 +41,7 @@
 #include "sendspin/types.h"
 #include "sendspin/visualizer_role.h"
 #include "file_persistence_provider.h"
+#include "terminal_text.h"
 // The audio sink exists to feed the player, so it follows the player's compile gate as well as
 // PortAudio's availability.
 #if defined(SENDSPIN_HAS_PORTAUDIO) && defined(SENDSPIN_ENABLE_PLAYER)
@@ -299,12 +300,19 @@ private:
 
         ctx->port = ntohs(port);
 
-        // Extract "path" from TXT record
+        // Extract "path" from TXT record; it goes into the HTTP request line, so the default is
+        // kept unless it is '/' followed by visible ASCII.
         uint8_t path_len = 0;
         const void* path_val =
             TXTRecordGetValuePtr(txt_len, txt_record, "path", &path_len);
         if (path_val != nullptr && path_len > 0) {
-            ctx->path = std::string(static_cast<const char*>(path_val), path_len);
+            const std::string_view path(static_cast<const char*>(path_val), path_len);
+            const bool visible = std::all_of(path.begin(), path.end(), [](char c) {
+                return c > ' ' && c < 0x7F;
+            });
+            if (path.front() == '/' && visible) {
+                ctx->path = std::string(path);
+            }
         }
 
         // Done with resolve ref
@@ -327,7 +335,7 @@ private:
 
                 if (addr_str[0] != '\0') {
                     DiscoveredServer server;
-                    server.name = ctx->name;
+                    server.name = sendspin_examples::escape_for_terminal(ctx->name);
                     server.host = addr_str;
                     server.port = ctx->port;
                     server.path = ctx->path;
@@ -746,9 +754,9 @@ int main(int argc, char* argv[]) {
 
         void on_track_metadata(const TrackMetadata& md) override {
             std::lock_guard<std::mutex> lock(state.mutex);
-            state.title = md.title.value_or("");
-            state.artist = md.artist.value_or("");
-            state.album = md.album.value_or("");
+            state.title = sendspin_examples::escape_for_terminal(md.title.value_or(""));
+            state.artist = sendspin_examples::escape_for_terminal(md.artist.value_or(""));
+            state.album = sendspin_examples::escape_for_terminal(md.album.value_or(""));
         }
     };
 #endif
@@ -763,7 +771,7 @@ int main(int argc, char* argv[]) {
                 state.playback_state = *changes.playback_state;
             }
             if (changes.group_name.has_value()) {
-                state.group_name = *changes.group_name;
+                state.group_name = sendspin_examples::escape_for_terminal(*changes.group_name);
             }
         }
 

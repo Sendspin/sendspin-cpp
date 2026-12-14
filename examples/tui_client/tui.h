@@ -53,7 +53,8 @@ struct PendingPlayerCommands {
 };
 
 /// @brief Shared state between SendspinClient callbacks and the TUI render thread.
-/// All fields are protected by the mutex.
+/// All fields are protected by the mutex. Text from a server or the network is held escaped by
+/// escape_for_terminal().
 struct TuiState {
     mutable std::mutex mutex;
 

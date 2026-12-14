@@ -429,6 +429,25 @@ TEST(NoiseHandshakeDriver, UnknownPskIdFallsBackToTheSentinelPsk) {
     EXPECT_EQ(nul_suffixed.result, HandshakeFrameResult::COMPLETE);
     EXPECT_EQ(nul_suffixed.category, PskCategory::SENTINEL);
     EXPECT_FALSE(nul_suffixed.peer_read_msg2);
+
+    // So is an id of control characters, which the psk_id debug line and the fallback warning
+    // both print escaped.
+    StderrCapture capture;
+    platform_set_log_level(SS_LOG_DEBUG);
+    Msg1Outcome controls = run_msg1_with_payload(
+        [](const std::string&) {
+            return R"({"psk_id":"\u001b[2Jid\r\n\u009b","psk_category":"lt"})";
+        },
+        /*store_record=*/false);
+    const std::string log = capture.release();
+    EXPECT_EQ(controls.category, PskCategory::SENTINEL);
+    const std::string escaped = "'\\x1b[2Jid\\x0d\\x0a\\u009b'";
+    const size_t first = log.find(escaped);
+    ASSERT_NE(first, std::string::npos) << log;
+    EXPECT_NE(log.find(escaped, first + 1), std::string::npos)
+        << "both the debug line and the warning print the id: " << log;
+    EXPECT_EQ(log.find('\x1B'), std::string::npos) << log;
+    EXPECT_EQ(log.find("\xC2\x9B"), std::string::npos) << log;
 }
 
 // messaging.md "noise/handshake": the payload declares which category the referenced PSK is used
@@ -509,9 +528,11 @@ TEST(NoiseHandshakeDriver, ServerErrorWhileAwaitingServerInitAborts) {
 }
 
 // The handshake's frames are unauthenticated, so the text it logs from them, an unexpected type
-// or a server/error reason, is cut to PEER_TEXT_LOG_BYTES.
-TEST(NoiseHandshakeDriver, UnexpectedPeerTextIsLoggedOnlyUpToTheBound) {
-    const std::string text(4 * PEER_TEXT_LOG_BYTES, 'x');
+// or a server/error reason, is cut to PEER_TEXT_LOG_BYTES and escaped. The text opens with an ESC,
+// which counts as one of those bytes and prints as \x1b.
+TEST(NoiseHandshakeDriver, UnexpectedPeerTextIsLoggedEscapedAndOnlyUpToTheBound) {
+    const std::string tail(4 * PEER_TEXT_LOG_BYTES, 'x');
+    const std::string text = "\\u001b" + tail;  // as the JSON spells it
     struct Row {
         const char* name;
         std::string frame;
@@ -534,9 +555,11 @@ TEST(NoiseHandshakeDriver, UnexpectedPeerTextIsLoggedOnlyUpToTheBound) {
         EXPECT_EQ(nh.on_text_frame(row.frame, [](const JsonDocument&) { return true; }, completed),
                   HandshakeFrameResult::ABORT);
         const std::string log = capture.release();
-        EXPECT_NE(log.find(text.substr(0, PEER_TEXT_LOG_BYTES)), std::string::npos)
+        EXPECT_NE(log.find("\\x1b" + tail.substr(0, PEER_TEXT_LOG_BYTES - 1)), std::string::npos)
             << "Control: the text is logged at all: " << log;
-        EXPECT_EQ(log.find(text.substr(0, PEER_TEXT_LOG_BYTES + 1)), std::string::npos) << log;
+        EXPECT_EQ(log.find("\\x1b" + tail.substr(0, PEER_TEXT_LOG_BYTES)), std::string::npos)
+            << log;
+        EXPECT_EQ(log.find('\x1B'), std::string::npos) << log;
     }
 }
 

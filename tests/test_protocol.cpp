@@ -2351,9 +2351,11 @@ TEST(Protocol, FormatClientPairRetryWireShape) {
 }
 
 // docs/conventions.md "Embedded resource discipline": a log line prints at most
-// PEER_TEXT_LOG_BYTES of a peer's unrecognized value, however long the value is.
-TEST(Protocol, UnrecognizedPeerTextIsLoggedOnlyUpToTheBound) {
-    const std::string value(4 * PEER_TEXT_LOG_BYTES, 'x');
+// PEER_TEXT_LOG_BYTES of a peer's unrecognized value, however long the value is, escaped. The
+// value opens with an ESC, which counts as one of those bytes and prints as \x1b.
+TEST(Protocol, UnrecognizedPeerTextIsLoggedEscapedAndOnlyUpToTheBound) {
+    const std::string tail(4 * PEER_TEXT_LOG_BYTES, 'x');
+    const std::string value = "\\u001b" + tail;  // as the JSON spells it
     struct Row {
         const char* name;
         std::string json;
@@ -2382,9 +2384,11 @@ TEST(Protocol, UnrecognizedPeerTextIsLoggedOnlyUpToTheBound) {
         StderrCapture capture;
         row.process(root);
         const std::string log = capture.release();
-        EXPECT_NE(log.find(value.substr(0, PEER_TEXT_LOG_BYTES)), std::string::npos)
+        EXPECT_NE(log.find("\\x1b" + tail.substr(0, PEER_TEXT_LOG_BYTES - 1)), std::string::npos)
             << "Control: the value is logged at all: " << log;
-        EXPECT_EQ(log.find(value.substr(0, PEER_TEXT_LOG_BYTES + 1)), std::string::npos) << log;
+        EXPECT_EQ(log.find("\\x1b" + tail.substr(0, PEER_TEXT_LOG_BYTES)), std::string::npos)
+            << log;
+        EXPECT_EQ(log.find('\x1B'), std::string::npos) << log;
     }
 }
 
