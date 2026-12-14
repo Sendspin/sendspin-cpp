@@ -18,9 +18,9 @@ Compiles field_ops.cpp and src/crypto/cpace.cpp against a copy of src/crypto/fie
 every loop fully unrolled, and with fp_pow inlined so the constant exponents of fp_inv and
 fp_legendre_pow fold its exponent walk away (out_of_line.h), so any conditional branch left
 depends on the data. Then, per function, from the disassembly:
-- every function of field_ops.cpp, cpace_elligator2() and every field function of cpace.cpp has
-  no conditional branch or indirect jump, and no call out of the object file (a libgcc helper,
-  say) but memcpy, memset and memmove;
+- every function of field_ops.cpp, and cpace_elligator2() and every function of cpace.cpp it
+  reaches, has no conditional branch, indirect jump or indirect call, and no call out of the
+  object file (a libgcc helper, say) but memcpy, memset and memmove;
 - ct_fp_pow(), the control, which runs fp_pow with a variable exponent, has a branch and a
   relocation to fp_mul, so a disassembly or relocation the parser stops reading fails;
 - cpace_elligator2() and ct_fp_pow() are present.
@@ -60,8 +60,13 @@ BRANCH = {
     "x86": re.compile(r"^(j(?!mp)[a-z]+|loop[a-z]*)$"),
     "arm64": re.compile(r"^(bc?\.[a-z]+|cb[a-z]+|tbn?z)$"),
 }
-# Indirect jumps other than returns: a jump table is a branch on its index
-INDIRECT = {"xtensa": {"jx"}, "riscv": {"jr", "c.jr"}, "arm64": {"br", "braa", "brab"}}
+# Indirect jumps other than returns, and indirect calls: a jump or function table is a branch
+# on its index. x86 marks both with a "*" operand.
+INDIRECT = {
+    "xtensa": {"jx", "callx0", "callx4", "callx8", "callx12"},
+    "riscv": {"jr", "c.jr", "jalr", "c.jalr"},
+    "arm64": {"br", "braa", "brab", "blr", "blraa", "blrab"},
+}
 # x86 prefixes objdump prints ahead of the mnemonic
 X86_PREFIXES = {"bnd", "notrack", "cs", "ds", "es", "ss", "rep", "repz", "repnz"}
 
@@ -69,7 +74,6 @@ X86_PREFIXES = {"bnd", "notrack", "cs", "ds", "es", "ss", "rep", "repz", "repnz"
 COPIES = {"memcpy", "memset", "memmove"}
 CONTROL = "ct_fp_pow("
 ELLIGATOR = "sendspin::cpace_elligator2("
-CPACE_CHECKED = (ELLIGATOR, "sendspin::field25519::")
 
 
 def run(cmd: list[str]) -> str:
@@ -94,15 +98,25 @@ def architecture(objdump_out: str) -> str:
     sys.exit(f"unsupported object format {fmt}")
 
 
-def functions(obj: Path, objdump: str, nm: str) -> tuple[str, dict]:
-    """Returns the object's architecture and, per function, its conditional branches and indirect
-    jumps, the symbols its relocations name, and those of them not defined in the object."""
-    defined = set()  # mangled and demangled: Mach-O relocations name the mangled symbol
-    for demangle in ([], ["-C"]):
-        for line in run([nm, *demangle, "--defined-only", str(obj)]).splitlines():
-            parts = line.split(maxsplit=2)
-            if len(parts) == 3:
-                defined.add(parts[2])
+def symbol_names(obj: Path, nm: str) -> dict[str, str]:
+    """Maps each symbol the object defines, mangled or demangled, to its demangled name: Mach-O
+    relocations name the mangled symbol, ELF ones (through objdump -C) the demangled one."""
+    def listing(*flags: str) -> list[str]:
+        lines = run([nm, "-p", "--defined-only", *flags, str(obj)]).splitlines()
+        return [parts[2] for parts in (line.split(maxsplit=2) for line in lines)
+                if len(parts) == 3]
+
+    mangled, demangled = listing(), listing("-C")
+    if len(mangled) != len(demangled):
+        sys.exit(f"nm listed {obj.name} differently with and without -C")
+    return dict(zip(mangled, demangled)) | {name: name for name in demangled}
+
+
+def functions(obj: Path, objdump: str, nm: str) -> tuple[str, dict, dict]:
+    """Returns the object's architecture, its symbol names (symbol_names()) and, per function,
+    its conditional branches, indirect jumps and calls, the symbols its relocations name, and
+    those of them not defined in the object."""
+    defined = symbol_names(obj, nm)
     dump = run([objdump, "-d", "-r", "-C", "--no-show-raw-insn", str(obj)])
     arch = architecture(dump)
     funcs: dict[str, dict] = {}
@@ -138,9 +152,10 @@ def functions(obj: Path, objdump: str, nm: str) -> tuple[str, dict]:
             rest = rest.strip()
         # objdump appends a "# target" or "; target" comment to some operands
         operands = [o.strip() for o in re.split(r"\s[#;]", rest)[0].split(",")]
-        indirect = (mnemonic.startswith("jmp") and rest.startswith("*") if arch == "x86"
+        indirect = (mnemonic.startswith(("jmp", "call")) and rest.startswith("*") if arch == "x86"
                     else mnemonic in INDIRECT.get(arch, ()))
-        # A RISC-V tail call is auipc then jr through the same register, to a relocated symbol
+        # A RISC-V call or tail call is auipc then jalr or jr through the same register, to a
+        # relocated symbol
         if (indirect and arch == "riscv" and previous[0] == "auipc"
                 and previous[1][0] == operands[0]):
             indirect = False
@@ -150,7 +165,21 @@ def functions(obj: Path, objdump: str, nm: str) -> tuple[str, dict]:
         if (BRANCH[arch].match(mnemonic) and not fixed_loop) or indirect:
             current["branches"].append(line.strip())
         previous = (mnemonic, operands)
-    return arch, funcs
+    return arch, defined, funcs
+
+
+def reachable(funcs: dict, names: dict, root: str) -> dict:
+    """The functions starting with `root` and every function of the object they reach through
+    their relocations."""
+    found = {name for name in funcs if name.startswith(root)}
+    pending = list(found)
+    while pending:
+        for ref in funcs[pending.pop()]["refs"]:
+            callee = names.get(ref) or names.get(ref.removeprefix(".text."))
+            if callee in funcs and callee not in found:
+                found.add(callee)
+                pending.append(callee)
+    return {name: funcs[name] for name in found}
 
 
 def main() -> int:
@@ -178,17 +207,21 @@ def main() -> int:
             for source in sources:
                 obj = work / f"{source.stem}{opt}.o"
                 subprocess.run(
+                    # No -mlongcalls: Xtensa calls stay direct call8, so callx is never legitimate
                     [cxx, "-std=gnu++20", opt, "-DNDEBUG", "-Wno-attributes",
                      # A canary check is a branch, on no value, and a call out
-                     "-fno-stack-protector", *target_flags,
+                     "-fno-stack-protector",
+                     # A call to a file-local function can name its section rather than its
+                     # symbol (GNU as on Xtensa); one section per function names it all the same
+                     "-ffunction-sections", *target_flags,
                      "-include", str(HERE / "out_of_line.h"), "-I", str(work),
                      "-I", str(SRC / "crypto"), "-I", str(SRC), "-I", str(SRC.parent / "include"),
                      "-I", args.noise_include,
                      "-c", str(source), "-o", str(obj)],
                     check=True)
-                arch, funcs = functions(obj, objdump, nm)
-                checked = funcs if source.name == "field_ops.cpp" else {
-                    name: f for name, f in funcs.items() if name.startswith(CPACE_CHECKED)}
+                arch, names, funcs = functions(obj, objdump, nm)
+                checked = (funcs if source.name == "field_ops.cpp"
+                           else reachable(funcs, names, ELLIGATOR))
                 required = CONTROL if source.name == "field_ops.cpp" else ELLIGATOR
                 if not any(name.startswith(required) for name in checked):
                     failures.append(f"{arch} {opt} {required}...) not emitted")
