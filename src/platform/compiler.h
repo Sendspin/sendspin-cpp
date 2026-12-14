@@ -40,12 +40,8 @@
 
 namespace sendspin {
 
-/// @brief Return `x` unchanged, hiding its value from the optimizer.
-///
-/// The compiler can no longer prove anything about the result (that it is 0 or 1, that it is a
-/// constant, that it equals some sum), so it cannot turn constant-time arithmetic on it back into
-/// a comparison, a conditional branch, or a shift-and-add sequence. With GCC and Clang it emits no
-/// instructions.
+/// @brief Return `x` unchanged, hiding its value from the optimizer so constant-time arithmetic
+/// on it is not turned back into a comparison or branch. Emits no instructions with GCC and Clang.
 SS_ALWAYS_INLINE inline uint32_t value_barrier(uint32_t x) {
 #if defined(__GNUC__) || defined(__clang__)
     __asm__("" : "+r"(x));

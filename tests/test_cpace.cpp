@@ -268,12 +268,8 @@ TEST(FieldArithmetic, MulByInverseIsCanonicalOneAcrossManyInputs) {
 
 // --- field25519 constant-time primitives against a reference ---
 //
-// The field arithmetic computes every carry and borrow from the top bits of 32-bit halves and
-// chooses with masks, so that no branch depends on a value (field25519.h "Constant time"). These
-// tests hold it to plain arithmetic: 128-bit integers for the carry primitives, and for the field
-// operations a deliberately naive mod-p reference (compare-and-subtract reduction, double-and-add
-// multiplication) that shares nothing with the production fold, over operands at every carry,
-// borrow and reduction edge.
+// The carry primitives are checked against 128-bit integers, the field operations against a
+// naive mod-p reference that shares nothing with the production fold.
 
 namespace {
 

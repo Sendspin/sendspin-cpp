@@ -100,24 +100,16 @@ inline std::array<uint8_t, 32> fp_to_le(const Fp& a) {
 // the code, so how long it takes must not depend on the values: no branch, early exit or memory
 // index depends on an operand. Only fp_pow's exponent, a public constant, steers control flow.
 //
-// That has to hold in the generated code, not just the source. A 32-bit target with no carry
-// flag (Xtensa, the ESP32's core) lowers both an unsigned comparison (`a < b`) and the carry
-// between the halves of a uint64_t addition into a conditional branch. So:
-// - every addition and subtraction is done on 32-bit halves (adc32/sbb32), with the carry or
-//   borrow computed from the operands' and result's top bits rather than by a comparison;
-// - every product is a 32x32->64 multiply (mul32_wide): a multiply-low and multiply-high pair
-//   (`mull`/`muluh` on Xtensa, `mul`/`mulhu` on RISC-V), never a libgcc call;
-// - a choice between two values is a mask select (ct_mask64), never `if` or `?:`;
-// - value_barrier() hides each sum, mask and multiplier from the optimizer, so it cannot see
-//   that a carry is 0 or 1, rebuild a comparison from a carry formula, or expand a multiply by a
-//   constant into shifts and adds;
-// - the primitives are SS_ALWAYS_INLINE, so even at -Os and -Og they add no call and no stack
-//   frame to the field operations that use them.
-// In the arithmetic the uint64_t limbs are only ever split, joined, shifted by 32, masked and ORed,
-// which a 32-bit target does register by register; the byte conversions and fp_pow's exponent
-// walk shift by public amounts only. No `unsigned __int128` either, which 32-bit targets lack:
-// there is one code path on every platform, so the host tests validate exactly what runs on the
-// device.
+// That has to hold in the generated code. A target with no carry flag (Xtensa) lowers both
+// `a < b` and the carry between a uint64_t's halves into a conditional branch, so:
+// - additions and subtractions run on 32-bit halves (adc32/sbb32), reading the carry or borrow
+//   from the top bits rather than comparing;
+// - products are 32x32->64 multiplies (mul32_wide), never a libgcc call;
+// - a choice between two values is a mask select (ct_mask64);
+// - value_barrier() keeps the optimizer from turning sums, masks and multipliers back into
+//   comparisons, branches or shift-and-add sequences.
+// No `unsigned __int128`, which 32-bit targets lack: one code path on every platform, so the host
+// tests validate what runs on the device.
 // ============================================================================
 
 /// @brief The low 32 bits of `x`.
@@ -250,15 +242,9 @@ inline Fp fp_reduce_full(const Fp& a) {
     return fp_reduce(fp_reduce(a));
 }
 
-/// @brief Fold `carry`, the overflow past 2^256 of a 256-bit value `r` (bounded by 2^26), back
-/// into r, leaving a value below 2^256 that is congruent mod p.
-///
-/// The carry's positional value is 2^256, and 2^256 mod p = 38, so it is added into limb 0 as
-/// carry*38. That addition can itself carry out of limb 0 (a carry with positional value 2^64,
-/// not 2^256), so it is propagated through limbs 1..3, not folded by 38 again. Only a carry that
-/// makes it all the way out of limb 3 a second time has positional value 2^256 and is folded by
-/// 38; when it does, limbs 1..3 just wrapped to zero and limb 0 holds a value below carry*38, so
-/// adding 38 more cannot overflow limb 0. Every limb is visited whatever the carries are.
+/// @brief Fold `carry` (< 2^26), the overflow of `r` past 2^256, back into r as carry*38
+/// (2^256 mod p), propagating through every limb. A second carry out of limb 3 adds one more 38,
+/// which cannot overflow limb 0: limbs 1..3 just wrapped to zero.
 inline void fp_fold_carry(Fp& r, uint64_t carry) {
     // carry < 2^26, so carry*38 < 2^32 and one 32x32 multiply gives all of it.
     const uint64_t addend = mul32_wide(lo32(carry), lo32(FP_2_256_MOD_P));
@@ -317,7 +303,6 @@ inline Fp fp_mul(const Fp& a, const Fp& b) {
         r.limbs[i] = t;
         carry = add64(mhi, c1, c2);  // small (<= ~38)
     }
-    // `carry` is the carry out of limb 3, the true overflow past 2^256 (bounded by ~38).
     fp_fold_carry(r, carry);
 
     // Pass 2: fully reduce (the fold is only bounded by 2^256 = 2p + 38).
@@ -351,8 +336,7 @@ inline Fp fp_sub(const Fp& a, const Fp& b) {
 }
 
 /// @brief Modular exponentiation: base^exp mod p using square-and-multiply.
-/// `exp` must be public: the multiply runs only for its set bits, so the time depends on it (and
-/// never on `base`). Its only callers pass the constants p-2 and (p-1)/2.
+/// `exp` must be public: the time depends on its set bits.
 inline Fp fp_pow(const Fp& base, const Fp& exp) {
     Fp result = {{1, 0, 0, 0}};
     Fp cur = base;
@@ -395,7 +379,6 @@ inline Fp fp_scale(const Fp& a, uint64_t s) {
         r.limbs[i] = adc64(plo, carry, 0, c1);
         carry = add64(phi, c1);  // small: s < 2^26 so phi < 2^26
     }
-    // Same carry fold as fp_mul (the bound here is s < 2^26).
     fp_fold_carry(r, carry);
     return fp_reduce_full(r);
 }

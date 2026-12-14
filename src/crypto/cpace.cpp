@@ -285,8 +285,7 @@ bool CPace::derive(const uint8_t* peer_share, size_t peer_share_len) {
         return false;
     }
 
-    // Reject all-zero result (low-order point check). Every byte is read whatever its value, so
-    // the time does not tell where the secret's first nonzero byte is.
+    // Reject all-zero result (low-order point check), in constant time.
     const std::array<uint8_t, CPACE_SHARE_SIZE> zero{};
     if (constant_time_equal(shared.data(), zero.data(), shared.size())) {
         return false;
