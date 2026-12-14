@@ -302,16 +302,17 @@ private:
 
         // Extract "path" from TXT record. It is whatever the network announced, and it becomes
         // part of the URL the client logs and sends in its HTTP request line, so a path that is
-        // not '/' followed by printable ASCII is ignored and the default path used instead.
+        // not '/' followed by visible ASCII (no space) is ignored and the default path used
+        // instead.
         uint8_t path_len = 0;
         const void* path_val =
             TXTRecordGetValuePtr(txt_len, txt_record, "path", &path_len);
         if (path_val != nullptr && path_len > 0) {
             const std::string_view path(static_cast<const char*>(path_val), path_len);
-            const bool printable = std::all_of(path.begin(), path.end(), [](char c) {
+            const bool visible = std::all_of(path.begin(), path.end(), [](char c) {
                 return c > ' ' && c < 0x7F;
             });
-            if (path.front() == '/' && printable) {
+            if (path.front() == '/' && visible) {
                 ctx->path = std::string(path);
             }
         }

@@ -255,8 +255,9 @@ CR, LF, the C1 controls such as U+009B) and embedded NULs. Before you use one:
   DEL and C1 control with a visible form such as `\x1b`; `examples/common/terminal_text.h` has
   `escape_for_terminal()`, a standalone escaper the host examples use. Escape for whatever else
   shows it too: HTML-escape it for a web page, and drop or replace what a display cannot draw.
-- Treat each view as length-delimited bytes, not a C string. An embedded NUL cuts a `%s` or a
-  `c_str()` short; print a view with `%.*s` and its size.
+- Treat each view as length-delimited bytes, not a C string. An embedded NUL cuts a `c_str()`
+  short, and a `%s` or `%.*s` stops at it whatever its precision: escape the whole view first
+  (the NUL becomes `\x00`), then print the escaped text with `%.*s` and its size.
 - Check `artwork_url` before fetching it: accept only the schemes you fetch (`http`, `https`) and
   only a host you expect, such as the server's own address. Otherwise a server can point the device
   at any host it can reach, a router's or another device's admin page among them.
@@ -265,10 +266,14 @@ CR, LF, the C1 controls such as U+009B) and embedded NULs. Before you use one:
 pass are not free text: the library takes each only as 43 base64url characters.
 
 The library's own log lines print a server's text bounded in length and escaped: a C0 control, DEL
-or a byte outside well-formed UTF-8 as `\xHH`, a C1 control as `\u00HH`. The URL you pass to
-`connect_to()` is yours, not a server's: the library logs it and sends its path in the WebSocket
-upgrade request as given. When you build it from discovery (an mDNS host name or a TXT `path`),
-check each part first: a path should start with `/` and hold only printable ASCII.
+or a byte outside well-formed UTF-8 as `\xHH`, a C1 control as `\u00HH`. Other UTF-8 characters
+are kept as they are, so the escape protects a terminal that decodes UTF-8; one that reads raw
+8-bit controls instead takes the second byte of a character such as `ě` (`C4 9B`) as CSI.
+
+The URL you pass to `connect_to()` is yours, not a server's: the library logs it and sends its
+path in the WebSocket upgrade request as given. When you build it from discovery (an mDNS host
+name or a TXT `path`), check each part first: a path should start with `/` and hold only visible
+ASCII (0x21-0x7E, no space).
 
 The message trace's `plaintext` is the raw text of each message, traced before any check, so not
 necessarily UTF-8: escape it as above before printing it.

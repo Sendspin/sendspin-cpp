@@ -15,9 +15,10 @@
 /// @file test_inline_text.cpp
 /// @brief Tests for utf8_truncate(), is_valid_utf8(), InlineText and the peer-text log escape: cuts
 /// on a character boundary, RFC 3629's byte ranges, refusal of text that does not fit, and no
-/// control byte left for a terminal to act on
+/// control byte left for a terminal to act on, by the library's escape or escape_for_terminal()
 
 #include "inline_text.h"
+#include "terminal_text.h"
 
 #include <gtest/gtest.h>
 
@@ -111,7 +112,8 @@ TEST(InlineText, AssignRefusesTextOverItsCapacity) {
 
 // Every byte a terminal could act on is replaced by a visible escape: a C0 control, DEL and a byte
 // outside well-formed UTF-8 by \xHH, a C1 control by \u00HH. Printable text, multi-byte UTF-8
-// included, is copied as it is. Each control range's edge is a row on both sides.
+// included, is copied as it is. Each control range's edge is a row on both sides. The host
+// examples' escape_for_terminal() follows the same rules, so every row checks it too.
 TEST(InlineText, EscapeTextForLogReplacesControlCharacters) {
     struct Case {
         const char* what;
@@ -128,6 +130,7 @@ TEST(InlineText, EscapeTextForLogReplacesControlCharacters) {
         {"embedded NUL", std::string_view("a\0b", 3), "a\\x00b"},
         {"highest C0 control", "\x1F", "\\x1f"},
         {"Control: space, the first printable byte", " ", " "},
+        {"Control: ~, the last printable byte", "~", "~"},
         {"DEL", "a\x7F", "a\\x7f"},
         {"C1 CSI (U+009B)", "\xC2\x9B" "2J", "\\u009b2J"},
         {"lowest C1 control (U+0080)", "\xC2\x80", "\\u0080"},
@@ -141,6 +144,7 @@ TEST(InlineText, EscapeTextForLogReplacesControlCharacters) {
         std::array<char, 64> out{};
         const size_t size = escape_text_for_log(c.text, out);
         EXPECT_EQ(std::string_view(out.data(), size), c.escaped) << c.what;
+        EXPECT_EQ(sendspin_examples::escape_for_terminal(c.text), c.escaped) << c.what;
     }
 }
 

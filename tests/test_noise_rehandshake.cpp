@@ -28,6 +28,7 @@
 
 #include "crypto/constants.h"
 #include "crypto/keys.h"
+#include "log_capture.h"
 #include "noise_handshake.h"
 #include "noise_session.h"
 #include "noise_test_helpers.h"
@@ -360,7 +361,8 @@ TEST(NoiseRehandshake, RehandshakeRotatesKeys_ChaChaPoly) {
     }
 }
 
-// Negative test: re-handshake msg1 with a psk_id that resolves to no record aborts cleanly.
+// Negative test: re-handshake msg1 with a psk_id that resolves to no record aborts cleanly, and
+// the warning prints the id escaped.
 TEST(NoiseRehandshake, UnknownPskIdAborts) {
     const std::string suite = std::string(NOISE_SUITE_CHACHAPOLY);
     auto init_opt = run_initial_handshake(suite);
@@ -373,26 +375,43 @@ TEST(NoiseRehandshake, UnknownPskIdAborts) {
     // Generate a PSK not in empty_rs.
     std::array<uint8_t, NOISE_PSK_SIZE> unknown_psk{};
     platform_random_bytes(unknown_psk.data(), unknown_psk.size());
-    std::string unknown_psk_id = psk_id_for(unknown_psk);
+    const std::string unknown_psk_id = psk_id_for(unknown_psk);
 
     const std::array<uint8_t, 32>& prior_h = init.responder_h;
 
-    // Build the re-handshake initiator and write msg1.
-    NoiseHandshakeState* init_hs_raw =
-        build_initiator(suite, init.server_id.private_bytes.data(),
-                        init.server_id.public_bytes.data(), init.client_id.public_bytes.data(),
-                        unknown_psk.data(), prior_h.data(), prior_h.size());
-    ASSERT_NE(init_hs_raw, nullptr);
-    HsGuard guard(init_hs_raw);
+    struct Row {
+        const char* what;
+        std::string psk_id_json;  // As it appears in the msg1 payload's JSON
+        std::string logged;
+    };
+    const Row rows[] = {
+        {"Control: the id of an unknown PSK", unknown_psk_id, unknown_psk_id},
+        {"control characters", R"(\u001b[2Jid\r\n\u009b)", R"(\x1b[2Jid\x0d\x0a\u009b)"},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.what);
+        // Build the re-handshake initiator and write msg1.
+        NoiseHandshakeState* init_hs_raw =
+            build_initiator(suite, init.server_id.private_bytes.data(),
+                            init.server_id.public_bytes.data(), init.client_id.public_bytes.data(),
+                            unknown_psk.data(), prior_h.data(), prior_h.size());
+        ASSERT_NE(init_hs_raw, nullptr);
+        HsGuard guard(init_hs_raw);
 
-    std::string msg1_json = build_msg1_envelope(init_hs_raw, unknown_psk_id);
-    ASSERT_FALSE(msg1_json.empty());
+        std::string msg1_json = build_msg1_envelope(init_hs_raw, row.psk_id_json);
+        ASSERT_FALSE(msg1_json.empty());
 
-    // run_rehandshake_msg1 must return nullopt (unknown psk_id).
-    std::vector<uint8_t> msg1_bytes = msg1_bytes_of(msg1_json);
-    auto result =
-        run_rehandshake_msg1(msg1_bytes, id_text(init.server_id.peer_id()), init.client_id,
-                             empty_rs, suite.c_str(), prior_h, TestArena());
-    EXPECT_FALSE(result.has_value())
-        << "run_rehandshake_msg1 should fail with an unknown psk_id";
+        // run_rehandshake_msg1 must return nullopt (unknown psk_id).
+        std::vector<uint8_t> msg1_bytes = msg1_bytes_of(msg1_json);
+        StderrCapture capture;
+        auto result =
+            run_rehandshake_msg1(msg1_bytes, id_text(init.server_id.peer_id()), init.client_id,
+                                 empty_rs, suite.c_str(), prior_h, TestArena());
+        const std::string log = capture.release();
+        EXPECT_FALSE(result.has_value())
+            << "run_rehandshake_msg1 should fail with an unknown psk_id";
+        EXPECT_NE(log.find("psk_id='" + row.logged + "', aborting"), std::string::npos) << log;
+        EXPECT_EQ(log.find('\x1B'), std::string::npos) << log;
+        EXPECT_EQ(log.find("\xC2\x9B"), std::string::npos) << log;
+    }
 }

@@ -2307,8 +2307,9 @@ TEST(EncryptedLifecycle, ServerAndGroupNamesAreLoggedEscaped) {
         StderrCapture capture;  // Restores the log level it found when it ends
         platform_set_log_level(SS_LOG_DEBUG);  // Both lines log at debug
         bundle.deliver(conn, row.json);
-        // The group update is logged where the main loop drains it.
-        pump_for(bundle.client_ref(), 20);
+        // The group update is logged where the main loop drains it; deliver() has already queued
+        // it, so one loop() takes it.
+        bundle.client_ref().loop();
         const std::string log = capture.release();
         EXPECT_NE(log.find("\\x1b[2Jname\\x0d\\x0a\\u009b"), std::string::npos)
             << "Control: the name is logged at all: " << log;
