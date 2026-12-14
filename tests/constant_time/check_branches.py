@@ -32,6 +32,8 @@ depends on the data. Then, per function, from the disassembly:
 the host compiler. Exits nonzero on a violation.
 """
 
+from __future__ import annotations
+
 import argparse
 import re
 import shutil
