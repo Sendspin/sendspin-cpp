@@ -21,6 +21,7 @@
 #include "platform/types.h"
 #include "sendspin/config.h"
 #include "sendspin/types.h"
+#include "ws_frame_chunks.h"
 #include "yield_window.h"
 #include <esp_websocket_client.h>
 
@@ -128,11 +129,19 @@ protected:
     /// @brief Handles websocket disconnected event
     void handle_disconnected();
 
-    /// @brief Handles websocket data event: copies the chunk into the message's destination and
-    /// hands a complete message to the protocol task
+    /// @brief Handles websocket data event: checks the chunk against its frame (frame_chunks_),
+    /// copies it into the message's destination and hands a complete message to the protocol task
     /// @param data Pointer to websocket event data.
     /// @param receive_time Timestamp when the event was received (for time synchronization).
     void handle_data(const esp_websocket_event_data_t* data, int64_t receive_time);
+
+    /// @brief Logs a chunk that does not fit its frame, abandons the message and closes the
+    /// connection
+    void refuse_chunk(const esp_websocket_event_data_t* data);
+
+    /// @brief Gives up on the frame being received: clears chunk_dest_ and frame_chunks_ together
+    /// and abandons the inbound message
+    void abandon_frame();
 
     /// @brief Handles websocket error event
     void handle_error();
@@ -149,6 +158,9 @@ protected:
     /// @brief Keeps frame receives out of the yield windows during a burst. Websocket task only.
     YieldPacer receive_pacer_;
 
+    /// @brief The frame being received. Websocket task only.
+    WsFrameChunks frame_chunks_;
+
     // 64-bit fields
 
     /// @brief When the last frame's receive ended, or 0 before the first. Websocket task only.
@@ -159,8 +171,8 @@ protected:
     /// @brief The ESP-IDF websocket client handle
     esp_websocket_client_handle_t client_{nullptr};
 
-    /// @brief Where the current single-frame message's chunks go, or nullptr while none is
-    /// being received (or it is dropped). Websocket task only.
+    /// @brief Where the current single-frame message's chunks go, sized for the frame
+    /// frame_chunks_ follows, or nullptr while none is being received. Websocket task only.
     uint8_t* chunk_dest_{nullptr};
 
     // 32-bit fields

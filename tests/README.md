@@ -90,6 +90,8 @@ Each `test_*.cpp` file covers one unit of cross-platform logic:
   hand-off at stop, the wakes, and stop/restart.
 - `test_yield_window.cpp`: when a unit of work waits out a yield window, which receives count as
   back to back, and how long a thread stays busy before it yields.
+- `test_ws_frame_chunks.cpp`: which chunks of a WebSocket frame the ESP client's receive handler
+  may write into the destination it sized for the frame.
 - `test_player_role.cpp`: the player's `client/state` timing parameters and the
   supported-format validation, driven through the role's `Impl` without a server, and its
   inbound ring hand-off: a chunk decoded in place, per-role quotas, the stream/clear marker,
