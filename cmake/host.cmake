@@ -65,7 +65,7 @@ function(sendspin_configure_host TARGET_LIB SOURCE_DIR)
     FetchContent_Declare(
         ArduinoJson
         GIT_REPOSITORY https://github.com/bblanchon/ArduinoJson.git
-        GIT_TAG        v7.4.1
+        GIT_TAG        v7.4.3
         GIT_SHALLOW    TRUE
     )
     FetchContent_MakeAvailable(ArduinoJson)
