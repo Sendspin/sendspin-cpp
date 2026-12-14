@@ -25,15 +25,12 @@ namespace sendspin {
 
 /**
  * @brief Follows one WebSocket frame's payload through the chunks a transport delivers it in
- * (esp_websocket_client posts one event per read, each reporting the frame's header, its payload
- * length, the chunk's offset and the chunk's length), so a receive handler writes no chunk outside
+ * (esp_websocket_client posts one event per read), so a receive handler writes no chunk outside
  * the destination it sized for the frame, whatever the transport reports.
  *
  * Between frames a chunk is valid only at offset 0, where it starts a frame. Inside one it must
  * repeat the frame's header and length, start exactly where the previous chunk ended and end
- * within the frame; a zero-length chunk at that offset is valid and moves nothing. The frame is
- * complete with the chunk that reaches its length, which the first one already does for a frame
- * of one chunk or an empty frame.
+ * within the frame; a zero-length chunk at that offset is valid and moves nothing.
  *
  * The state is the frame's header and two lengths, all zero between frames, with
  * next_offset_ < frame_len_ inside one.
@@ -51,10 +48,7 @@ public:
     /// @brief Checks the chunk of `chunk_len` bytes at `offset` in a frame of `frame_len` bytes
     /// with header `header` and, when it is valid, moves past it.
     /// @param header The frame's opcode and FIN flag, in any encoding the caller keeps the same
-    ///        for every chunk of one frame.
-    /// @param frame_len The frame's payload length, as this chunk reports it.
-    /// @param offset Where this chunk starts in the frame's payload, as it reports it.
-    /// @param chunk_len Bytes this chunk carries.
+    ///        for every chunk of a frame.
     /// @return The verdict. An invalid chunk changes nothing: the caller closes the connection,
     ///         and next_offset() and frame_len() still say what was expected.
     Chunk accept(uint8_t header, size_t frame_len, size_t offset, size_t chunk_len) {

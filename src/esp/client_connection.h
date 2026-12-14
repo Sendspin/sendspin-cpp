@@ -135,9 +135,8 @@ protected:
     /// @param receive_time Timestamp when the event was received (for time synchronization).
     void handle_data(const esp_websocket_event_data_t* data, int64_t receive_time);
 
-    /// @brief Refuses a chunk that does not fit its frame without writing it: logs it, gives up on
-    /// the message being received and closes the connection (fail_inbound())
-    /// @param data The refused chunk's event data.
+    /// @brief Logs a chunk that does not fit its frame, abandons the message and closes the
+    /// connection
     void refuse_chunk(const esp_websocket_event_data_t* data);
 
     /// @brief Gives up on the frame being received, for every path that stops part-way through
@@ -159,9 +158,7 @@ protected:
     /// @brief Keeps frame receives out of the yield windows during a burst. Websocket task only.
     YieldPacer receive_pacer_;
 
-    /// @brief The frame whose chunks are being received: every chunk is checked against it before
-    /// it is written, so none lands outside the destination sized for the frame. Reset with
-    /// chunk_dest_ (abandon_frame()). Websocket task only.
+    /// @brief The frame being received. Websocket task only.
     WsFrameChunks frame_chunks_;
 
     // 64-bit fields
@@ -175,8 +172,7 @@ protected:
     esp_websocket_client_handle_t client_{nullptr};
 
     /// @brief Where the current single-frame message's chunks go, sized for the frame
-    /// frame_chunks_ follows, or nullptr while none is being received (or it is dropped;
-    /// frame_chunks_ still follows a dropped frame). Websocket task only.
+    /// frame_chunks_ follows, or nullptr while none is being received. Websocket task only.
     uint8_t* chunk_dest_{nullptr};
 
     // 32-bit fields

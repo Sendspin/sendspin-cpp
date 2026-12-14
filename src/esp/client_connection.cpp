@@ -254,8 +254,8 @@ void SendspinClientConnection::handle_data(const esp_websocket_event_data_t* dat
     // Determine frame type: text (0x01), binary (0x02), or continuation (0x00)
     const bool continuation = data->op_code == WS_OP_CONTINUATION;
     if (!continuation && data->op_code != WS_OP_TEXT && data->op_code != WS_OP_BINARY) {
-        // Control frames (ping, pong, close): ignored between frames. A frame's payload is
-        // contiguous on the wire, so one inside a data frame means the transport abandoned it.
+        // Control frames: ignored between frames; one inside a data frame means the transport
+        // abandoned it.
         if (this->frame_chunks_.in_frame()) {
             this->refuse_chunk(data);
         }
@@ -263,12 +263,8 @@ void SendspinClientConnection::handle_data(const esp_websocket_event_data_t* dat
     }
     const bool is_text = data->op_code == WS_OP_TEXT;
 
-    // esp_websocket_client delivers one frame's payload across as many events as its buffer
-    // needs, each reporting the chunk's offset in the frame and the frame's length. Neither is
-    // trusted: a transport that abandons a frame part-way leaves the client's offset behind, and
-    // the next frame's chunks then report it against their own length. Each chunk is checked
-    // against the frame its destination was sized for before anything is written, and one that
-    // does not fit closes the connection.
+    // Offsets and lengths are untrusted: a transport that abandons a frame leaves its offset
+    // behind.
     if (data->payload_offset < 0 || data->data_len < 0 || data->payload_len < 0) {
         this->refuse_chunk(data);
         return;
@@ -351,9 +347,7 @@ void SendspinClientConnection::refuse_chunk(const esp_websocket_event_data_t* da
                 data->data_len);
     }
     this->abandon_frame();
-    // Closing stops this handler from taking further chunks (connected_ is cleared), so this logs
-    // once per connection.
-    this->fail_inbound();
+    this->fail_inbound();  // clears connected_, so this logs once per connection
 }
 
 void SendspinClientConnection::abandon_frame() {
