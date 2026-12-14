@@ -139,8 +139,8 @@ protected:
     /// connection
     void refuse_chunk(const esp_websocket_event_data_t* data);
 
-    /// @brief Gives up on the frame being received, for every path that stops part-way through
-    /// one: clears chunk_dest_ and frame_chunks_ together and abandons the inbound message
+    /// @brief Gives up on the frame being received: clears chunk_dest_ and frame_chunks_ together
+    /// and abandons the inbound message
     void abandon_frame();
 
     /// @brief Handles websocket error event
