@@ -22,7 +22,9 @@ depends on the data. Then, per function, from the disassembly:
   reaches, has no conditional branch, indirect jump or indirect call, and no call out of the
   object file (a libgcc helper, say) but memcpy, memset and memmove;
 - ct_fp_pow(), the control, which runs fp_pow with a variable exponent, has a branch and a
-  relocation to fp_mul, so a disassembly or relocation the parser stops reading fails;
+  relocation to fp_mul, and the functions cpace_elligator2() reaches include fp_mul, so a
+  disassembly, relocation or callee the parser stops reading fails;
+- a checked function's relocation to a code section resolves to a function of the object;
 - cpace_elligator2() and ct_fp_pow() are present.
 -Og ignores the unroll pragma, so only -O2 and -Os are checked.
 
@@ -74,6 +76,9 @@ X86_PREFIXES = {"bnd", "notrack", "cs", "ds", "es", "ss", "rep", "repz", "repnz"
 COPIES = {"memcpy", "memset", "memmove"}
 CONTROL = "ct_fp_pow("
 ELLIGATOR = "sendspin::cpace_elligator2("
+FP_MUL = "sendspin::field25519::fp_mul("
+# A function's own section under -ffunction-sections, hot/cold placement included
+FUNCTION_SECTION = re.compile(r"^\.text(?:\.(?:unlikely|hot|startup|exit))?\.(.+)$")
 
 
 def run(cmd: list[str]) -> str:
@@ -168,18 +173,28 @@ def functions(obj: Path, objdump: str, nm: str) -> tuple[str, dict, dict]:
     return arch, defined, funcs
 
 
-def reachable(funcs: dict, names: dict, root: str) -> dict:
+def callee(ref: str, names: dict) -> str | None:
+    """The demangled function a relocation names, by its symbol or by its function section."""
+    section = FUNCTION_SECTION.match(ref)
+    return names.get(ref) or (names.get(section.group(1)) if section else None)
+
+
+def reachable(funcs: dict, names: dict, root: str) -> tuple[dict, set]:
     """The functions starting with `root` and every function of the object they reach through
-    their relocations."""
+    their relocations, and the code sections they reference that name no function."""
     found = {name for name in funcs if name.startswith(root)}
     pending = list(found)
+    unresolved = set()
     while pending:
         for ref in funcs[pending.pop()]["refs"]:
-            callee = names.get(ref) or names.get(ref.removeprefix(".text."))
-            if callee in funcs and callee not in found:
-                found.add(callee)
-                pending.append(callee)
-    return {name: funcs[name] for name in found}
+            target = callee(ref, names)
+            if target not in funcs:
+                if ref.startswith(".text"):
+                    unresolved.add(ref)
+            elif target not in found:
+                found.add(target)
+                pending.append(target)
+    return {name: funcs[name] for name in found}, unresolved
 
 
 def main() -> int:
@@ -220,8 +235,18 @@ def main() -> int:
                      "-c", str(source), "-o", str(obj)],
                     check=True)
                 arch, names, funcs = functions(obj, objdump, nm)
-                checked = (funcs if source.name == "field_ops.cpp"
-                           else reachable(funcs, names, ELLIGATOR))
+                if source.name == "field_ops.cpp":
+                    checked, unresolved = funcs, set()
+                    for f in funcs.values():
+                        unresolved |= {ref for ref in f["refs"] if ref.startswith(".text")
+                                       and callee(ref, names) not in funcs}
+                else:
+                    checked, unresolved = reachable(funcs, names, ELLIGATOR)
+                    # fp_mul is out of line and the map calls it: the walk must find it
+                    if not any(name.startswith(FP_MUL) for name in checked):
+                        failures.append(f"{arch} {opt} {ELLIGATOR}...) reaches no {FP_MUL}...)")
+                if unresolved:
+                    failures.append(f"{arch} {opt} {source.name}: unresolved {sorted(unresolved)}")
                 required = CONTROL if source.name == "field_ops.cpp" else ELLIGATOR
                 if not any(name.startswith(required) for name in checked):
                     failures.append(f"{arch} {opt} {required}...) not emitted")
