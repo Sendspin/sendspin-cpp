@@ -373,6 +373,7 @@ std::vector<U256> edge_operands() {
         {ONES, ONES, 0, 0},
         {0, 0, 0, 0x8000000000000000ULL},                       // 2^255 = p + 19
         {ONES, ONES, ONES, 0x7FFFFFFFFFFFFFFFULL},              // 2^255 - 1 = p + 18
+        {0x12, 0, 0, 0x8000000000000000ULL},                    // 2^255 + 18 = p + 37
         {ONES, ONES, ONES, ONES},                               // 2^256 - 1 = 2p + 37
         REF_TWO_P,
         {0xFFFFFFFFFFFFFFD9ULL, ONES, ONES, ONES},              // 2p - 1
@@ -381,9 +382,9 @@ std::vector<U256> edge_operands() {
         {0x00000000FFFFFFFFULL, 0xFFFFFFFF00000000ULL, 0x00000000FFFFFFFFULL,
          0x7FFFFFFF00000000ULL},
     };
-    // p - 2, p - 1, p, p + 1 and p + 37.
-    for (uint64_t delta : {static_cast<uint64_t>(-2), static_cast<uint64_t>(-1), uint64_t{0},
-                           uint64_t{1}, uint64_t{37}}) {
+    // p - 2, p - 1, p and p + 1, none of which carries out of the low limb.
+    for (uint64_t delta :
+         {static_cast<uint64_t>(-2), static_cast<uint64_t>(-1), uint64_t{0}, uint64_t{1}}) {
         U256 x = REF_P;
         x[0] += delta;
         v.push_back(x);
