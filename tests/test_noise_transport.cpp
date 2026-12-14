@@ -432,7 +432,7 @@ TEST(NoiseHandshakeDriver, UnknownPskIdFallsBackToTheSentinelPsk) {
 
     // So is an id of control characters, which the psk_id debug line and the fallback warning
     // both print escaped.
-    StderrCapture capture;  // Restores the log level it found when it ends
+    StderrCapture capture;
     platform_set_log_level(SS_LOG_DEBUG);
     Msg1Outcome controls = run_msg1_with_payload(
         [](const std::string&) {

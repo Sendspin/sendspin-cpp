@@ -241,20 +241,19 @@ already ended; the artwork, metadata, controller and color roles carry on.
 
 ### Text from the server is untrusted
 
-Every string the library hands you from a server is that server's own text: the track metadata
-(`TrackMetadata`'s text fields, `artwork_url` among them), the group name
-(`GroupState::group_name`), the server's name (`ServerInformation::name`) and, in a build with
-the message trace, each traced message's `plaintext`. With unpaired access
-on, any server on the network can send it. The library bounds each field and checks that it is
-UTF-8, but it does not filter the characters in it, so a field may hold control characters (ESC,
-CR, LF, the C1 controls such as U+009B) and embedded NULs. Before you use one:
+Every string the library hands you from a server is that server's own text: `TrackMetadata`'s
+text fields (`artwork_url` among them), `GroupState::group_name`, `ServerInformation::name` and,
+with the message trace, each traced message's `plaintext`. With unpaired access on, any server on
+the network can send it. The library bounds each field and checks that it is UTF-8, but does not
+filter its characters, so it may hold control characters (ESC, CR, LF, the C1 controls such as
+U+009B) and embedded NULs. Before you use one:
 
 - Escape it before writing it to a terminal or a log. Written as it is, an ESC or a C1 CSI starts
   an escape sequence that can recolor or rewrite earlier output, set the window title, write the
   clipboard or plant a link, and a CR or LF forges a log line of its own. Replace every C0 control,
-  DEL and C1 control with a visible form such as `\x1b`; `examples/common/terminal_text.h` has
-  `escape_for_terminal()`, a standalone escaper the host examples use. Escape for whatever else
-  shows it too: HTML-escape it for a web page, and drop or replace what a display cannot draw.
+  DEL and C1 control with a visible form such as `\x1b`, as `escape_for_terminal()` in
+  `examples/common/terminal_text.h` does. Escape for whatever else shows it too: HTML-escape it for
+  a web page, and drop or replace what a display cannot draw.
 - Treat each view as length-delimited bytes, not a C string. An embedded NUL cuts a `c_str()`
   short, and a `%s` or `%.*s` stops at it whatever its precision: escape the whole view first
   (the NUL becomes `\x00`), then print the escaped text with `%.*s` and its size.
@@ -265,18 +264,18 @@ CR, LF, the C1 controls such as U+009B) and embedded NULs. Before you use one:
 `ServerInformation::server_id`, `GroupState::group_id` and the `server_id` the pairing callbacks
 pass are not free text: the library takes each only as 43 base64url characters.
 
-The library's own log lines print a server's text bounded in length and escaped: a C0 control, DEL
-or a byte outside well-formed UTF-8 as `\xHH`, a C1 control as `\u00HH`. Other UTF-8 characters
-are kept as they are, so the escape protects a terminal that decodes UTF-8; one that reads raw
-8-bit controls instead takes the second byte of a character such as `ě` (`C4 9B`) as CSI.
+The library's own log lines print a server's text bounded and escaped: a C0 control, DEL or a byte
+outside well-formed UTF-8 as `\xHH`, a C1 control as `\u00HH`. Other UTF-8 characters are kept,
+so this protects a terminal that decodes UTF-8; one that reads raw 8-bit controls takes the second
+byte of `ě` (`C4 9B`) as CSI.
 
 The URL you pass to `connect_to()` is yours, not a server's: the library logs it and sends its
 path in the WebSocket upgrade request as given. When you build it from discovery (an mDNS host
 name or a TXT `path`), check each part first: a path should start with `/` and hold only visible
 ASCII (0x21-0x7E, no space).
 
-The message trace's `plaintext` is the raw text of each message, traced before any check, so not
-necessarily UTF-8: escape it as above before printing it.
+The message trace's `plaintext` is traced before any check, so it is not necessarily UTF-8: escape
+it as above before printing it.
 
 ### PlayerRoleListener (Required if Using Player Role)
 

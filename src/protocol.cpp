@@ -167,8 +167,7 @@ static bool read_friendly_name(JsonVariantConst var, const char* field, ServerNa
     return true;
 }
 
-// Shared by every read_enum_field() instantiation, so the escape is compiled once rather than once
-// per enum type.
+// Out of read_enum_field(), so the escape is compiled once rather than once per enum type
 static void log_unknown_enum_value(const char* name, std::string_view text) {
     log_peer_text(text, [name](int size, const char* data) {
         SS_LOGW(TAG, "Ignoring field '%s': unknown value '%.*s'", name, size, data);

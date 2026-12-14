@@ -300,10 +300,8 @@ private:
 
         ctx->port = ntohs(port);
 
-        // Extract "path" from TXT record. It is whatever the network announced, and it becomes
-        // part of the URL the client logs and sends in its HTTP request line, so a path that is
-        // not '/' followed by visible ASCII (no space) is ignored and the default path used
-        // instead.
+        // Extract "path" from TXT record; it goes into the HTTP request line, so the default is
+        // kept unless it is '/' followed by visible ASCII.
         uint8_t path_len = 0;
         const void* path_val =
             TXTRecordGetValuePtr(txt_len, txt_record, "path", &path_len);
@@ -337,8 +335,6 @@ private:
 
                 if (addr_str[0] != '\0') {
                     DiscoveredServer server;
-                    // The mDNS service name is whatever the network announced, so it is escaped
-                    // before the selector draws it (terminal_text.h).
                     server.name = sendspin_examples::escape_for_terminal(ctx->name);
                     server.host = addr_str;
                     server.port = ctx->port;
@@ -757,8 +753,6 @@ int main(int argc, char* argv[]) {
         explicit TuiMetadataListener(TuiState& s) : state(s) {}
 
         void on_track_metadata(const TrackMetadata& md) override {
-            // The text is the server's: a control byte in it would reach the terminal or break the
-            // layout, so it is escaped before the TUI holds it (terminal_text.h).
             std::lock_guard<std::mutex> lock(state.mutex);
             state.title = sendspin_examples::escape_for_terminal(md.title.value_or(""));
             state.artist = sendspin_examples::escape_for_terminal(md.artist.value_or(""));
@@ -777,7 +771,6 @@ int main(int argc, char* argv[]) {
                 state.playback_state = *changes.playback_state;
             }
             if (changes.group_name.has_value()) {
-                // The server's text, escaped like the track metadata (terminal_text.h)
                 state.group_name = sendspin_examples::escape_for_terminal(*changes.group_name);
             }
         }

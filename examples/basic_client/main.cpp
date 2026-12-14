@@ -418,8 +418,7 @@ int main(int argc, char* argv[]) {
         const SendspinClient& client;
 
         void on_track_metadata(const TrackMetadata& md) override {
-            // Nothing a server drives is shown during the pairing out-channel hold. The text is the
-            // server's, so it is escaped before it reaches the terminal (terminal_text.h).
+            // Nothing a server drives is shown during the pairing out-channel hold.
             if (md.title.has_value() && !this->client.is_output_held()) {
                 const std::string artist =
                     sendspin_examples::escape_for_terminal(md.artist.value_or("Unknown"));
@@ -437,7 +436,6 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // Every server string is escaped before it reaches the terminal (terminal_text.h).
         void on_pairing_attempt(std::string_view server_id) override {
             fprintf(stderr, ">>> Pairing started with server: %s\n",
                     sendspin_examples::escape_for_terminal(server_id).c_str());

@@ -559,7 +559,6 @@ int main(int argc, char* argv[]) {
             fprintf(stderr, ">>> High-performance networking released\n");
         }
 
-        // Every server string is escaped before it reaches the terminal (terminal_text.h).
         void on_pairing_attempt(std::string_view server_id) override {
             fprintf(stderr, ">>> Pairing started with server: %s\n",
                     sendspin_examples::escape_for_terminal(server_id).c_str());

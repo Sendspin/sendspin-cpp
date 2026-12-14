@@ -1169,7 +1169,6 @@ void update_polled_state(TuiState& state, SendspinClient& client) {
     state.player_volume = client.player() ? client.player()->get_volume() : 0;
     state.player_muted = client.player() ? client.player()->get_muted() : false;
 #endif
-    // The server's text, escaped like the track metadata (terminal_text.h)
     state.group_name =
         sendspin_examples::escape_for_terminal(client.group_state().group_name.value_or(""));
 

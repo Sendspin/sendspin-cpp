@@ -613,8 +613,7 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
                 // needs to be scheduled here.
                 conn->set_server_hello_received(true);
 
-                // The server_id is a canonical public key (NoiseHandshake checks it); the name is
-                // the server's own text.
+                // The server_id is a checked public key, so only the name is escaped.
                 const char* const server_id = conn->get_server_id().c_str();
                 log_peer_text<ServerName::capacity()>(
                     conn->get_server_name().view(), [server_id](int size, const char* data) {

@@ -27,8 +27,7 @@
 #define SS_HOT
 #endif
 
-// Keep a function out of its callers, so its frame is never folded into theirs. Use on a function
-// whose frame holds a buffer only it needs, called from a function on a task's deepest call chain.
+// Keeps a function out of its callers, so a buffer in its frame never lands in theirs
 #if defined(__GNUC__) || defined(__clang__)
 #define SS_NOINLINE __attribute__((noinline))
 #elif defined(_MSC_VER)

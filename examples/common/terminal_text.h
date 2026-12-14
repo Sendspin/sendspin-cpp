@@ -13,15 +13,8 @@
 // limitations under the License.
 
 /// @file terminal_text.h
-/// @brief Escapes untrusted text (anything a server or the network supplied) before a host
-/// example writes it to the terminal.
-///
-/// Every string the library hands a consumer from the server (track metadata, group and server
-/// names, server ids, artwork URLs) is untrusted, and so is an mDNS service name. Written to a
-/// terminal as it is, an ESC or a C1 CSI starts an escape sequence that can recolor or rewrite
-/// earlier lines, set the window title, write the clipboard (OSC 52) or plant a link (OSC 8), and a
-/// CR or LF forges a line of its own. This is a shared example helper, not part of the library; it
-/// depends only on the standard library, so it can be copied into a downstream project.
+/// @brief Escapes untrusted text (from a server or the network) before a host example writes it to
+/// the terminal. Standard library only, so it can be copied into another project.
 
 #pragma once
 
@@ -90,10 +83,8 @@ inline size_t terminal_utf8_char_length(std::string_view text) {
 ///
 /// A C0 control (NUL, ESC, CR, LF and the rest of 0x00-0x1F), DEL and every byte outside
 /// well-formed UTF-8 become `\xHH`, and a C1 control (U+0080-U+009F) becomes `\u00HH`. Printable
-/// ASCII and every other UTF-8 character are kept as they are. The result is one line of printable
-/// text, so it also cannot break a text UI's layout with a control byte. That holds on a terminal
-/// that decodes UTF-8: one that reads raw 8-bit controls takes the second byte of a character such
-/// as U+011B (C4 9B) as CSI.
+/// ASCII and every other UTF-8 character are kept, so this protects a terminal that decodes UTF-8,
+/// not one that reads raw 8-bit controls.
 inline std::string escape_for_terminal(std::string_view text) {
     static constexpr char HEX[] = "0123456789abcdef";
     const auto append_hex = [](std::string& out, const char* prefix, unsigned char byte) {

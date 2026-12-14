@@ -64,11 +64,10 @@ size_t escape_text_for_log(std::string_view text, std::span<char> out) {
             pos = write_hex_escape(pos, BYTE_PREFIX, BYTE_PREFIX_LEN, lead);
             text.remove_prefix(1);
         } else if (lead == C1_LEAD && static_cast<unsigned char>(text[1]) <= C1_LAST_SECOND) {
-            // A C1 control: utf8_char_length() returned 2, so text[1] is its continuation byte
+            // A C1 control (char_len is 2): its code point is the second byte
             if (static_cast<size_t>(end - pos) < C1_PREFIX_LEN + HEX_LEN) {
                 break;
             }
-            // U+0080-U+009F is C2 80..C2 9F, so the code point is the second byte
             pos = write_hex_escape(pos, C1_PREFIX, C1_PREFIX_LEN,
                                    static_cast<unsigned char>(text[1]));
             text.remove_prefix(char_len);

@@ -32,10 +32,8 @@ namespace sendspin {
 
 static const char* const TAG = "sendspin.client_connection";
 
-// Most bytes of an IXWebSocket error reason a log line prints. A reason can quote the URL and the
-// server's HTTP status line or a header value, none of which IXWebSocket bounds, so a longer one
-// is cut and its start kept. The escaped copy, four times this, sits on IXWebSocket's own thread,
-// which is host-only.
+// Most bytes of an IXWebSocket error reason a log line prints. The reason can quote the server's
+// HTTP status line or a header value, which IXWebSocket does not bound.
 static constexpr size_t IX_ERROR_REASON_LOG_BYTES = 256;
 
 // ============================================================================
@@ -194,8 +192,6 @@ void SendspinClientConnection::setup_callbacks() {
             }
 
             case ix::WebSocketMessageType::Error: {
-                // IXWebSocket's reason can quote the server's HTTP status line, so it is the
-                // peer's text.
                 const char* const url = this->url_.c_str();
                 log_peer_text<IX_ERROR_REASON_LOG_BYTES>(
                     msg->errorInfo.reason, [url](int size, const char* data) {

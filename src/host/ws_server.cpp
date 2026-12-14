@@ -46,10 +46,8 @@ namespace sendspin {
 
 static const char* const TAG = "sendspin.ws_server";
 
-// Most bytes of an IXWebSocket error reason a log line prints. A reason can quote the client's HTTP
-// request line or a header value, which IXWebSocket does not bound, so a longer one is cut and its
-// start kept. The escaped copy, four times this, sits on IXWebSocket's own thread, which is
-// host-only.
+// Most bytes of an IXWebSocket error reason a log line prints. The reason can quote the client's
+// HTTP request line or a header value, which IXWebSocket does not bound.
 static constexpr size_t IX_ERROR_REASON_LOG_BYTES = 256;
 
 /// @brief Deadline (seconds) for an accepted socket to complete its WebSocket handshake.
@@ -289,8 +287,6 @@ bool SendspinWsServer::start(bool /*task_stack_in_psram*/, unsigned /*task_prior
                         conn->notify_transport_closed();
                     }
                 } else if (msg->type == ix::WebSocketMessageType::Error) {
-                    // IXWebSocket's reason can quote the client's HTTP request, so it is the
-                    // peer's text.
                     log_peer_text<IX_ERROR_REASON_LOG_BYTES>(
                         msg->errorInfo.reason, [](int size, const char* data) {
                             SS_LOGE(TAG, "WebSocket error: %.*s", size, data);

@@ -46,10 +46,8 @@ struct MetadataProgressObject {
 /// MetadataRoleConfig flag is false. The views are valid for
 /// the duration of the callback; copy what is needed past it.
 ///
-/// Every text field is the server's own, untrusted text: it may hold control characters (ESC, CR,
-/// LF, the C1 controls) and embedded NULs. Escape it before logging or displaying it and print the
-/// escaped text by its size, and check artwork_url's scheme and host before fetching it
-/// (docs/integration-guide.md "Text from the server is untrusted").
+/// Every text field is untrusted server text (docs/integration-guide.md "Text from the server is
+/// untrusted").
 struct TrackMetadata {
     int64_t timestamp{};
     std::optional<std::string_view> title{};

@@ -1200,8 +1200,7 @@ void SendspinClient::drain_inbox() {
             apply_group_update_deltas(&es.group_state, payload);
 
             // Both texts are bounded at parse (IdText, ServerName), so they print whole. The id is
-            // base64url (process_group_update_message() checks it); the name is the server's own
-            // text.
+            // base64url (process_group_update_message() checks it), so only the name is escaped.
             const GroupState group = this->group_state();
             const std::string_view id = group.group_id.value_or("");
             const char* const state = group.playback_state.has_value()

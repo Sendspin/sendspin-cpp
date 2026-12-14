@@ -138,12 +138,8 @@ constexpr size_t LOG_ESCAPE_MAX_GROWTH = 4;
 /// of `out` ends the output before it, so neither is ever split. Writes no NUL.
 size_t escape_text_for_log(std::string_view text, std::span<char> out);
 
-/// @brief A peer's text cut to at most MaxTextBytes, on a UTF-8 character boundary, and escaped by
-/// escape_text_for_log(), for a log line's `%.*s`
-///
-/// The buffer holds MaxTextBytes * LOG_ESCAPE_MAX_GROWTH bytes, so the cut text always escapes
-/// whole: 128 bytes at the PEER_TEXT_LOG_BYTES default. A log line takes it through
-/// log_peer_text(), which keeps it out of the caller's frame.
+/// @brief A peer's text cut to at most MaxTextBytes on a UTF-8 boundary and escaped by
+/// escape_text_for_log(), sized so the cut text always escapes whole
 template <size_t MaxTextBytes = PEER_TEXT_LOG_BYTES>
 class PeerLogText {
 public:
@@ -163,15 +159,8 @@ private:
     size_t size_;
 };
 
-/// @brief Calls `log(size, data)` with PeerLogText<MaxTextBytes>(text), for the `%.*s` of the log
-/// line `log` prints
-///
-/// Every log line that prints a peer's text prints it through this: a type, a reason, an
-/// unrecognized value at the PEER_TEXT_LOG_BYTES default, and a field already bounded where it is
-/// parsed (a name, a psk_id) at that field's capacity(). The escape buffer sits in this function's
-/// own frame, never inlined into the caller's, so a caller on a task's deepest call chain (the JSON
-/// dispatch, the handshake, both of which also send) does not grow by it; this frame is followed
-/// only by the log call's own.
+/// @brief Calls `log(size, data)` with PeerLogText<MaxTextBytes>(text), for the log line's `%.*s`.
+/// Not inlined, so the escape buffer stays out of the caller's frame.
 template <size_t MaxTextBytes = PEER_TEXT_LOG_BYTES, typename LogFn>
 SS_NOINLINE void log_peer_text(std::string_view text, LogFn&& log) {
     const PeerLogText<MaxTextBytes> logged(text);

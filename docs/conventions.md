@@ -181,18 +181,15 @@ checklists in `.claude/skills/` apply these standards to a diff.
   the connection or drops the message. A value with a bound is held inline
   (`InlineText`, `InlineVector`, `EnumSet`, `std::array`), or viewed
   (`std::span`, `std::string_view`) when it is configuration fixed from
-  `add_*()`, and text from a peer
-  is bounded where it is parsed: read in place, or refused past its cap. Every
-  log line that prints peer text prints it through `log_peer_text()`, which
-  escapes each control byte and each byte outside well-formed UTF-8 into a
-  buffer in its own non-inlined frame, never the caller's. Text no field
-  bounds (a type, a reason, an unrecognized value) is cut to
-  `PEER_TEXT_LOG_BYTES` first; a field bounded at parse (a name, a psk_id)
-  prints at its holder's `capacity()`. Bounded text in a
-  public type or callback built for views (`TrackMetadata`, `GroupState`, `ServerInformation`, the pairing
-  callbacks) is a `std::string_view` into storage the library keeps, valid
-  for as long as its declaration says; a public type
-  still holding `std::string` or `std::vector` is built from the inline value
+  `add_*()`, and text from a peer is bounded where it is parsed: read in
+  place, or refused past its cap. A log line prints peer text through
+  `log_peer_text()`, which escapes it: at `PEER_TEXT_LOG_BYTES` for text no
+  field bounds (a type, a reason, an unrecognized value), at its holder's
+  `capacity()` for a field bounded at parse (a name, a psk_id). Bounded text
+  in a public type or callback built for views (`TrackMetadata`,
+  `GroupState`, `ServerInformation`, the pairing callbacks) is a
+  `std::string_view` into storage the library keeps, valid for as long as its
+  declaration says; a public type still holding `std::string` or `std::vector` is built from the inline value
   on the thread that hands it to the consumer. `docs/internals.md` "Memory"
   lists the `operator new` allocations that remain after `start()`, and
   `sendspin_alloc_tests` counts them on the paths it walks.
