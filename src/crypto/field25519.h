@@ -13,10 +13,13 @@
 // limitations under the License.
 
 /// @file field25519.h
-/// @brief Self-contained 256-bit modular arithmetic over GF(2^255-19), providing only what
-/// CPace-X25519-SHA512 needs. No external dependencies; one code path on host and ESP32.
+/// @brief Self-contained, constant-time 256-bit modular arithmetic over GF(2^255-19), providing
+/// only what CPace-X25519-SHA512 needs. No dependencies beyond platform/compiler.h; one code path
+/// on host and ESP32.
 
 #pragma once
+
+#include "platform/compiler.h"
 
 #include <array>
 #include <cassert>
@@ -91,55 +94,118 @@ inline std::array<uint8_t, 32> fp_to_le(const Fp& a) {
 }
 
 // ============================================================================
-// Portable wide-arithmetic helpers.
+// Constant time
 //
-// The field arithmetic below works on four 64-bit limbs and needs 64x64->128
-// products plus add/subtract carry propagation. A 64-bit host could express these
-// with `unsigned __int128`, but 32-bit targets (e.g. Xtensa/ESP32) have no such
-// type. These helpers implement the wide operations using only uint64_t, so there
-// is a single code path on every platform and the host tests validate exactly what
-// runs on the device.
+// CPace runs this arithmetic on a hash of the pairing code, before the peer has proven it knows
+// the code, so how long it takes must not depend on the values: no branch, early exit or memory
+// index depends on an operand. Only fp_pow's exponent, a public constant, steers control flow.
+//
+// That has to hold in the generated code. A target with no carry flag (Xtensa) lowers both
+// `a < b` and the carry between a uint64_t's halves into a conditional branch, so:
+// - additions and subtractions run on 32-bit halves (adc32/sbb32), reading the carry or borrow
+//   from the top bits rather than comparing;
+// - products are 32x32->64 multiplies (mul32_wide), never a libgcc call;
+// - a choice between two values is a mask select (ct_mask64);
+// - value_barrier() keeps the optimizer from turning sums, masks and multipliers back into
+//   comparisons, branches or shift-and-add sequences.
+// No `unsigned __int128`, which 32-bit targets lack: one code path on every platform, so the host
+// tests validate what runs on the device.
 // ============================================================================
+
+/// @brief The low 32 bits of `x`.
+SS_ALWAYS_INLINE inline uint32_t lo32(uint64_t x) {
+    return static_cast<uint32_t>(x);
+}
+
+/// @brief The high 32 bits of `x`.
+SS_ALWAYS_INLINE inline uint32_t hi32(uint64_t x) {
+    return static_cast<uint32_t>(x >> 32);
+}
+
+/// @brief The 64-bit value hi:lo.
+SS_ALWAYS_INLINE inline uint64_t join64(uint32_t hi, uint32_t lo) {
+    return (static_cast<uint64_t>(hi) << 32) | lo;
+}
+
+/// @brief The index of a 32-bit word's top bit, where adc32 and sbb32 read the carry or borrow.
+static constexpr uint32_t WORD_TOP_BIT = 31;
+
+/// @brief 32-bit a + b + carry_in, carry_in 0 or 1. Returns the low 32 bits; sets carry_out to
+/// 0/1: the majority of the top bits of a, b and the carry into them, read from the sum.
+SS_ALWAYS_INLINE inline uint32_t adc32(uint32_t a, uint32_t b, uint32_t carry_in,
+                                       uint32_t& carry_out) {
+    const uint32_t s = value_barrier(a + b + carry_in);
+    carry_out = ((a & b) | ((a | b) & ~s)) >> WORD_TOP_BIT;
+    return s;
+}
+
+/// @brief 32-bit a - b - borrow_in, borrow_in 0 or 1. Returns the low 32 bits; sets borrow_out
+/// to 0/1, read from the top bits of a, b and the difference.
+SS_ALWAYS_INLINE inline uint32_t sbb32(uint32_t a, uint32_t b, uint32_t borrow_in,
+                                       uint32_t& borrow_out) {
+    const uint32_t d = value_barrier(a - b - borrow_in);
+    borrow_out = ((~a & b) | ((~a | b) & d)) >> WORD_TOP_BIT;
+    return d;
+}
+
+/// @brief 32x32 -> 64 bit unsigned multiply.
+SS_ALWAYS_INLINE inline uint64_t mul32_wide(uint32_t a, uint32_t b) {
+    return static_cast<uint64_t>(value_barrier(a)) * value_barrier(b);
+}
+
+/// @brief Add a + b + carry_in, carry_in 0 or 1. Returns the low 64 bits; sets carry_out to 0/1.
+SS_ALWAYS_INLINE inline uint64_t adc64(uint64_t a, uint64_t b, uint64_t carry_in,
+                                       uint64_t& carry_out) {
+    uint32_t carry = 0;
+    const uint32_t lo = adc32(lo32(a), lo32(b), lo32(carry_in), carry);
+    const uint32_t hi = adc32(hi32(a), hi32(b), carry, carry);
+    carry_out = carry;
+    return join64(hi, lo);
+}
+
+/// @brief a + b + carry_in, carry_in 0 or 1, for a sum the caller has bounded below 2^64.
+SS_ALWAYS_INLINE inline uint64_t add64(uint64_t a, uint64_t b, uint64_t carry_in = 0) {
+    uint64_t carry_out = 0;  // always 0 under the caller's bound
+    return adc64(a, b, carry_in, carry_out);
+}
+
+/// @brief Subtract a - b - borrow_in, borrow_in 0 or 1. Returns the low 64 bits; sets
+/// borrow_out to 0/1.
+SS_ALWAYS_INLINE inline uint64_t sbb64(uint64_t a, uint64_t b, uint64_t borrow_in,
+                                       uint64_t& borrow_out) {
+    uint32_t borrow = 0;
+    const uint32_t lo = sbb32(lo32(a), lo32(b), lo32(borrow_in), borrow);
+    const uint32_t hi = sbb32(hi32(a), hi32(b), borrow, borrow);
+    borrow_out = borrow;
+    return join64(hi, lo);
+}
+
+/// @brief All ones when `bit` is 1, zero when it is 0.
+SS_ALWAYS_INLINE inline uint64_t ct_mask64(uint64_t bit) {
+    const uint32_t mask = value_barrier(0U - lo32(bit));
+    return join64(mask, mask);
+}
 
 /// @brief 64x64 -> 128 bit unsigned multiply. Sets hi:lo to the full product.
 inline void mul64_wide(uint64_t a, uint64_t b, uint64_t& hi, uint64_t& lo) {
-    constexpr uint64_t M = 0xFFFFFFFFULL;
-    const uint64_t a_lo = a & M, a_hi = a >> 32;
-    const uint64_t b_lo = b & M, b_hi = b >> 32;
-    const uint64_t ll = a_lo * b_lo;
-    const uint64_t lh = a_lo * b_hi;
-    const uint64_t hl = a_hi * b_lo;
-    const uint64_t hh = a_hi * b_hi;
-    const uint64_t cross = (ll >> 32) + (lh & M) + (hl & M);
-    lo = (ll & M) | (cross << 32);
-    hi = hh + (lh >> 32) + (hl >> 32) + (cross >> 32);
-}
-
-/// @brief Add a + b + carry_in. Returns the low 64 bits; sets carry_out to 0/1.
-inline uint64_t adc64(uint64_t a, uint64_t b, uint64_t carry_in, uint64_t& carry_out) {
-    const uint64_t s1 = a + b;
-    const uint64_t c1 = (s1 < a) ? 1ULL : 0ULL;
-    const uint64_t s2 = s1 + carry_in;
-    const uint64_t c2 = (s2 < s1) ? 1ULL : 0ULL;
-    carry_out = c1 + c2;  // 0 or 1: a+b and +carry_in cannot both overflow.
-    return s2;
-}
-
-/// @brief Subtract a - b - borrow_in. Returns the low 64 bits; sets borrow_out to 0/1.
-inline uint64_t sbb64(uint64_t a, uint64_t b, uint64_t borrow_in, uint64_t& borrow_out) {
-    const uint64_t d1 = a - b;
-    const uint64_t b1 = (a < b) ? 1ULL : 0ULL;
-    const uint64_t d2 = d1 - borrow_in;
-    const uint64_t b2 = (d1 < borrow_in) ? 1ULL : 0ULL;
-    borrow_out = b1 + b2;  // 0 or 1.
-    return d2;
+    const uint64_t ll = mul32_wide(lo32(a), lo32(b));
+    const uint64_t lh = mul32_wide(lo32(a), hi32(b));
+    const uint64_t hl = mul32_wide(hi32(a), lo32(b));
+    const uint64_t hh = mul32_wide(hi32(a), hi32(b));
+    // a*b = ll + (lh + hl) * 2^32 + hh * 2^64. The high half cannot overflow: a*b < 2^128.
+    uint64_t c1 = 0;
+    uint64_t c2 = 0;
+    lo = adc64(ll, lh << 32, 0, c1);
+    lo = adc64(lo, hl << 32, 0, c2);
+    hi = add64(hh, lh >> 32, c1);
+    hi = add64(hi, hl >> 32, c2);
 }
 
 // ============================================================================
 // Fully reduce a value that may be in [0, 2p-1] to [0, p-1].
 //
-// Uses a conditional subtraction: try to subtract p; if no borrow, the
-// subtracted result is correct; otherwise keep the original.
+// Always subtracts p, then keeps the original instead when the subtraction borrowed (the value
+// was already below p), choosing with a mask rather than a branch.
 // Called after add, sub, and mul operations.
 // ============================================================================
 
@@ -149,10 +215,11 @@ inline Fp fp_reduce(const Fp& a) {
     for (int i = 0; i < 4; ++i) {
         r.limbs[i] = sbb64(a.limbs[i], FP_P.limbs[i], borrow, borrow);
     }
-    if (borrow == 0) {
-        return r;
+    const uint64_t keep_a = ct_mask64(borrow);
+    for (int i = 0; i < 4; ++i) {
+        r.limbs[i] = (a.limbs[i] & keep_a) | (r.limbs[i] & ~keep_a);
     }
-    return a;
+    return r;
 }
 
 // ============================================================================
@@ -173,6 +240,20 @@ inline Fp fp_reduce(const Fp& a) {
 
 inline Fp fp_reduce_full(const Fp& a) {
     return fp_reduce(fp_reduce(a));
+}
+
+/// @brief Fold `carry` (< 2^26), the overflow of `r` past 2^256, back into r as carry*38
+/// (2^256 mod p), propagating through every limb. A second carry out of limb 3 adds one more 38,
+/// which cannot overflow limb 0: limbs 1..3 just wrapped to zero.
+inline void fp_fold_carry(Fp& r, uint64_t carry) {
+    // carry < 2^26, so carry*38 < 2^32 and one 32x32 multiply gives all of it.
+    const uint64_t addend = mul32_wide(lo32(carry), lo32(FP_2_256_MOD_P));
+    uint64_t prop = 0;
+    r.limbs[0] = adc64(r.limbs[0], addend, 0, prop);
+    for (int i = 1; i < 4; ++i) {
+        r.limbs[i] = adc64(r.limbs[i], 0, prop, prop);
+    }
+    r.limbs[0] = add64(r.limbs[0], FP_2_256_MOD_P & ct_mask64(prop));
 }
 
 // ============================================================================
@@ -202,47 +283,27 @@ inline Fp fp_mul(const Fp& a, const Fp& b) {
             t = adc64(t, carry, 0, c2);
             lo[i + j] = t;
             // Equals the full 128-bit prod >> 64; provably <= 2^64-1, so no overflow.
-            carry = phi + c1 + c2;
+            carry = add64(phi, c1, c2);
         }
-        lo[i + 4] += carry;
+        // Row i has written lo[i..i+3] and earlier rows only up to lo[i+3], so lo[i+4] is free.
+        lo[i + 4] = carry;
     }
 
     // Pass 1: fold upper 256 bits (lo[4..7]) using multiplier 38 (see the banner above).
     Fp r;
-    {
-        uint64_t carry = 0;
-        for (int i = 0; i < 4; ++i) {
-            // v = lo[i] + lo[i+4]*38 + carry, spread across (mhi:mlo) for the product.
-            uint64_t mhi = 0;
-            uint64_t mlo = 0;
-            mul64_wide(lo[i + 4], FP_2_256_MOD_P, mhi, mlo);  // mhi <= 37
-            uint64_t c1 = 0, c2 = 0;
-            uint64_t t = adc64(lo[i], mlo, 0, c1);
-            t = adc64(t, carry, 0, c2);
-            r.limbs[i] = t;
-            carry = mhi + c1 + c2;  // small (<= ~38)
-        }
-        // `carry` here is the carry out of limb 3 from the loop above, i.e. the true
-        // overflow past 2^256 (bounded by ~38): its positional value is 2^256, and
-        // 2^256 mod p = 38, so folding it back in as carry*38 (added into limb 0) is
-        // correct. That addition can itself carry out of limb 0, though (a carry with
-        // positional value 2^64, not 2^256), so it must be propagated limb-by-limb
-        // (0 -> 1 -> 2 -> 3), not folded by 38 again. Only a carry that makes it all
-        // the way out of limb 3 a second time has positional value 2^256 and is
-        // legitimately foldable by 38.
-        uint64_t addend = carry * FP_2_256_MOD_P;
-        uint64_t prop = 0;
-        r.limbs[0] = adc64(r.limbs[0], addend, 0, prop);
-        for (int i = 1; i < 4 && prop; ++i) {
-            r.limbs[i] = adc64(r.limbs[i], prop, 0, prop);
-        }
-        if (prop) {
-            // Carry made it out of limb 3: limbs[1..3] just wrapped to zero and limbs[0]
-            // holds a value <= addend (a few thousand at most), so adding 38 more cannot
-            // overflow limb 0 again. A single non-looping add is provably sufficient.
-            r.limbs[0] = r.limbs[0] + FP_2_256_MOD_P;
-        }
+    uint64_t carry = 0;
+    for (int i = 0; i < 4; ++i) {
+        // v = lo[i] + lo[i+4]*38 + carry, spread across (mhi:mlo) for the product.
+        uint64_t mhi = 0;
+        uint64_t mlo = 0;
+        mul64_wide(lo[i + 4], FP_2_256_MOD_P, mhi, mlo);  // mhi <= 37
+        uint64_t c1 = 0, c2 = 0;
+        uint64_t t = adc64(lo[i], mlo, 0, c1);
+        t = adc64(t, carry, 0, c2);
+        r.limbs[i] = t;
+        carry = add64(mhi, c1, c2);  // small (<= ~38)
     }
+    fp_fold_carry(r, carry);
 
     // Pass 2: fully reduce (the fold is only bounded by 2^256 = 2p + 38).
     return fp_reduce_full(r);
@@ -275,6 +336,7 @@ inline Fp fp_sub(const Fp& a, const Fp& b) {
 }
 
 /// @brief Modular exponentiation: base^exp mod p using square-and-multiply.
+/// `exp` must be public: the time depends on its set bits.
 inline Fp fp_pow(const Fp& base, const Fp& exp) {
     Fp result = {{1, 0, 0, 0}};
     Fp cur = base;
@@ -315,21 +377,9 @@ inline Fp fp_scale(const Fp& a, uint64_t s) {
         mul64_wide(a.limbs[i], s, phi, plo);
         uint64_t c1 = 0;
         r.limbs[i] = adc64(plo, carry, 0, c1);
-        carry = phi + c1;  // small: s < 2^26 so phi < 2^26
+        carry = add64(phi, c1);  // small: s < 2^26 so phi < 2^26
     }
-    // Same carry fold as fp_mul: positional value 2^256, folded by 38 into limb 0, then the
-    // resulting 2^64-valued carry propagated limb-by-limb (the bound here is s < 2^26).
-    {
-        uint64_t addend = carry * FP_2_256_MOD_P;
-        uint64_t prop = 0;
-        r.limbs[0] = adc64(r.limbs[0], addend, 0, prop);
-        for (int i = 1; i < 4 && prop; ++i) {
-            r.limbs[i] = adc64(r.limbs[i], prop, 0, prop);
-        }
-        if (prop) {
-            r.limbs[0] = r.limbs[0] + FP_2_256_MOD_P;
-        }
-    }
+    fp_fold_carry(r, carry);
     return fp_reduce_full(r);
 }
 

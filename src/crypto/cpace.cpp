@@ -285,15 +285,9 @@ bool CPace::derive(const uint8_t* peer_share, size_t peer_share_len) {
         return false;
     }
 
-    // Reject all-zero result (low-order point check).
-    bool all_zero = true;
-    for (uint8_t b : shared) {
-        if (b != 0) {
-            all_zero = false;
-            break;
-        }
-    }
-    if (all_zero) {
+    // Reject all-zero result (low-order point check), in constant time.
+    const std::array<uint8_t, CPACE_SHARE_SIZE> zero{};
+    if (constant_time_equal(shared.data(), zero.data(), shared.size())) {
         return false;
     }
 
