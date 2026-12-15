@@ -100,19 +100,21 @@ std::vector<uint8_t> decode_resuming(SendspinDecoder& decoder, const std::vector
 
 }  // namespace
 
-// "flac: one or more complete FLAC frames": every frame in a chunk decodes, one per call, whatever
-// room the output has past one frame. Room that ends partway through a frame must not change the
-// audio: micro-flac 0.4 would write part of a frame there and keep the rest for its next calls.
+// "flac: one or more complete FLAC frames": every frame in a chunk decodes, whether the output has
+// room for all of them in one call or for only one frame at a time. Room that ends partway through
+// a frame must not change the audio: micro-flac 0.4 would write part of a frame there and keep the
+// rest for its next calls.
 TEST(Decoder, FlacChunkWithSeveralFramesDecodesEveryFrame) {
     struct Row {
         const char* name;
         size_t room;
+        int calls;
     };
     const Row rows[] = {
-        {"one frame", FLAC_FRAME_PCM_BYTES},
-        {"a frame and a half", FLAC_FRAME_PCM_BYTES * 3 / 2},
-        {"two frames and a half", FLAC_FRAME_PCM_BYTES * 5 / 2},
-        {"the whole chunk", 3 * FLAC_FRAME_PCM_BYTES},
+        {"one frame", FLAC_FRAME_PCM_BYTES, 3},
+        {"a frame and a half", FLAC_FRAME_PCM_BYTES * 3 / 2, 3},
+        {"two frames and a half", FLAC_FRAME_PCM_BYTES * 5 / 2, 2},
+        {"the whole chunk", 3 * FLAC_FRAME_PCM_BYTES, 1},
     };
     for (const Row& row : rows) {
         SCOPED_TRACE(row.name);
@@ -121,7 +123,7 @@ TEST(Decoder, FlacChunkWithSeveralFramesDecodesEveryFrame) {
         ASSERT_EQ(decoder.get_decode_buffer_size(), FLAC_FRAME_PCM_BYTES);
         int calls = 0;
         EXPECT_EQ(decode_resuming(decoder, FLAC_FRAMES, row.room, &calls), flac_source_pcm());
-        EXPECT_EQ(calls, 3);
+        EXPECT_EQ(calls, row.calls);
     }
 }
 
@@ -144,11 +146,11 @@ TEST(Decoder, FlacStreamAfterAResetDecodesOnTheSameDecoder) {
               flac_source_pcm());
 }
 
-// Each call decodes one frame, even with room for more, and reports how far it got.
-TEST(Decoder, FlacDecodesOneFramePerCall) {
+// Out of room, the decoder stops at a frame boundary and reports how far it got.
+TEST(Decoder, FlacStopsAtAFrameBoundaryWhenOutOfRoom) {
     SendspinDecoder decoder;
     start_flac(decoder);
-    std::vector<uint8_t> buffer(3 * FLAC_FRAME_PCM_BYTES);
+    std::vector<uint8_t> buffer(FLAC_FRAME_PCM_BYTES);
     size_t consumed = 0;
     size_t decoded = 0;
     ASSERT_TRUE(decoder.decode_audio_chunk(FLAC_FRAMES.data(), FLAC_FRAMES.size(), buffer.data(),
@@ -164,7 +166,7 @@ TEST(Decoder, FlacChunkEndingMidFrameIsAnError) {
     std::vector<uint8_t> buffer(3 * FLAC_FRAME_PCM_BYTES);
     size_t consumed = 0;
     size_t decoded = 0;
-    EXPECT_FALSE(decoder.decode_audio_chunk(FLAC_FRAMES.data(), FLAC_FIRST_FRAME_BYTES - 10,
+    EXPECT_FALSE(decoder.decode_audio_chunk(FLAC_FRAMES.data(), FLAC_FIRST_FRAME_BYTES + 10,
                                             buffer.data(), buffer.size(), &consumed, &decoded));
 }
 

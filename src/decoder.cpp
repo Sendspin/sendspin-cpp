@@ -179,23 +179,30 @@ bool SendspinDecoder::decode_audio_chunk(const uint8_t* data, size_t data_size,
         *decoded_size = copy;
     } else if (micro_flac::FLACDecoder* flac = this->flac_decoder();
                (flac != nullptr) && (this->current_codec_ == SendspinCodecFormat::FLAC)) {
-        // roles/player/v1.md "Codec framing": a FLAC chunk carries one or more complete frames.
-        // Decode one per call: the caller makes room for the largest frame before each call, so
-        // micro-flac (0.4 and later) never splits a frame's output across calls.
-        size_t bytes_consumed = 0;
-        size_t samples_decoded = 0;
-        auto result = flac->decode(data, data_size, output_buffer, output_buffer_size,
-                                   bytes_consumed, samples_decoded);
-        if (result != micro_flac::FLAC_DECODER_SUCCESS || bytes_consumed == 0) {
-            // Drop the stream until the next codec header, as for a header that fails. A frame
-            // in a format other than the codec header's would otherwise decode as the old one.
-            SS_LOGE(TAG, "Error decoding FLAC frame: %d; dropping the stream",
-                    static_cast<int>(result));
-            this->current_codec_ = SendspinCodecFormat::UNSUPPORTED;
-            return false;
+        // roles/player/v1.md "Codec framing": a FLAC chunk carries one or more complete frames,
+        // and micro-flac decodes one per call. Decode only while the output has room for the
+        // largest frame STREAMINFO allows, as micro-flac 0.3 required: 0.4 would write part of a
+        // frame into less room and keep the rest for its next calls. The caller grows the buffer
+        // and resumes with the rest.
+        while (*consumed < data_size &&
+               output_buffer_size - *decoded_size >= this->decode_buffer_size_) {
+            size_t bytes_consumed = 0;
+            size_t samples_decoded = 0;
+            auto result =
+                flac->decode(data + *consumed, data_size - *consumed, output_buffer + *decoded_size,
+                             output_buffer_size - *decoded_size, bytes_consumed, samples_decoded);
+            if (result != micro_flac::FLAC_DECODER_SUCCESS || bytes_consumed == 0) {
+                // Drop the stream until the next codec header, as for a header that fails. A
+                // frame in a format other than the codec header's would otherwise decode as the
+                // old one.
+                SS_LOGE(TAG, "Error decoding FLAC frame: %d; dropping the stream",
+                        static_cast<int>(result));
+                this->current_codec_ = SendspinCodecFormat::UNSUPPORTED;
+                return false;
+            }
+            *consumed += bytes_consumed;
+            *decoded_size += this->current_stream_info_.samples_to_bytes(samples_decoded);
         }
-        *consumed = bytes_consumed;
-        *decoded_size = this->current_stream_info_.samples_to_bytes(samples_decoded);
 #ifdef SENDSPIN_ENABLE_OPUS
     } else if (this->opus_decoder_buf_ && (this->current_codec_ == SendspinCodecFormat::OPUS)) {
         int output_frames = opus_decode(

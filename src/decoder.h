@@ -94,9 +94,8 @@ public:
     /// @param data_size Size of the encoded audio data in bytes.
     /// @param output_buffer Pointer to the buffer where decoded audio will be written.
     /// @param output_buffer_size Size of the output buffer in bytes.
-    /// @param[out] consumed Encoded bytes decoded. Less than data_size means the chunk isn't done
-    ///             (FLAC decodes one frame per call, and other codecs stop when the output runs out
-    ///             of room): make get_decode_buffer_size() bytes free and call again with the rest.
+    /// @param[out] consumed Encoded bytes decoded. Less than data_size means the output ran out
+    ///             of room: make get_decode_buffer_size() bytes free and call again with the rest.
     /// @param[out] decoded_size Decoded bytes written.
     /// @return False on a decode error. A FLAC error also fails every later chunk, until the
     ///         next process_header().
