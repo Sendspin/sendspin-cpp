@@ -13,7 +13,9 @@
 // limitations under the License.
 
 // Unit tests for SendspinDecoder's chunk contract (roles/player/v1.md "Codec framing"): a chunk
-// may decode to more than the output buffer holds, and the caller resumes with the rest.
+// may decode to more than the output buffer holds, and the caller resumes with the rest. The FLAC
+// tests reach the protected flac_decoder(), since whether the FLAC decoder object is kept or freed
+// shows nowhere else.
 
 #include "audio_stream_info.h"
 #include "audio_types.h"
@@ -128,8 +130,7 @@ TEST(Decoder, FlacChunkWithSeveralFramesDecodesEveryFrame) {
 }
 
 // The sync task keeps one decoder for its run and resets it between streams, so a FLAC stream that
-// follows another decodes from its own header on the same FLAC decoder (the protected
-// flac_decoder(), since a decoder object kept across streams shows nowhere else).
+// follows another decodes from its own header on the same FLAC decoder.
 TEST(Decoder, FlacStreamAfterAResetDecodesOnTheSameDecoder) {
     SendspinDecoder decoder;
     start_flac(decoder);
@@ -159,43 +160,46 @@ TEST(Decoder, FlacStopsAtAFrameBoundaryWhenOutOfRoom) {
     EXPECT_EQ(decoded, FLAC_FRAME_PCM_BYTES);
 }
 
-// A chunk that ends mid-frame is malformed: frames never span chunks.
-TEST(Decoder, FlacChunkEndingMidFrameIsAnError) {
-    SendspinDecoder decoder;
-    start_flac(decoder);
-    std::vector<uint8_t> buffer(3 * FLAC_FRAME_PCM_BYTES);
-    size_t consumed = 0;
-    size_t decoded = 0;
-    EXPECT_FALSE(decoder.decode_audio_chunk(FLAC_FRAMES.data(), FLAC_FIRST_FRAME_BYTES + 10,
-                                            buffer.data(), buffer.size(), &consumed, &decoded));
-}
-
-// The codec header fixes the stream's format. A frame in another format ends the stream, like any
-// FLAC error: the chunk and every later one fail until the next codec header. micro-flac 0.4 would
-// otherwise switch to the new format, and later frames would decode as if in the old one.
-TEST(Decoder, FlacFrameInANewFormatFailsTheStream) {
+// The codec header fixes the stream, so any FLAC error ends it: the chunk and every later one fail
+// until the next codec header. That includes a frame in another format, which micro-flac 0.4
+// would otherwise adopt, so later frames would decode as if in the old one. The error also frees
+// the FLAC decoder, whose sample buffers such a frame can grow.
+TEST(Decoder, FlacErrorFailsTheStreamUntilTheNextHeader) {
     // The fixture's first 16 samples encoded at 16 kHz, so only the sample rate differs.
     const std::vector<uint8_t> frame_16k = {
         0xff, 0xf8, 0x65, 0x08, 0x00, 0x0f, 0xd8, 0x10, 0x02, 0x47, 0x9f, 0x02,
         0x8f, 0x12, 0x11, 0x1d, 0xc4, 0x3a, 0x3a, 0xc8, 0xa4, 0x74, 0x11, 0xa8,
         0xe5, 0x24, 0x11, 0xc4, 0x49, 0xa3, 0x7c, 0x96, 0x40, 0x08, 0x84,
     };
-    SendspinDecoder decoder;
-    start_flac(decoder);
-    std::vector<uint8_t> buffer(3 * FLAC_FRAME_PCM_BYTES);
-    size_t consumed = 0;
-    size_t decoded = 0;
-    EXPECT_FALSE(decoder.decode_audio_chunk(frame_16k.data(), frame_16k.size(), buffer.data(),
-                                            buffer.size(), &consumed, &decoded));
-    EXPECT_EQ(decoder.get_current_codec(), sendspin::SendspinCodecFormat::UNSUPPORTED);
-    EXPECT_FALSE(decoder.decode_audio_chunk(FLAC_FRAMES.data(), FLAC_FRAMES.size(), buffer.data(),
-                                            buffer.size(), &consumed, &decoded));
+    struct Row {
+        const char* name;
+        std::vector<uint8_t> chunk;
+    };
+    const Row rows[] = {
+        {"a chunk ending mid-frame: frames never span chunks",
+         std::vector<uint8_t>(FLAC_FRAMES.begin(), FLAC_FRAMES.begin() + FLAC_FIRST_FRAME_BYTES + 10)},
+        {"a frame in a new format", frame_16k},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        SendspinDecoder decoder;
+        start_flac(decoder);
+        std::vector<uint8_t> buffer(3 * FLAC_FRAME_PCM_BYTES);
+        size_t consumed = 0;
+        size_t decoded = 0;
+        EXPECT_FALSE(decoder.decode_audio_chunk(row.chunk.data(), row.chunk.size(), buffer.data(),
+                                                buffer.size(), &consumed, &decoded));
+        EXPECT_EQ(decoder.get_current_codec(), sendspin::SendspinCodecFormat::UNSUPPORTED);
+        EXPECT_EQ(decoder.flac_decoder(), nullptr);
+        EXPECT_FALSE(decoder.decode_audio_chunk(FLAC_FRAMES.data(), FLAC_FRAMES.size(),
+                                                buffer.data(), buffer.size(), &consumed, &decoded));
 
-    decoder.reset_decoders();
-    start_flac(decoder);
-    int calls = 0;
-    EXPECT_EQ(decode_resuming(decoder, FLAC_FRAMES, 3 * FLAC_FRAME_PCM_BYTES, &calls),
-              flac_source_pcm());
+        decoder.reset_decoders();
+        start_flac(decoder);
+        int calls = 0;
+        EXPECT_EQ(decode_resuming(decoder, FLAC_FRAMES, 3 * FLAC_FRAME_PCM_BYTES, &calls),
+                  flac_source_pcm());
+    }
 }
 
 // A PCM chunk as long as roles/player/v1.md "Server Audio Send Constraints" allows (150 ms) fits
