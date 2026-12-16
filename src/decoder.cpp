@@ -59,11 +59,12 @@ bool SendspinDecoder::process_header(const uint8_t* data, size_t data_size, Chun
 
     switch (chunk_type) {
         case CHUNK_TYPE_FLAC_HEADER: {
-            // Constructed in its buffer on the first FLAC header; reset_decoders() readies it for
-            // each later one. micro-flac allocates the rest of its state with FLAC_MALLOC, which
-            // fails without aborting; its operator new allocations, an Ogg demuxer and stored
-            // metadata blocks, never run here, as the parser admits only a codec_header of fLaC
-            // and a last STREAMINFO block (decode_flac_codec_header() in protocol.cpp).
+            // Constructed in its buffer on the first FLAC header and on the first after a FLAC
+            // decode error freed it; reset_decoders() readies it for each later one. micro-flac
+            // allocates the rest of its state with FLAC_MALLOC, which fails without aborting; its
+            // operator new allocations, an Ogg demuxer and stored metadata blocks, never run here,
+            // as the parser admits only a codec_header of fLaC and a last STREAMINFO block
+            // (decode_flac_codec_header() in protocol.cpp).
             micro_flac::FLACDecoder* flac = this->flac_decoder();
             if (flac == nullptr) {
                 if (!this->flac_decoder_buf_.allocate(sizeof(micro_flac::FLACDecoder),
@@ -180,23 +181,29 @@ bool SendspinDecoder::decode_audio_chunk(const uint8_t* data, size_t data_size,
     } else if (micro_flac::FLACDecoder* flac = this->flac_decoder();
                (flac != nullptr) && (this->current_codec_ == SendspinCodecFormat::FLAC)) {
         // roles/player/v1.md "Codec framing": a FLAC chunk carries one or more complete frames,
-        // and micro-flac decodes one per call.
-        while (*consumed < data_size) {
+        // and micro-flac decodes one per call. Decode only while the output has room for the
+        // largest frame STREAMINFO allows, as micro-flac 0.3 required: 0.4 would write part of a
+        // frame into less room and keep the rest for its next calls. The caller grows the buffer
+        // and resumes with the rest.
+        while (*consumed < data_size &&
+               output_buffer_size - *decoded_size >= this->decode_buffer_size_) {
             size_t bytes_consumed = 0;
             size_t samples_decoded = 0;
             auto result =
                 flac->decode(data + *consumed, data_size - *consumed, output_buffer + *decoded_size,
                              output_buffer_size - *decoded_size, bytes_consumed, samples_decoded);
-
-            if (result == micro_flac::FLAC_DECODER_ERROR_OUTPUT_TOO_SMALL) {
-                break;  // No room for another frame; the caller grows the buffer and resumes.
-            }
-            if (result == micro_flac::FLAC_DECODER_NEED_MORE_DATA) {
-                SS_LOGE(TAG, "FLAC chunk ends mid-frame");
-                return false;
-            }
             if (result != micro_flac::FLAC_DECODER_SUCCESS || bytes_consumed == 0) {
-                SS_LOGE(TAG, "Error decoding FLAC frame: %d", static_cast<int>(result));
+                // Drop the stream until the next codec header, as for a header that fails. A
+                // frame in a format other than the codec header's would otherwise decode as the
+                // old one.
+                SS_LOGE(TAG, "Error decoding FLAC frame: %d; dropping the stream",
+                        static_cast<int>(result));
+                this->current_codec_ = SendspinCodecFormat::UNSUPPORTED;
+                // micro-flac 0.4 grows its sample buffers for a frame with more channels before
+                // it reports the change, and reset() keeps them. Free the decoder instead; the
+                // next FLAC header builds a new one.
+                flac->~FLACDecoder();
+                this->flac_decoder_buf_.reset();
                 return false;
             }
             *consumed += bytes_consumed;

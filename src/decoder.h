@@ -75,7 +75,8 @@ public:
     SendspinDecoder& operator=(const SendspinDecoder&) = delete;
 
     /// @brief Resets the state of the FLAC and Opus decoders, keeping their storage for the next
-    /// header of their codec; call it before each codec header's process_header()
+    /// header of their codec (a FLAC decode error frees the FLAC decoder instead); call it before
+    /// each codec header's process_header()
     void reset_decoders();
 
     /// @brief Sets up the appropriate decoder and processes the codec header (which may be a dummy
@@ -97,7 +98,8 @@ public:
     /// @param[out] consumed Encoded bytes decoded. Less than data_size means the output ran out
     ///             of room: make get_decode_buffer_size() bytes free and call again with the rest.
     /// @param[out] decoded_size Decoded bytes written.
-    /// @return False on a decode error.
+    /// @return False on a decode error. A FLAC error also fails every later chunk, until the
+    ///         next process_header().
     bool decode_audio_chunk(const uint8_t* data, size_t data_size, uint8_t* output_buffer,
                             size_t output_buffer_size, size_t* consumed, size_t* decoded_size);
 
@@ -128,7 +130,7 @@ protected:
     bool decode_dummy_header(const uint8_t* data, size_t data_size, AudioStreamInfo* stream_info);
 
     /// @brief The FLAC decoder constructed in flac_decoder_buf_, or nullptr before the first FLAC
-    /// header
+    /// header and after a FLAC decode error
     micro_flac::FLACDecoder* flac_decoder() {
         return this->flac_decoder_buf_ ? this->flac_decoder_buf_.as<micro_flac::FLACDecoder>()
                                        : nullptr;
