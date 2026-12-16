@@ -174,11 +174,14 @@ TEST(Decoder, FlacErrorFailsTheStreamUntilTheNextHeader) {
     struct Row {
         const char* name;
         std::vector<uint8_t> chunk;
+        bool fails;
     };
     const Row rows[] = {
+        {"Control: complete frames", FLAC_FRAMES, false},
         {"a chunk ending mid-frame: frames never span chunks",
-         std::vector<uint8_t>(FLAC_FRAMES.begin(), FLAC_FRAMES.begin() + FLAC_FIRST_FRAME_BYTES + 10)},
-        {"a frame in a new format", frame_16k},
+         std::vector<uint8_t>(FLAC_FRAMES.begin(), FLAC_FRAMES.begin() + FLAC_FIRST_FRAME_BYTES + 10),
+         true},
+        {"a frame in a new format", frame_16k, true},
     };
     for (const Row& row : rows) {
         SCOPED_TRACE(row.name);
@@ -187,12 +190,15 @@ TEST(Decoder, FlacErrorFailsTheStreamUntilTheNextHeader) {
         std::vector<uint8_t> buffer(3 * FLAC_FRAME_PCM_BYTES);
         size_t consumed = 0;
         size_t decoded = 0;
-        EXPECT_FALSE(decoder.decode_audio_chunk(row.chunk.data(), row.chunk.size(), buffer.data(),
-                                                buffer.size(), &consumed, &decoded));
-        EXPECT_EQ(decoder.get_current_codec(), sendspin::SendspinCodecFormat::UNSUPPORTED);
-        EXPECT_EQ(decoder.flac_decoder(), nullptr);
-        EXPECT_FALSE(decoder.decode_audio_chunk(FLAC_FRAMES.data(), FLAC_FRAMES.size(),
-                                                buffer.data(), buffer.size(), &consumed, &decoded));
+        EXPECT_EQ(decoder.decode_audio_chunk(row.chunk.data(), row.chunk.size(), buffer.data(),
+                                             buffer.size(), &consumed, &decoded),
+                  !row.fails);
+        EXPECT_EQ(decoder.get_current_codec(), row.fails ? sendspin::SendspinCodecFormat::UNSUPPORTED
+                                                         : sendspin::SendspinCodecFormat::FLAC);
+        EXPECT_EQ(decoder.flac_decoder() == nullptr, row.fails);
+        EXPECT_EQ(decoder.decode_audio_chunk(FLAC_FRAMES.data(), FLAC_FRAMES.size(), buffer.data(),
+                                             buffer.size(), &consumed, &decoded),
+                  !row.fails);
 
         decoder.reset_decoders();
         start_flac(decoder);
