@@ -100,7 +100,8 @@ public:
     /// @param output_buffer_size Size of the output buffer in bytes.
     /// @param[out] consumed Encoded bytes decoded. Less than data_size, or has_pending_output()
     ///             afterward, means the output ran out of room: make get_decode_buffer_size()
-    ///             bytes free and call again with the rest.
+    ///             bytes free and call again with the rest. The decoder keeps no copy of an Opus
+    ///             packet, so its bytes must not change until it is consumed.
     /// @param[out] decoded_size Decoded bytes written.
     /// @return False on a decode error. A FLAC error, or an Opus one that is not the packet's,
     ///         also fails every later chunk, until the next process_header().

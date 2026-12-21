@@ -42,7 +42,8 @@ public:
 
     /// @brief Creates the libopus encoder and allocates the PCM scratch buffer
     /// @param config A config validated for OPUS.
-    /// @return false on an allocation or libopus failure (logged).
+    /// @return false on an allocation or libopus failure, or a pseudostack too small for the config
+    /// (logged).
     bool init(const SourceRoleConfig& config);
 
     size_t encode(const uint8_t* in, size_t in_len, uint8_t* out, size_t out_capacity) override;

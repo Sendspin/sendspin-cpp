@@ -1459,7 +1459,7 @@ CONFIG_SENDSPIN_ENABLE_COLOR=y
 CONFIG_SENDSPIN_ENABLE_SOURCE=y
 ```
 
-The component also selects esp_websocket_client's `ESP_WS_CLIENT_SEPARATE_TX_LOCK`, so sends on an outbound connection (`connect_to()`) take their own lock rather than the one the client task holds while the receive handler waits for inbound ring space. With the source role and Opus enabled, micro-opus must stay in its thread-safe pseudostack allocation mode (the default); the build fails otherwise. The source's FLAC encoder never turns on micro-flac's LPC or Rice partitioning, so a build that needs neither elsewhere can turn off `MICRO_FLAC_ENCODER_ENABLE_LPC` (about 19 KB of flash) and `MICRO_FLAC_ENCODER_ENABLE_RICE_PARTITIONS` in Kconfig.
+The component also selects esp_websocket_client's `ESP_WS_CLIENT_SEPARATE_TX_LOCK`, so sends on an outbound connection (`connect_to()`) take their own lock rather than the one the client task holds while the receive handler waits for inbound ring space. With the source role and Opus enabled, micro-opus must stay in its thread-safe pseudostack allocation mode (the default); the build fails otherwise. Lowering `CONFIG_OPUS_PSEUDOSTACK_SIZE` below its default has limits too: in floating point the player's decoder needs at least 28672 bytes, or the build fails, and an `OPUS` source needs what micro-opus's README lists for encoding its channels and chunk duration ("Pseudostack Sizing"), or `client.start()` fails. The source's FLAC encoder never turns on micro-flac's LPC or Rice partitioning, so a build that needs neither elsewhere can turn off `MICRO_FLAC_ENCODER_ENABLE_LPC` (about 19 KB of flash) and `MICRO_FLAC_ENCODER_ENABLE_RICE_PARTITIONS` in Kconfig.
 
 ### Effect on the API
 

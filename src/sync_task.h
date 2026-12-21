@@ -341,10 +341,11 @@ protected:
     DecodeResult decode_chunk(SyncContext& sync_context);
 
     /// @brief Decodes all of the current encoded chunk into the decode buffer, growing it as the
-    /// decoder asks. On failure the buffer is left as it was, and the decoder holds nothing of the
-    /// chunk. Reads and writes only `sync_context`.
+    /// decoder asks. On failure the buffer is left as it was. Reads and writes only
+    /// `sync_context`.
     /// @return SUCCESS; ALLOCATION_FAILED when the buffer could not grow (the caller abandons
-    ///         the stream); FAILED for a chunk that does not decode.
+    ///         the stream, as the decoder may hold part of the chunk until the next codec header);
+    ///         FAILED for a chunk that does not decode, of which the decoder holds nothing.
     static DecodeResult decode_whole_chunk(SyncContext& sync_context);
 
     /// @brief Waits in IDLE for a pending codec header (is_pending_header()), starting from

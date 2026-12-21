@@ -41,7 +41,7 @@ static constexpr int64_t HARD_SYNC_SETTLE_THRESHOLD_US =
     500;  // Tighter threshold used while settling after a hard sync
 static constexpr int64_t SOFT_SYNC_THRESHOLD_US = 100;
 
-static constexpr size_t SYNC_TASK_STACK_SIZE = 6192;  // Opus uses more stack than FLAC
+static constexpr size_t SYNC_TASK_STACK_SIZE = 6192;  // Bounded in tools/stack_usage/README.md
 
 /// @brief Wait time (ms) between retries when time sync is not yet available
 static constexpr uint32_t WAIT_FOR_TIME_SYNC_MS = 15U;

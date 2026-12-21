@@ -24,6 +24,7 @@
 #endif
 
 #include <algorithm>
+#include <cinttypes>
 #include <cstring>
 
 // The source task's stack budget assumes micro-opus's per-thread pseudostack: alloca puts that
@@ -37,11 +38,41 @@ namespace sendspin {
 
 static const char* const TAG = "sendspin.source_encoder";
 
+#ifdef CONFIG_OPUS_PSEUDOSTACK_SIZE
+/// @brief The pseudostack `config`'s encode needs (micro-opus README, "Pseudostack Sizing")
+static uint32_t pseudostack_bytes_needed(const SourceRoleConfig& config) {
+#ifdef CONFIG_OPUS_FLOATING_POINT
+    static constexpr uint32_t MONO_BYTES = 36864U;
+    static constexpr uint32_t STEREO_BYTES = 61440U;
+    static constexpr uint32_t LONG_CHUNK_BYTES = 120000U;
+#else
+    static constexpr uint32_t MONO_BYTES = 32768U;
+    static constexpr uint32_t STEREO_BYTES = 49152U;
+    static constexpr uint32_t LONG_CHUNK_BYTES = 57344U;
+#endif
+    static constexpr uint32_t LONGEST_OPUS_FRAME_MS = 20U;  // CELT's; a longer chunk packs several
+    if (config.chunk_duration_ms > LONGEST_OPUS_FRAME_MS) {
+        return LONG_CHUNK_BYTES;
+    }
+    return config.channels == 1 ? MONO_BYTES : STEREO_BYTES;
+}
+#endif
+
 void OpusSourceEncoder::EncoderDeleter::operator()(OpusEncoder* encoder) const {
     opus_encoder_destroy(encoder);
 }
 
 bool OpusSourceEncoder::init(const SourceRoleConfig& config) {
+#ifdef CONFIG_OPUS_PSEUDOSTACK_SIZE
+    // libopus overruns a pseudostack that is too small rather than failing.
+    if (const uint32_t needed = pseudostack_bytes_needed(config);
+        CONFIG_OPUS_PSEUDOSTACK_SIZE < needed) {
+        SS_LOGE(TAG, "CONFIG_OPUS_PSEUDOSTACK_SIZE is %d; this Opus source needs %" PRIu32,
+                CONFIG_OPUS_PSEUDOSTACK_SIZE, needed);
+        return false;
+    }
+#endif
+
     this->bytes_per_frame_ = source_bytes_per_frame(config.channels, config.bit_depth);
 
     // RESTRICTED_CELT leaves SILK out: it keeps over 12 KB of fixed arrays on the task stack in

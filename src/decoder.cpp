@@ -21,6 +21,20 @@
 #include <cstring>
 #include <new>
 
+#ifdef SENDSPIN_ENABLE_OPUS
+// Host builds have no sdkconfig
+#if __has_include(<sdkconfig.h>)
+#include <sdkconfig.h>
+#endif
+
+// micro-opus README, "Pseudostack Sizing": a float stereo decode overruns a smaller pseudostack
+// rather than failing. In fixed point every size its Kconfig accepts is enough.
+#if defined(CONFIG_OPUS_FLOATING_POINT) && defined(CONFIG_OPUS_PSEUDOSTACK_SIZE) && \
+    CONFIG_OPUS_PSEUDOSTACK_SIZE < 28672
+#error "Opus decoding in floating point needs CONFIG_OPUS_PSEUDOSTACK_SIZE of at least 28672"
+#endif
+#endif
+
 namespace sendspin {
 
 static const char* const TAG = "sendspin.decoder";

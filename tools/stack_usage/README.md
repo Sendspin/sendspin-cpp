@@ -130,16 +130,17 @@ chain is about 4.2 KB, under every bound that reaches it, and its nesting costs 
 ## Current figures
 
 Measured on xtensa-esp32 with ESP-IDF 5.5 and GCC 14.2, at `-Os` (ESPHome's default) and `-Og`
-(ESP-IDF's default). This table and the `DEFAULT_*_STACK_SIZE` constants in
-`include/sendspin/config.h` are updated together.
+(ESP-IDF's default). This table, the `DEFAULT_*_STACK_SIZE` constants in
+`include/sendspin/config.h` and `SYNC_TASK_STACK_SIZE` in `src/sync_task.cpp` are updated together.
 
 | Task | Root | Deepest chain | -Os | -Og | Default | Chain ends in |
 | --- | --- | --- | --- | --- | --- | --- |
 | httpd | `httpd_thread` | esp_http_server's own WebSocket upgrade response (544 to 576 bytes) | 4,032 | 3,968 | 4,608 (`DEFAULT_HTTPD_STACK_SIZE`) | shared ESP-IDF tail |
 | websocket client | `esp_websocket_client_task` | library event handler (3,520 / 3,616) closing on a stalled protocol task via `fail_inbound()` through the inbound transport's close | 3,904 | 3,984 | 4,608 (`DEFAULT_WEBSOCKET_STACK_SIZE`) | shared ESP-IDF tail |
 | protocol task | task entry | as bounded: an esp_websocket_client send error into the event handler, `handle_data()`, `fail_inbound()` and `httpd_sess_trigger_close` (unreachable); reachable: a pairing confirm dropping an outbound connection whose goodbye send fails (5,936 at -Os, 6,160 at -Og) | 6,560 | 6,720 | 7,168 (`DEFAULT_PROTOCOL_TASK_STACK_SIZE`) | shared ESP-IDF tail |
+| sync task | `thread_entry()` | the Opus decode, `quant_partition()` charged one pass | 4,224 | 4,304 | 6,192 (`SYNC_TASK_STACK_SIZE` in `src/sync_task.cpp`) | shared ESP-IDF tail |
 | source, PCM | `thread_entry()` | `begin_chunk()`'s outbound acquire | 1,104 | 1,168 | 2,048 (`DEFAULT_SOURCE_TASK_STACK_SIZE`) | FreeRTOS critical-section assert |
-| source, Opus | `thread_entry()` | the Opus encode, `quant_partition()` charged one pass | 5,152 | 5,168 | 6,656 (`DEFAULT_OPUS_SOURCE_TASK_STACK_SIZE`) | shared ESP-IDF tail |
+| source, Opus | `thread_entry()` | the FLAC encode it falls back to at -Os, the Opus warm-up encode in floating point at -Og | 4,464 | 4,448 | 5,632 (`DEFAULT_OPUS_SOURCE_TASK_STACK_SIZE`) | libgcc `__divdi3` / shared ESP-IDF tail |
 | source, FLAC | `thread_entry()` | the FLAC encode through micro-flac's LPC design | 4,464 | 4,432 | 5,120 (`DEFAULT_FLAC_SOURCE_TASK_STACK_SIZE`) | libgcc `__divdi3` |
 
 Notes per task:
@@ -153,14 +154,18 @@ Notes per task:
   outbound connection never reaches the server connection's close override), but the default
   covers it anyway: 6,720 + 384 = 7,104, rounded up to 7,168. The reachable chain alone needs
   6,160 + 384 = 6,544.
+- sync task: the larger of micro-opus's fixed- and floating-point builds. With `quant_partition()`'s
+  other four levels, 4,304 + 576 + 384 = 5,264. The listener's `on_audio_output()` runs on this
+  task and is not counted; the rest of the stack, 928 bytes, is for it.
 - source, PCM: the task sends nothing itself and logs nothing. The `std::thread` entry frames
   above `thread_entry()` are not counted and come out of the rounding slack. 1,168 + 384 = 1,552,
   rounded up.
-- source, Opus: `quant_partition()` nests four levels deeper than charged, 576 bytes more, so
-  5,168 + 576 = 5,744, + 384 = 6,128. Rounding up to 6,144 would leave 16 bytes of slack for the
-  uncounted `std::thread` entry frames, so the default takes one more 512-byte step, 6,656. It
-  also covers the FLAC encode an `OPUS` config falls back to (source, FLAC below).
-- source, FLAC: the task's whole bound is the Opus encode, which a FLAC config never runs (GCC
+- source, Opus: the larger of micro-opus's fixed- and floating-point builds. In floating point the
+  graph also reaches SILK, over 18 KB that the CELT-only encoder never runs; delete the build's
+  `silk/enc_API.c.ci` before measuring. `quant_partition()` nests four levels deeper than charged,
+  576 bytes more, added here whether or not the deepest chain runs through it: 4,464 + 576 + 384 =
+  5,424, rounded up.
+- source, FLAC: the task's whole bound can be the Opus encode, which a FLAC config never runs (GCC
   devirtualizes the encoder calls speculatively, so `edges.json` cannot leave it out), so the
   FLAC chain is measured from its own root, `FlacSourceEncoder::encode()` (`tasks.json`'s
   `source_flac_encode`: 4,272 / 4,256), plus the frames above it, `thread_entry()`, `run()`,
