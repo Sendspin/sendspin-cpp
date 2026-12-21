@@ -14,17 +14,20 @@
 
 #include "source_encoder_opus.h"
 
-#include "opus_state_location.h"
 #include "pcm_byte_order.h"
 #include "platform/logging.h"
 #include "source_task.h"
 #include <opus.h>
+// Host builds have no sdkconfig
+#if __has_include(<sdkconfig.h>)
+#include <sdkconfig.h>
+#endif
 
 #include <algorithm>
 #include <cstring>
 
-// The source task's stack budget assumes micro-opus's per-thread pseudostack: alloca needs about
-// 120 KB of task stack, and the non-thread-safe pseudostack is one arena the player's decode
+// The source task's stack budget assumes micro-opus's per-thread pseudostack: alloca puts that
+// memory on the task stack, and the non-thread-safe pseudostack is one arena the player's decode
 // would race this encode over.
 #if defined(CONFIG_OPUS_USE_ALLOCA) || defined(CONFIG_OPUS_NONTHREADSAFE_PSEUDOSTACK)
 #error "The source role's Opus encoder needs micro-opus's thread-safe pseudostack allocation mode"
@@ -34,22 +37,20 @@ namespace sendspin {
 
 static const char* const TAG = "sendspin.source_encoder";
 
+void OpusSourceEncoder::EncoderDeleter::operator()(OpusEncoder* encoder) const {
+    opus_encoder_destroy(encoder);
+}
+
 bool OpusSourceEncoder::init(const SourceRoleConfig& config) {
     this->bytes_per_frame_ = source_bytes_per_frame(config.channels, config.bit_depth);
 
-    const int state_size = opus_encoder_get_size(config.channels);
-    if (state_size <= 0 ||
-        !this->encoder_state_.allocate(static_cast<size_t>(state_size), OPUS_STATE_LOCATION)) {
-        SS_LOGE(TAG, "Couldn't allocate %d bytes for the Opus encoder state", state_size);
-        return false;
-    }
-
     // RESTRICTED_LOWDELAY is CELT only: SILK keeps over 12 KB of fixed arrays on the task stack
-    // in micro-opus's float build (the ESP32 and ESP32-S3 default) and cannot encode in real time
-    // there.
-    auto* encoder = this->encoder_state_.as<OpusEncoder>();
-    int err = opus_encoder_init(encoder, static_cast<opus_int32>(config.sample_rate),
-                                config.channels, OPUS_APPLICATION_RESTRICTED_LOWDELAY);
+    // in micro-opus's float build (the ESP32-S3 default) and cannot encode in real time there.
+    int err = OPUS_OK;
+    this->encoder_.reset(opus_encoder_create(static_cast<opus_int32>(config.sample_rate),
+                                             config.channels, OPUS_APPLICATION_RESTRICTED_LOWDELAY,
+                                             &err));
+    OpusEncoder* encoder = this->encoder_.get();
     if (err == OPUS_OK) {
         err = opus_encoder_ctl(encoder,
                                OPUS_SET_BITRATE(static_cast<opus_int32>(config.opus_bitrate)));
@@ -64,8 +65,7 @@ bool OpusSourceEncoder::init(const SourceRoleConfig& config) {
         err = opus_encoder_ctl(encoder, OPUS_GET_LOOKAHEAD(&lookahead_samples));
     }
     if (err != OPUS_OK) {
-        SS_LOGE(TAG, "Couldn't initialize the Opus encoder, error %d", err);
-        this->encoder_state_.reset();
+        SS_LOGE(TAG, "Couldn't create the Opus encoder, error %d", err);
         return false;
     }
     this->lookahead_us_ =
@@ -73,7 +73,6 @@ bool OpusSourceEncoder::init(const SourceRoleConfig& config) {
 
     if (!this->pcm_scratch_.allocate(source_chunk_bytes(config), config.buffer_location)) {
         SS_LOGE(TAG, "Couldn't allocate the Opus chunk scratch buffer");
-        this->encoder_state_.reset();
         return false;
     }
     return true;
@@ -94,7 +93,7 @@ size_t OpusSourceEncoder::encode(const uint8_t* in, size_t in_len, uint8_t* out,
     const auto capacity =
         static_cast<opus_int32>(std::min(out_capacity, static_cast<size_t>(MAX_PACKET_BYTES)));
     const opus_int32 written =
-        opus_encode(this->encoder_state_.as<OpusEncoder>(), this->pcm_scratch_.as<opus_int16>(),
+        opus_encode(this->encoder_.get(), this->pcm_scratch_.as<opus_int16>(),
                     static_cast<int>(in_len / this->bytes_per_frame_), out, capacity);
     if (written <= 0) {
         if (!this->failing_) {
@@ -117,7 +116,7 @@ void OpusSourceEncoder::warm_up() {
     uint8_t packet[WARM_UP_PACKET_BYTES];
     std::memset(this->pcm_scratch_.data(), 0, this->pcm_scratch_.size());
     const opus_int32 written =
-        opus_encode(this->encoder_state_.as<OpusEncoder>(), this->pcm_scratch_.as<opus_int16>(),
+        opus_encode(this->encoder_.get(), this->pcm_scratch_.as<opus_int16>(),
                     static_cast<int>(this->pcm_scratch_.size() / this->bytes_per_frame_), packet,
                     static_cast<opus_int32>(WARM_UP_PACKET_BYTES));
     if (written <= 0) {
@@ -127,7 +126,7 @@ void OpusSourceEncoder::warm_up() {
 }
 
 void OpusSourceEncoder::reset() {
-    opus_encoder_ctl(this->encoder_state_.as<OpusEncoder>(), OPUS_RESET_STATE);
+    opus_encoder_ctl(this->encoder_.get(), OPUS_RESET_STATE);
 }
 
 }  // namespace sendspin
