@@ -13,9 +13,7 @@
 // limitations under the License.
 
 // Unit tests for SendspinDecoder's chunk contract (roles/player/v1.md "Codec framing"): a chunk
-// may decode to more than the output buffer holds, and the caller resumes with the rest. The FLAC
-// tests reach the protected flac_decoder(), since whether the FLAC decoder object is kept or freed
-// shows nowhere else.
+// may decode to more than the output buffer holds, and the caller resumes with the rest.
 
 #include "audio_stream_info.h"
 #include "audio_types.h"
@@ -81,13 +79,14 @@ void start_flac(SendspinDecoder& decoder) {
 }
 
 /// Decodes `chunk` the way the sync task does: `room` bytes of output per call, resuming with
-/// whatever the previous call left unconsumed. Returns the decoded audio and the call count.
+/// whatever the previous call left unconsumed or the decoder still holds. Returns the decoded
+/// audio and the call count.
 std::vector<uint8_t> decode_resuming(SendspinDecoder& decoder, const std::vector<uint8_t>& chunk,
                                      size_t room, int* calls) {
     std::vector<uint8_t> out;
     size_t offset = 0;
     *calls = 0;
-    while (offset < chunk.size() && *calls < 10) {
+    while ((offset < chunk.size() || decoder.has_pending_output()) && *calls < 20) {
         std::vector<uint8_t> buffer(room);
         size_t consumed = 0;
         size_t decoded = 0;
@@ -103,9 +102,8 @@ std::vector<uint8_t> decode_resuming(SendspinDecoder& decoder, const std::vector
 }  // namespace
 
 // "flac: one or more complete FLAC frames": every frame in a chunk decodes, whether the output has
-// room for all of them in one call or for only one frame at a time. Room that ends partway through
-// a frame must not change the audio: micro-flac 0.4 would write part of a frame there and keep the
-// rest for its next calls.
+// room for all of them in one call or for less than one. Room that ends partway through a frame
+// splits it, and the next call outputs the rest first.
 TEST(Decoder, FlacChunkWithSeveralFramesDecodesEveryFrame) {
     struct Row {
         const char* name;
@@ -113,9 +111,10 @@ TEST(Decoder, FlacChunkWithSeveralFramesDecodesEveryFrame) {
         int calls;
     };
     const Row rows[] = {
+        {"half a frame", FLAC_FRAME_PCM_BYTES / 2, 6},
         {"one frame", FLAC_FRAME_PCM_BYTES, 3},
-        {"a frame and a half", FLAC_FRAME_PCM_BYTES * 3 / 2, 3},
-        {"two frames and a half", FLAC_FRAME_PCM_BYTES * 5 / 2, 2},
+        {"a frame and a half: the second frame splits", FLAC_FRAME_PCM_BYTES * 3 / 2, 2},
+        {"two frames and a half: the last frame splits", FLAC_FRAME_PCM_BYTES * 5 / 2, 2},
         {"the whole chunk", 3 * FLAC_FRAME_PCM_BYTES, 1},
     };
     for (const Row& row : rows) {
@@ -130,7 +129,8 @@ TEST(Decoder, FlacChunkWithSeveralFramesDecodesEveryFrame) {
 }
 
 // The sync task keeps one decoder for its run and resets it between streams, so a FLAC stream that
-// follows another decodes from its own header on the same FLAC decoder.
+// follows another decodes from its own header on the same FLAC decoder (the protected
+// flac_decoder(), since a decoder object kept across streams shows nowhere else).
 TEST(Decoder, FlacStreamAfterAResetDecodesOnTheSameDecoder) {
     SendspinDecoder decoder;
     start_flac(decoder);
@@ -147,23 +147,23 @@ TEST(Decoder, FlacStreamAfterAResetDecodesOnTheSameDecoder) {
               flac_source_pcm());
 }
 
-// Out of room, the decoder stops at a frame boundary and reports how far it got.
-TEST(Decoder, FlacStopsAtAFrameBoundaryWhenOutOfRoom) {
+// Out of room partway through a frame, the decoder counts the split frame as consumed, fills the
+// room and holds the rest of the frame.
+TEST(Decoder, FlacSplitsAFrameWhenOutOfRoom) {
     SendspinDecoder decoder;
     start_flac(decoder);
-    std::vector<uint8_t> buffer(FLAC_FRAME_PCM_BYTES);
+    std::vector<uint8_t> buffer(FLAC_FRAME_PCM_BYTES * 3 / 2);
     size_t consumed = 0;
     size_t decoded = 0;
     ASSERT_TRUE(decoder.decode_audio_chunk(FLAC_FRAMES.data(), FLAC_FRAMES.size(), buffer.data(),
                                            buffer.size(), &consumed, &decoded));
-    EXPECT_EQ(consumed, FLAC_FIRST_FRAME_BYTES);
-    EXPECT_EQ(decoded, FLAC_FRAME_PCM_BYTES);
+    EXPECT_EQ(consumed, 68U);  // The second frame's end; see FLAC_FRAMES
+    EXPECT_EQ(decoded, buffer.size());
+    EXPECT_TRUE(decoder.has_pending_output());
 }
 
 // The codec header fixes the stream, so any FLAC error ends it: the chunk and every later one fail
-// until the next codec header. That includes a frame in another format, which micro-flac 0.4
-// would otherwise adopt, so later frames would decode as if in the old one. The error also frees
-// the FLAC decoder, whose sample buffers such a frame can grow.
+// until the next codec header.
 TEST(Decoder, FlacErrorFailsTheStreamUntilTheNextHeader) {
     // The fixture's first 16 samples encoded at 16 kHz, so only the sample rate differs.
     const std::vector<uint8_t> frame_16k = {
@@ -195,7 +195,6 @@ TEST(Decoder, FlacErrorFailsTheStreamUntilTheNextHeader) {
                   !row.fails);
         EXPECT_EQ(decoder.get_current_codec(), row.fails ? sendspin::SendspinCodecFormat::UNSUPPORTED
                                                          : sendspin::SendspinCodecFormat::FLAC);
-        EXPECT_EQ(decoder.flac_decoder() == nullptr, row.fails);
         EXPECT_EQ(decoder.decode_audio_chunk(FLAC_FRAMES.data(), FLAC_FRAMES.size(), buffer.data(),
                                              buffer.size(), &consumed, &decoded),
                   !row.fails);
@@ -429,4 +428,29 @@ TEST(SyncTaskDecodeWholeChunk, DecodesEveryFrameOrLeavesTheBufferEmpty) {
                       0);
         }
     }
+}
+
+// A chunk that fails with part of a split frame still in the decoder drops that part too, so the
+// next chunk decodes to its own audio alone.
+TEST(SyncTaskDecodeWholeChunk, FailedChunkLeavesNothingForTheNext) {
+    // 78 frames of 16 samples: 156 ms at 8 kHz, past the 150 ms a chunk may hold.
+    std::vector<uint8_t> overlong;
+    for (int i = 0; i < 26; ++i) {
+        overlong.insert(overlong.end(), FLAC_FRAMES.begin(), FLAC_FRAMES.end());
+    }
+    SyncContext context;
+    // Half a frame of extra room, so every call ends partway through a frame.
+    ASSERT_NO_FATAL_FAILURE(start_context(context, FLAC_HEADER, sendspin::CHUNK_TYPE_FLAC_HEADER,
+                                          FLAC_FRAME_PCM_BYTES / 2));
+    std::vector<uint32_t> overlong_item = chunk_item(overlong);
+    context.encoded_item = overlong_item.data();
+    ASSERT_EQ(SyncTask::decode_whole_chunk(context), sendspin::DecodeResult::FAILED);
+    EXPECT_FALSE(context.decoder->has_pending_output());
+
+    std::vector<uint32_t> next_item = chunk_item(FLAC_FRAMES);
+    context.encoded_item = next_item.data();
+    ASSERT_EQ(SyncTask::decode_whole_chunk(context), sendspin::DecodeResult::SUCCESS);
+    const std::vector<uint8_t> pcm = flac_source_pcm();
+    ASSERT_EQ(context.decode_buffer.available(), pcm.size());
+    EXPECT_EQ(std::memcmp(context.decode_buffer.get_buffer_start(), pcm.data(), pcm.size()), 0);
 }

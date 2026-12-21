@@ -790,7 +790,8 @@ DecodeResult SyncTask::decode_whole_chunk(SyncContext& sync_context) {
     // roles/player/v1.md "Server Audio Send Constraints": no chunk is longer than 150 ms, which
     // also caps the buffer at 150 ms plus one decoder unit.
     const size_t max_produced = sync_context.current_stream_info.ms_to_bytes(MAX_AUDIO_CHUNK_MS);
-    while (remaining > 0 && produced <= max_produced) {
+    while ((remaining > 0 || sync_context.decoder->has_pending_output()) &&
+           produced <= max_produced) {
         // Room for the decoder's next unit, plus the spare frame soft sync inserts into.
         const size_t unit_size = sync_context.decoder->get_decode_buffer_size();
         const size_t needed_free = unit_size + sync_context.bytes_per_frame;
@@ -817,7 +818,8 @@ DecodeResult SyncTask::decode_whole_chunk(SyncContext& sync_context) {
 
         // A call with the room it asked for that neither progressed nor raised its estimate
         // would repeat forever.
-        if (consumed == 0 && sync_context.decoder->get_decode_buffer_size() == unit_size) {
+        if (consumed == 0 && decoded_size == 0 &&
+            sync_context.decoder->get_decode_buffer_size() == unit_size) {
             break;
         }
     }
@@ -827,6 +829,19 @@ DecodeResult SyncTask::decode_whole_chunk(SyncContext& sync_context) {
     }
     // All or nothing. The buffer was empty on entry, so this drops just this chunk's output.
     sync_context.decode_buffer.decrease_buffer_length(produced);
+    // Drop the rest of a frame the decoder split too, or the next chunk would start with it. The
+    // emptied buffer has room for a whole decoder unit.
+    while (sync_context.decoder->has_pending_output()) {
+        size_t consumed = 0;
+        size_t decoded_size = 0;
+        if (!sync_context.decoder->decode_audio_chunk(
+                input, 0, sync_context.decode_buffer.get_buffer_end(),
+                sync_context.decode_buffer.free() - sync_context.bytes_per_frame, &consumed,
+                &decoded_size) ||
+            decoded_size == 0) {
+            break;
+        }
+    }
     if (grow_failed) {
         return DecodeResult::ALLOCATION_FAILED;
     }
