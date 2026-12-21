@@ -166,7 +166,7 @@ function(sendspin_configure_host TARGET_LIB SOURCE_DIR)
         FetchContent_Declare(
             noise_c
             GIT_REPOSITORY https://github.com/esphome-libs/noise-c.git
-            GIT_TAG        v0.1.13
+            GIT_TAG        v0.1.32
             GIT_SHALLOW    TRUE
         )
         FetchContent_GetProperties(noise_c)
