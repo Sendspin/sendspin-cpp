@@ -40,7 +40,6 @@ namespace sendspin {
 /// is exactly one legal Opus frame, libopus's sample rates and bitrate and complexity ranges, and
 /// the 1 or 2 channels roles/source/v1.md "client-stream/start source object" allows
 static bool validate_opus_config(const SourceRoleConfig& config) {
-    static constexpr uint32_t OPUS_SAMPLE_RATES[] = {8000, 12000, 16000, 24000, 48000};
     // Opus frame durations within the chunk bounds of roles/source/v1.md "Source Audio Chunks
     // (Binary)", up to the 60 ms whose packet at MAX_OPUS_BITRATE still fits
     // OpusSourceEncoder::MAX_PACKET_BYTES (libopus also takes 80, 100, and 120 ms)
@@ -53,7 +52,7 @@ static bool validate_opus_config(const SourceRoleConfig& config) {
         SS_LOGE(TAG, "Rejecting source config: opus is not compiled in (SENDSPIN_ENABLE_OPUS)");
         valid = false;
     }
-    if (!contains(OPUS_SAMPLE_RATES, config.sample_rate)) {
+    if (!is_opus_sample_rate(config.sample_rate)) {
         SS_LOGE(TAG,
                 "Rejecting source config: opus sample_rate must be 8000, 12000, 16000, 24000, or "
                 "48000 (got %" PRIu32 ")",

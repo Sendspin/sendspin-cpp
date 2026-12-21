@@ -24,7 +24,6 @@
 #endif
 
 #include <algorithm>
-#include <cinttypes>
 #include <cstring>
 
 // The source task's stack budget assumes micro-opus's per-thread pseudostack: alloca puts that
@@ -38,37 +37,40 @@ namespace sendspin {
 
 static const char* const TAG = "sendspin.source_encoder";
 
-#ifdef CONFIG_OPUS_PSEUDOSTACK_SIZE
-/// @brief The pseudostack `config`'s encode needs (micro-opus README, "Pseudostack Sizing")
-static uint32_t pseudostack_bytes_needed(const SourceRoleConfig& config) {
-#ifdef CONFIG_OPUS_FLOATING_POINT
-    static constexpr uint32_t MONO_BYTES = 36864U;
-    static constexpr uint32_t STEREO_BYTES = 61440U;
-    static constexpr uint32_t LONG_CHUNK_BYTES = 120000U;
-#else
-    static constexpr uint32_t MONO_BYTES = 32768U;
-    static constexpr uint32_t STEREO_BYTES = 49152U;
-    static constexpr uint32_t LONG_CHUNK_BYTES = 57344U;
-#endif
-    static constexpr uint32_t LONGEST_OPUS_FRAME_MS = 20U;  // CELT's; a longer chunk packs several
-    if (config.chunk_duration_ms > LONGEST_OPUS_FRAME_MS) {
-        return LONG_CHUNK_BYTES;
-    }
-    return config.channels == 1 ? MONO_BYTES : STEREO_BYTES;
-}
-#endif
-
 void OpusSourceEncoder::EncoderDeleter::operator()(OpusEncoder* encoder) const {
     opus_encoder_destroy(encoder);
 }
 
+bool OpusSourceEncoder::pseudostack_fits(uint32_t pseudostack_bytes, const SourceRoleConfig& config,
+                                         bool floating_point) {
+    struct Needs {
+        uint32_t mono;
+        uint32_t stereo;
+        uint32_t long_chunk;  // Any chunk that packs several frames
+    };
+    static constexpr Needs FIXED_NEEDS{.mono = 32768, .stereo = 49152, .long_chunk = 57344};
+    static constexpr Needs FLOATING_NEEDS{.mono = 36864, .stereo = 61440, .long_chunk = 120000};
+    static constexpr uint32_t LONGEST_CELT_FRAME_MS = 20U;
+
+    const Needs& needs = floating_point ? FLOATING_NEEDS : FIXED_NEEDS;
+    if (config.chunk_duration_ms > LONGEST_CELT_FRAME_MS) {
+        return pseudostack_bytes >= needs.long_chunk;
+    }
+    return pseudostack_bytes >= (config.channels == 1 ? needs.mono : needs.stereo);
+}
+
 bool OpusSourceEncoder::init(const SourceRoleConfig& config) {
 #ifdef CONFIG_OPUS_PSEUDOSTACK_SIZE
-    // libopus overruns a pseudostack that is too small rather than failing.
-    if (const uint32_t needed = pseudostack_bytes_needed(config);
-        CONFIG_OPUS_PSEUDOSTACK_SIZE < needed) {
-        SS_LOGE(TAG, "CONFIG_OPUS_PSEUDOSTACK_SIZE is %d; this Opus source needs %" PRIu32,
-                CONFIG_OPUS_PSEUDOSTACK_SIZE, needed);
+#ifdef CONFIG_OPUS_FLOATING_POINT
+    static constexpr bool FLOATING_POINT = true;
+#else
+    static constexpr bool FLOATING_POINT = false;
+#endif
+    if (!pseudostack_fits(CONFIG_OPUS_PSEUDOSTACK_SIZE, config, FLOATING_POINT)) {
+        SS_LOGE(TAG,
+                "CONFIG_OPUS_PSEUDOSTACK_SIZE (%d) is too small for this Opus source; see "
+                "\"Pseudostack Sizing\" in micro-opus's README",
+                CONFIG_OPUS_PSEUDOSTACK_SIZE);
         return false;
     }
 #endif

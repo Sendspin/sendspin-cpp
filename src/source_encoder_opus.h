@@ -46,6 +46,11 @@ public:
     /// (logged).
     bool init(const SourceRoleConfig& config);
 
+    /// @brief Whether `config`'s encode fits a micro-opus pseudostack of `pseudostack_bytes`
+    /// (micro-opus README, "Pseudostack Sizing"); libopus overruns one that is too small
+    static bool pseudostack_fits(uint32_t pseudostack_bytes, const SourceRoleConfig& config,
+                                 bool floating_point);
+
     size_t encode(const uint8_t* in, size_t in_len, uint8_t* out, size_t out_capacity) override;
 
     int64_t lookahead_us() const override {

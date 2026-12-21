@@ -27,6 +27,11 @@
 #include <sdkconfig.h>
 #endif
 
+// alloca puts at least 16 KB on the sync task's stack (SYNC_TASK_STACK_SIZE).
+#ifdef CONFIG_OPUS_USE_ALLOCA
+#error "The player's Opus decoder needs one of micro-opus's pseudostack allocation modes"
+#endif
+
 // micro-opus README, "Pseudostack Sizing": a float stereo decode overruns a smaller pseudostack
 // rather than failing. In fixed point every size its Kconfig accepts is enough.
 #if defined(CONFIG_OPUS_FLOATING_POINT) && defined(CONFIG_OPUS_PSEUDOSTACK_SIZE) && \

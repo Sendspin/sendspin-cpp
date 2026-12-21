@@ -98,9 +98,8 @@ those on the deepest path. The ones the current tree reaches, and how deep each 
 
 - CELT's `quant_partition` calls itself once per band split, with `LM` one lower each time, so
   at the 20 ms frame size (`LM` 3) it nests five deep where the total charges one: up to 4 x 144
-  bytes more on the sync task's decode and on the source task's Opus encode; the source task's
-  default for an `OPUS` config (`DEFAULT_OPUS_SOURCE_TASK_STACK_SIZE`) adds that margin to its
-  bound.
+  bytes more on the sync task's decode and on the source task's Opus encode. The notes for both
+  tasks (see [Current figures](#current-figures)) add that margin to their bounds.
 - `opus_decode_frame` and `opus_decode_native` call themselves at most once, for a transition
   or packet-loss frame with no data, which takes the concealment path rather than the band
   decode the total charges.
@@ -176,13 +175,15 @@ Notes per task:
 
 ## Margin and rounding
 
-Every chain except the PCM and FLAC source tasks' ends in a shared ESP-IDF tail of about 2.7 KB:
-an allocation or lwIP call into an error log line through newlib's `vfprintf` (800 bytes alone),
-its lock and an assert, whose last ~500 bytes are a fatal path.
+Every chain except the PCM and FLAC source tasks', and the Opus source task's at `-Os`, ends in a
+shared ESP-IDF tail of about 2.7 KB: an allocation or lwIP call into an error log line through
+newlib's `vfprintf` (800 bytes alone), its lock and an assert, whose last ~500 bytes are a fatal
+path.
 
-Each default adds 384 bytes to the larger of the two totals: the FreeRTOS exception frame and
-coprocessor save area (`XT_STK_FRMSZ` 192: `XtExcFrame` 112, the MAC16 save 48, and 32 for the
-interruptee's base save area and nested-function space; `XT_CP_SIZE` 96), and 96 bytes for the
+Each default in `config.h` adds 384 bytes to the larger of the two totals: the FreeRTOS exception
+frame and coprocessor save area (`XT_STK_FRMSZ` 192: `XtExcFrame` 112, the MAC16 save 48, and 32 for
+the interruptee's base save area and nested-function space; `XT_CP_SIZE` 96), and 96 bytes for the
 fixed costs outside any frame (`vPortTaskWrapper`'s 32 under `FREERTOS_TASK_FUNCTION_WRAPPER`, the
 16-byte overflow canary, 16 of thread-local storage, up to 15 of save-area alignment). The sum is
-rounded up to a 512-byte multiple, whose remainder is the only slack.
+rounded up to a 512-byte multiple, whose remainder is the only slack. `SYNC_TASK_STACK_SIZE` is not
+rounded to its bound: it leaves room for the listener's `on_audio_output()`.

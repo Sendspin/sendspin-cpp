@@ -571,6 +571,12 @@ static constexpr uint16_t MAX_OUTPUT_DELAY_MS = 5000U;
 static constexpr uint8_t MAX_AUDIO_CHANNELS = 8;
 static constexpr uint8_t MAX_OPUS_CHANNELS = 2;
 
+/// @brief Whether libopus encodes from and decodes to `sample_rate`
+inline bool is_opus_sample_rate(uint32_t sample_rate) {
+    static constexpr std::array<uint32_t, 5> RATES = {8000, 12000, 16000, 24000, 48000};
+    return std::find(RATES.begin(), RATES.end(), sample_rate) != RATES.end();
+}
+
 /// @brief Player state reported by the client to the server in client/state messages
 struct ClientPlayerStateObject {
     std::optional<uint8_t> volume;
