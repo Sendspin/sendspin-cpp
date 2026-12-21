@@ -19,7 +19,7 @@
 
 #include "sendspin/types.h"
 
-// The CONFIG_OPUS_* tests below and in the Opus sources that include this header need the
+// The CONFIG_OPUS_* tests below and in the Opus source that includes this header need the
 // sdkconfig regardless of include order; host builds have none and take the defaults
 #if __has_include(<sdkconfig.h>)
 #include <sdkconfig.h>
@@ -27,10 +27,9 @@
 
 namespace sendspin {
 
-// Mirrors micro-opus's CONFIG_OPUS_STATE_MEMORY_PREFERENCE, which covers only state that
-// opus_*_create() allocates: the player's decoder and the source's encoder use the *_init()
-// variants and own the buffer, and take the same placement rule. The strict *_ONLY modes become
-// a soft preference; the state is only tens of KB.
+// Mirrors micro-opus's CONFIG_OPUS_STATE_MEMORY_PREFERENCE, which covers only state micro-opus
+// allocates: the source's encoder uses opus_encoder_init() on a buffer it owns, and takes the same
+// placement rule. The strict *_ONLY modes become a soft preference; the state is only tens of KB.
 #if defined(CONFIG_OPUS_STATE_PREFER_INTERNAL) || defined(CONFIG_OPUS_STATE_INTERNAL_ONLY)
 constexpr MemoryLocation OPUS_STATE_LOCATION = MemoryLocation::PREFER_INTERNAL;
 #else
