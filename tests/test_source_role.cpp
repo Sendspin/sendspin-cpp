@@ -1731,6 +1731,39 @@ TEST(SourceOpusEncoder, LookaheadIsCeltOnlyAtEveryRate) {
     EXPECT_EQ(at16k.lookahead_us(), 2500);
 }
 
+// micro-opus README, "Pseudostack Sizing": what an encode needs of the pseudostack depends on its
+// channels, on whether its chunk outgrows one 20 ms frame, and on the build's arithmetic.
+TEST(SourceOpusEncoder, PseudostackMustHoldTheEncode) {
+    struct Row {
+        const char* name;
+        uint8_t channels;
+        uint32_t chunk_ms;
+        bool floating_point;
+        uint32_t least_bytes;
+    };
+    const Row rows[] = {
+        {"mono, fixed point", 1, 20, false, 32768},
+        {"stereo, fixed point", 2, 20, false, 49152},
+        {"mono over 20 ms, fixed point", 1, 40, false, 57344},
+        {"stereo over 20 ms, fixed point", 2, 60, false, 57344},
+        {"mono, floating point", 1, 20, true, 36864},
+        {"stereo, floating point", 2, 20, true, 61440},
+        {"mono over 20 ms, floating point", 1, 40, true, 120000},
+        {"stereo over 20 ms, floating point", 2, 60, true, 120000},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        SourceRoleConfig config = make_opus_config();
+        config.channels = row.channels;
+        config.chunk_duration_ms = row.chunk_ms;
+        EXPECT_TRUE(
+            OpusSourceEncoder::pseudostack_fits(row.least_bytes, config, row.floating_point))
+            << "Control: exactly enough";
+        EXPECT_FALSE(
+            OpusSourceEncoder::pseudostack_fits(row.least_bytes - 1, config, row.floating_point));
+    }
+}
+
 // Where the PCM sits does not change the packet: assembled in input_buffer() as the task does,
 // or in place behind a chunk header (in == out, not int16-aligned), it encodes as from a separate
 // buffer. Anything but one full chunk is refused.

@@ -98,9 +98,8 @@ those on the deepest path. The ones the current tree reaches, and how deep each 
 
 - CELT's `quant_partition` calls itself once per band split, with `LM` one lower each time, so
   at the 20 ms frame size (`LM` 3) it nests five deep where the total charges one: up to 4 x 144
-  bytes more on the sync task's decode and on the source task's Opus encode; the source task's
-  default for an `OPUS` config (`DEFAULT_OPUS_SOURCE_TASK_STACK_SIZE`) adds that margin to its
-  bound.
+  bytes more on the sync task's decode and on the source task's Opus encode. The notes for both
+  tasks (see [Current figures](#current-figures)) add that margin to their bounds.
 - `opus_decode_frame` and `opus_decode_native` call themselves at most once, for a transition
   or packet-loss frame with no data, which takes the concealment path rather than the band
   decode the total charges.
@@ -130,16 +129,17 @@ chain is about 4.2 KB, under every bound that reaches it, and its nesting costs 
 ## Current figures
 
 Measured on xtensa-esp32 with ESP-IDF 5.5 and GCC 14.2, at `-Os` (ESPHome's default) and `-Og`
-(ESP-IDF's default). This table and the `DEFAULT_*_STACK_SIZE` constants in
-`include/sendspin/config.h` are updated together.
+(ESP-IDF's default). This table, the `DEFAULT_*_STACK_SIZE` constants in
+`include/sendspin/config.h` and `SYNC_TASK_STACK_SIZE` in `src/sync_task.cpp` are updated together.
 
 | Task | Root | Deepest chain | -Os | -Og | Default | Chain ends in |
 | --- | --- | --- | --- | --- | --- | --- |
 | httpd | `httpd_thread` | esp_http_server's own WebSocket upgrade response (544 to 576 bytes) | 4,032 | 3,968 | 4,608 (`DEFAULT_HTTPD_STACK_SIZE`) | shared ESP-IDF tail |
 | websocket client | `esp_websocket_client_task` | library event handler (3,520 / 3,616) closing on a stalled protocol task via `fail_inbound()` through the inbound transport's close | 3,904 | 3,984 | 4,608 (`DEFAULT_WEBSOCKET_STACK_SIZE`) | shared ESP-IDF tail |
 | protocol task | task entry | as bounded: an esp_websocket_client send error into the event handler, `handle_data()`, `fail_inbound()` and `httpd_sess_trigger_close` (unreachable); reachable: a pairing confirm dropping an outbound connection whose goodbye send fails (5,936 at -Os, 6,160 at -Og) | 6,560 | 6,720 | 7,168 (`DEFAULT_PROTOCOL_TASK_STACK_SIZE`) | shared ESP-IDF tail |
+| sync task | `thread_entry()` | the Opus decode, `quant_partition()` charged one pass | 4,224 | 4,304 | 6,192 (`SYNC_TASK_STACK_SIZE` in `src/sync_task.cpp`) | shared ESP-IDF tail |
 | source, PCM | `thread_entry()` | `begin_chunk()`'s outbound acquire | 1,104 | 1,168 | 2,048 (`DEFAULT_SOURCE_TASK_STACK_SIZE`) | FreeRTOS critical-section assert |
-| source, Opus | `thread_entry()` | the Opus encode, `quant_partition()` charged one pass | 5,152 | 5,168 | 6,656 (`DEFAULT_OPUS_SOURCE_TASK_STACK_SIZE`) | shared ESP-IDF tail |
+| source, Opus | `thread_entry()` | the FLAC encode it falls back to at -Os, the Opus warm-up encode in floating point at -Og | 4,464 | 4,448 | 5,632 (`DEFAULT_OPUS_SOURCE_TASK_STACK_SIZE`) | libgcc `__divdi3` / shared ESP-IDF tail |
 | source, FLAC | `thread_entry()` | the FLAC encode through micro-flac's LPC design | 4,464 | 4,432 | 5,120 (`DEFAULT_FLAC_SOURCE_TASK_STACK_SIZE`) | libgcc `__divdi3` |
 
 Notes per task:
@@ -153,14 +153,18 @@ Notes per task:
   outbound connection never reaches the server connection's close override), but the default
   covers it anyway: 6,720 + 384 = 7,104, rounded up to 7,168. The reachable chain alone needs
   6,160 + 384 = 6,544.
+- sync task: the larger of micro-opus's fixed- and floating-point builds. With `quant_partition()`'s
+  other four levels, 4,304 + 576 + 384 = 5,264. The listener's `on_audio_output()` runs on this
+  task and is not counted; the rest of the stack, 928 bytes, is for it.
 - source, PCM: the task sends nothing itself and logs nothing. The `std::thread` entry frames
   above `thread_entry()` are not counted and come out of the rounding slack. 1,168 + 384 = 1,552,
   rounded up.
-- source, Opus: `quant_partition()` nests four levels deeper than charged, 576 bytes more, so
-  5,168 + 576 = 5,744, + 384 = 6,128. Rounding up to 6,144 would leave 16 bytes of slack for the
-  uncounted `std::thread` entry frames, so the default takes one more 512-byte step, 6,656. It
-  also covers the FLAC encode an `OPUS` config falls back to (source, FLAC below).
-- source, FLAC: the task's whole bound is the Opus encode, which a FLAC config never runs (GCC
+- source, Opus: the larger of micro-opus's fixed- and floating-point builds. In floating point the
+  graph also reaches SILK, over 18 KB that the CELT-only encoder never runs; delete the build's
+  `silk/enc_API.c.ci` before measuring. `quant_partition()` nests four levels deeper than charged,
+  576 bytes more, added here whether or not the deepest chain runs through it: 4,464 + 576 + 384 =
+  5,424, rounded up.
+- source, FLAC: the task's whole bound can be the Opus encode, which a FLAC config never runs (GCC
   devirtualizes the encoder calls speculatively, so `edges.json` cannot leave it out), so the
   FLAC chain is measured from its own root, `FlacSourceEncoder::encode()` (`tasks.json`'s
   `source_flac_encode`: 4,272 / 4,256), plus the frames above it, `thread_entry()`, `run()`,
@@ -171,13 +175,15 @@ Notes per task:
 
 ## Margin and rounding
 
-Every chain except the PCM and FLAC source tasks' ends in a shared ESP-IDF tail of about 2.7 KB:
-an allocation or lwIP call into an error log line through newlib's `vfprintf` (800 bytes alone),
-its lock and an assert, whose last ~500 bytes are a fatal path.
+Every chain except the PCM and FLAC source tasks', and the Opus source task's at `-Os`, ends in a
+shared ESP-IDF tail of about 2.7 KB: an allocation or lwIP call into an error log line through
+newlib's `vfprintf` (800 bytes alone), its lock and an assert, whose last ~500 bytes are a fatal
+path.
 
-Each default adds 384 bytes to the larger of the two totals: the FreeRTOS exception frame and
-coprocessor save area (`XT_STK_FRMSZ` 192: `XtExcFrame` 112, the MAC16 save 48, and 32 for the
-interruptee's base save area and nested-function space; `XT_CP_SIZE` 96), and 96 bytes for the
+Each default in `config.h` adds 384 bytes to the larger of the two totals: the FreeRTOS exception
+frame and coprocessor save area (`XT_STK_FRMSZ` 192: `XtExcFrame` 112, the MAC16 save 48, and 32 for
+the interruptee's base save area and nested-function space; `XT_CP_SIZE` 96), and 96 bytes for the
 fixed costs outside any frame (`vPortTaskWrapper`'s 32 under `FREERTOS_TASK_FUNCTION_WRAPPER`, the
 16-byte overflow canary, 16 of thread-local storage, up to 15 of save-area alignment). The sum is
-rounded up to a 512-byte multiple, whose remainder is the only slack.
+rounded up to a 512-byte multiple, whose remainder is the only slack. `SYNC_TASK_STACK_SIZE` is not
+rounded to its bound: it leaves room for the listener's `on_audio_output()`.

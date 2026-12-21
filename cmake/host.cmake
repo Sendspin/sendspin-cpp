@@ -93,7 +93,7 @@ function(sendspin_configure_host TARGET_LIB SOURCE_DIR)
         FetchContent_Declare(
             micro_opus
             GIT_REPOSITORY https://github.com/esphome-libs/micro-opus.git
-            GIT_TAG        v0.3.5
+            GIT_TAG        v0.6.2
             GIT_SUBMODULES "lib/opus" "lib/micro-ogg-demuxer"
         )
         # micro-opus's default thread-safe pseudostack keeps its per-thread state in pthread TLS,

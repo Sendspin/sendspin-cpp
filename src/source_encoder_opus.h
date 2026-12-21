@@ -21,6 +21,11 @@
 #include "sendspin/config.h"
 #include "source_encoder.h"
 
+#include <memory>
+
+// Forward declaration of the libopus C encoder handle to avoid exposing opus.h
+struct OpusEncoder;
+
 namespace sendspin {
 
 /**
@@ -35,10 +40,16 @@ public:
     /// above any accepted config's worst case (512 kbit/s x 60 ms = 3840 bytes)
     static constexpr size_t MAX_PACKET_BYTES = 4000U;
 
-    /// @brief Allocates and initializes the libopus encoder state and the PCM scratch buffer
+    /// @brief Creates the libopus encoder and allocates the PCM scratch buffer
     /// @param config A config validated for OPUS.
-    /// @return false on an allocation or libopus failure (logged).
+    /// @return false on an allocation or libopus failure, or a pseudostack too small for the config
+    /// (logged).
     bool init(const SourceRoleConfig& config);
+
+    /// @brief Whether `config`'s encode fits a micro-opus pseudostack of `pseudostack_bytes`
+    /// (micro-opus README, "Pseudostack Sizing"); libopus overruns one that is too small
+    static bool pseudostack_fits(uint32_t pseudostack_bytes, const SourceRoleConfig& config,
+                                 bool floating_point);
 
     size_t encode(const uint8_t* in, size_t in_len, uint8_t* out, size_t out_capacity) override;
 
@@ -57,11 +68,17 @@ public:
     void warm_up() override;
 
 private:
+    struct EncoderDeleter {
+        void operator()(OpusEncoder* encoder) const;
+    };
+
     // Struct fields
-    /// libopus encoder state, sized by opus_encoder_get_size() and placed by OPUS_STATE_LOCATION
-    PlatformBuffer encoder_state_;
     /// The chunk under encode, aligned for libopus's int16 input; also input_buffer()
     PlatformBuffer pcm_scratch_;
+
+    // Pointer fields
+    /// Allocated by libopus, placed by micro-opus's CONFIG_OPUS_STATE_MEMORY_PREFERENCE
+    std::unique_ptr<OpusEncoder, EncoderDeleter> encoder_;
 
     // 64-bit fields
     /// Encoder delay in us, from OPUS_GET_LOOKAHEAD at init

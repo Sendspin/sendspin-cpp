@@ -748,7 +748,7 @@ struct SourceRoleConfig {
 
     /// @brief Source task stack size in bytes for an OPUS config (ESP-IDF only). Derived in
     /// tools/stack_usage/README.md.
-    static constexpr size_t DEFAULT_OPUS_SOURCE_TASK_STACK_SIZE = 6656U;
+    static constexpr size_t DEFAULT_OPUS_SOURCE_TASK_STACK_SIZE = 5632U;
 
     /// @brief Source task stack size in bytes for a FLAC config (ESP-IDF only). Derived in
     /// tools/stack_usage/README.md.
@@ -808,7 +808,8 @@ struct SourceRoleConfig {
     /// to one that does not list flac (roles/source/v1.md "server/hello source@v1 support object").
     /// FLAC costs the micro-flac encoder (about 2 KB) and a chunk of scratch. OPUS costs that FLAC
     /// encoder too, plus the Opus encoder state and the source task's own micro-opus scratch arena
-    /// (about 120 KB, PSRAM-preferring, allocated before the first opus chunk is encoded).
+    /// (CONFIG_OPUS_PSEUDOSTACK_SIZE, PSRAM-preferring, allocated before the first opus chunk is
+    /// encoded).
     SendspinCodecFormat codec{SendspinCodecFormat::PCM};
 
     /// @brief Opus encoder complexity, at most MAX_OPUS_COMPLEXITY. Ignored (and not validated)

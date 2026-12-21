@@ -99,7 +99,8 @@ Each `test_*.cpp` file covers one unit of cross-platform logic:
 - `test_controller_role.cpp`: the controller role's `Impl` filling its public state, every
   field and the supported-commands list, from a parsed one.
 - `test_decoder.cpp`: `SendspinDecoder` chunk decoding per codec (multi-frame FLAC, PCM at the
-  spec maximum, an Opus packet longer than the estimate) and the sync task's whole-chunk decode.
+  spec maximum, an Opus packet longer than the output, Opus errors) and the sync task's whole-chunk
+  decode.
 - `test_visualizer_role.cpp`: `decode_visualizer_message()` and the visualizer role's negotiation
   and dispatch, the stream each `stream/start` reports and the starts that fold into a later one,
   the held events a teardown overtakes, the spectrum bins `start()` reserves, a frame handed to

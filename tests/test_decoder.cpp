@@ -241,7 +241,7 @@ namespace {
 #ifdef SENDSPIN_ENABLE_OPUS
 constexpr int OPUS_FRAMES_40_MS = 1920;  // 40 ms at 48 kHz
 
-/// One 40 ms Opus packet of 48 kHz stereo silence, twice the 20 ms the decoder first sizes for.
+/// One 40 ms Opus packet of a 48 kHz stereo ramp, twice the 20 ms the decode buffer starts with.
 std::vector<uint8_t> opus_packet_40_ms() {
     int error = OPUS_OK;
     OpusEncoder* encoder = opus_encoder_create(48000, 2, OPUS_APPLICATION_AUDIO, &error);
@@ -249,7 +249,10 @@ std::vector<uint8_t> opus_packet_40_ms() {
     if (encoder == nullptr) {
         return {};
     }
-    const std::vector<int16_t> pcm(OPUS_FRAMES_40_MS * 2, 0);
+    std::vector<int16_t> pcm(OPUS_FRAMES_40_MS * 2);
+    for (size_t i = 0; i < pcm.size(); ++i) {
+        pcm[i] = static_cast<int16_t>((i * 97 % 8000) - 4000);
+    }
     std::vector<uint8_t> packet(4000);
     const int packet_size = opus_encode(encoder, pcm.data(), OPUS_FRAMES_40_MS, packet.data(),
                                         static_cast<opus_int32>(packet.size()));
@@ -267,74 +270,99 @@ const sendspin::DummyHeader STEREO_48K_HEADER{
 }  // namespace
 
 #ifdef SENDSPIN_ENABLE_OPUS
-// An Opus packet longer than the 20 ms the decoder first sizes for consumes nothing and raises the
-// estimate; with that much room the same packet then decodes whole.
-TEST(Decoder, OpusPacketLongerThanTheEstimateRaisesItAndDecodesOnRetry) {
-    const std::vector<uint8_t> packet = opus_packet_40_ms();
-    ASSERT_FALSE(packet.empty());
+namespace {
 
-    SendspinDecoder decoder;
+/// Starts an Opus stream the way the sync task does at each codec header.
+void start_opus(SendspinDecoder& decoder, uint32_t sample_rate, uint8_t channels) {
+    const sendspin::DummyHeader header{
+        .sample_rate = sample_rate, .bits_per_sample = 16, .channels = channels};
     AudioStreamInfo info;
-    ASSERT_TRUE(decoder.process_header(reinterpret_cast<const uint8_t*>(&STEREO_48K_HEADER),
-                                       sizeof(STEREO_48K_HEADER),
+    decoder.reset_decoders();
+    ASSERT_TRUE(decoder.process_header(reinterpret_cast<const uint8_t*>(&header), sizeof(header),
                                        sendspin::CHUNK_TYPE_OPUS_DUMMY_HEADER, &info));
-    const size_t first_estimate = decoder.get_decode_buffer_size();
-
-    std::vector<uint8_t> buffer(first_estimate);
-    size_t consumed = 0;
-    size_t decoded = 0;
-    ASSERT_TRUE(decoder.decode_audio_chunk(packet.data(), packet.size(), buffer.data(),
-                                           buffer.size(), &consumed, &decoded));
-    EXPECT_EQ(consumed, 0U);
-    EXPECT_EQ(decoded, 0U);
-    ASSERT_GT(decoder.get_decode_buffer_size(), first_estimate);
-
-    buffer.resize(decoder.get_decode_buffer_size());
-    ASSERT_TRUE(decoder.decode_audio_chunk(packet.data(), packet.size(), buffer.data(),
-                                           buffer.size(), &consumed, &decoded));
-    EXPECT_EQ(consumed, packet.size());
-    EXPECT_EQ(decoded, info.frames_to_bytes(OPUS_FRAMES_40_MS));
 }
 
-// The sync task resets its decoder at every codec header, an in-place format change included, so
-// the Opus state is initialized again in the storage it already holds when that is large enough and
-// grown when it is not. Reached: the protected opus_decoder_buf_, since storage kept across headers
-// shows nowhere else.
-TEST(Decoder, OpusStateGrowsForMoreChannelsAndIsKeptForFewer) {
+}  // namespace
+
+// An Opus packet longer than the output decodes over several calls, each given the same packet, to
+// the audio one call with room for all of it writes.
+TEST(Decoder, OpusPacketDecodesWhateverTheRoom) {
     const std::vector<uint8_t> packet = opus_packet_40_ms();
     ASSERT_FALSE(packet.empty());
-    const size_t mono_state = static_cast<size_t>(opus_decoder_get_size(1));
-    const size_t stereo_state = static_cast<size_t>(opus_decoder_get_size(2));
-    struct Row {
-        const char* name;
-        uint8_t channels;
-        size_t state_size;
-    };
-    const Row rows[] = {
-        {"mono, the first header", 1, mono_state},
-        {"stereo after mono: grown", 2, stereo_state},
-        {"mono after stereo: kept", 1, stereo_state},
-    };
+    constexpr size_t BYTES_20_MS = 3840;
+    int calls = 0;
+    SendspinDecoder whole;
+    start_opus(whole, 48000, 2);
+    ASSERT_EQ(whole.get_decode_buffer_size(), BYTES_20_MS);
+    const std::vector<uint8_t> expected = decode_resuming(whole, packet, 2 * BYTES_20_MS, &calls);
+    ASSERT_EQ(expected.size(), 2 * BYTES_20_MS);
+    EXPECT_EQ(calls, 1);
 
+    for (const size_t room : {BYTES_20_MS, BYTES_20_MS * 3 / 2}) {
+        SCOPED_TRACE(room);
+        SendspinDecoder decoder;
+        start_opus(decoder, 48000, 2);
+        EXPECT_EQ(decode_resuming(decoder, packet, room, &calls), expected);
+        EXPECT_EQ(calls, 2);
+    }
+}
+
+// The sync task keeps one decoder for its run, so an Opus stream that follows another decodes in
+// its own format, even when the stream before it ended with a packet part decoded.
+TEST(Decoder, OpusStreamAfterAPartDecodedPacketDecodesInItsOwnFormat) {
+    const std::vector<uint8_t> packet = opus_packet_40_ms();
+    ASSERT_FALSE(packet.empty());
     SendspinDecoder decoder;
-    for (const Row& row : rows) {
-        SCOPED_TRACE(row.name);
-        const sendspin::DummyHeader header{
-            .sample_rate = 48000, .bits_per_sample = 16, .channels = row.channels};
-        AudioStreamInfo info;
-        decoder.reset_decoders();
-        ASSERT_TRUE(decoder.process_header(reinterpret_cast<const uint8_t*>(&header),
-                                           sizeof(header), sendspin::CHUNK_TYPE_OPUS_DUMMY_HEADER,
-                                           &info));
-        EXPECT_EQ(decoder.opus_decoder_buf_.size(), row.state_size);
+    for (const uint8_t channels : {uint8_t{1}, uint8_t{2}, uint8_t{1}}) {
+        SCOPED_TRACE(static_cast<int>(channels));
+        start_opus(decoder, 48000, channels);
+        const size_t bytes = static_cast<size_t>(OPUS_FRAMES_40_MS) * channels * sizeof(int16_t);
+        int calls = 0;
+        EXPECT_EQ(decode_resuming(decoder, packet, bytes, &calls).size(), bytes);
+        EXPECT_EQ(calls, 1);
 
-        std::vector<uint8_t> buffer(info.frames_to_bytes(OPUS_FRAMES_40_MS));
+        std::vector<uint8_t> buffer(decoder.get_decode_buffer_size());
         size_t consumed = 0;
         size_t decoded = 0;
         ASSERT_TRUE(decoder.decode_audio_chunk(packet.data(), packet.size(), buffer.data(),
                                                buffer.size(), &consumed, &decoded));
-        EXPECT_EQ(consumed, packet.size());
-        EXPECT_EQ(decoded, info.frames_to_bytes(OPUS_FRAMES_40_MS));
+        ASSERT_EQ(consumed, 0U);
+    }
+}
+
+// A packet that does not decode is dropped alone; an error every packet would repeat ends the
+// stream.
+TEST(Decoder, OpusErrorDropsThePacketOrTheStream) {
+    const std::vector<uint8_t> packet = opus_packet_40_ms();
+    ASSERT_FALSE(packet.empty());
+    struct Row {
+        const char* name;
+        uint32_t sample_rate;
+        std::vector<uint8_t> chunk;
+        bool decodes;
+        bool stream_continues;
+    };
+    const Row rows[] = {
+        {"Control: a valid packet", 48000, packet, true, true},
+        {"a packet of no frames (RFC 6716 section 3.2.5)", 48000, {0xff, 0x00}, false, true},
+        {"a sample rate Opus does not decode to", 44100, packet, false, false},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        SendspinDecoder decoder;
+        start_opus(decoder, row.sample_rate, 2);
+        std::vector<uint8_t> buffer(2 * decoder.get_decode_buffer_size());
+        size_t consumed = 0;
+        size_t decoded = 0;
+        EXPECT_EQ(decoder.decode_audio_chunk(row.chunk.data(), row.chunk.size(), buffer.data(),
+                                             buffer.size(), &consumed, &decoded),
+                  row.decodes);
+        EXPECT_EQ(decoder.get_current_codec(), row.stream_continues
+                                                   ? sendspin::SendspinCodecFormat::OPUS
+                                                   : sendspin::SendspinCodecFormat::UNSUPPORTED);
+        EXPECT_EQ(decoder.decode_audio_chunk(packet.data(), packet.size(), buffer.data(),
+                                             buffer.size(), &consumed, &decoded),
+                  row.stream_continues);
     }
 }
 #endif
@@ -400,7 +428,7 @@ TEST(SyncTaskDecodeWholeChunk, DecodesEveryFrameOrLeavesTheBufferEmpty) {
         {"FLAC chunk ending mid-frame", &FLAC_HEADER, sendspin::CHUNK_TYPE_FLAC_HEADER,
          std::vector<uint8_t>(FLAC_FRAMES.begin(), FLAC_FRAMES.end() - 10), 0},
 #ifdef SENDSPIN_ENABLE_OPUS
-        {"Control: 40 ms Opus packet grows the 20 ms buffer and retries", &stereo_48k_header,
+        {"Control: 40 ms Opus packet decodes over two calls as the buffer grows", &stereo_48k_header,
          sendspin::CHUNK_TYPE_OPUS_DUMMY_HEADER, opus_packet, 7680},
 #endif
         {"Control: PCM chunk of 150 ms", &stereo_48k_header,

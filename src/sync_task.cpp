@@ -41,7 +41,7 @@ static constexpr int64_t HARD_SYNC_SETTLE_THRESHOLD_US =
     500;  // Tighter threshold used while settling after a hard sync
 static constexpr int64_t SOFT_SYNC_THRESHOLD_US = 100;
 
-static constexpr size_t SYNC_TASK_STACK_SIZE = 6192;  // Opus uses more stack than FLAC
+static constexpr size_t SYNC_TASK_STACK_SIZE = 6192;  // Bounded in tools/stack_usage/README.md
 
 /// @brief Wait time (ms) between retries when time sync is not yet available
 static constexpr uint32_t WAIT_FOR_TIME_SYNC_MS = 15U;
@@ -713,9 +713,9 @@ DecodeResult SyncTask::decode_chunk(SyncContext& sync_context) {
                 sync_context.silence_remaining = 0;
             }
 
-            // Create or resize the decode buffer using the decoder's current required size
-            // estimate; some codecs (for example, Opus) may require this to grow later. One extra
-            // frame is reserved past the decoded data for soft-sync frame insertion.
+            // Create or resize the decode buffer for one decoder unit; decode_whole_chunk() grows
+            // it for chunks that decode to more. One extra frame is reserved past the decoded data
+            // for soft-sync frame insertion.
             size_t needed =
                 sync_context.decoder->get_decode_buffer_size() + sync_context.bytes_per_frame;
             if (!sync_context.decode_buffer.is_allocated()) {
@@ -793,8 +793,8 @@ DecodeResult SyncTask::decode_whole_chunk(SyncContext& sync_context) {
     while ((remaining > 0 || sync_context.decoder->has_pending_output()) &&
            produced <= max_produced) {
         // Room for the decoder's next unit, plus the spare frame soft sync inserts into.
-        const size_t unit_size = sync_context.decoder->get_decode_buffer_size();
-        const size_t needed_free = unit_size + sync_context.bytes_per_frame;
+        const size_t needed_free =
+            sync_context.decoder->get_decode_buffer_size() + sync_context.bytes_per_frame;
         if (sync_context.decode_buffer.free() < needed_free &&
             !sync_context.decode_buffer.reallocate(sync_context.decode_buffer.available() +
                                                    needed_free)) {
@@ -816,10 +816,8 @@ DecodeResult SyncTask::decode_whole_chunk(SyncContext& sync_context) {
         input += consumed;
         remaining -= consumed;
 
-        // A call with the room it asked for that neither progressed nor raised its estimate
-        // would repeat forever.
-        if (consumed == 0 && decoded_size == 0 &&
-            sync_context.decoder->get_decode_buffer_size() == unit_size) {
+        // A call with the room it asked for that made no progress would repeat forever.
+        if (consumed == 0 && decoded_size == 0) {
             break;
         }
     }

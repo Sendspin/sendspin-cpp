@@ -14,13 +14,31 @@
 
 #include "decoder.h"
 
-#include "opus_state_location.h"
 #include "pcm_byte_order.h"
 #include "platform/logging.h"
 
 #include <algorithm>
 #include <cstring>
 #include <new>
+
+#ifdef SENDSPIN_ENABLE_OPUS
+// Host builds have no sdkconfig
+#if __has_include(<sdkconfig.h>)
+#include <sdkconfig.h>
+#endif
+
+// alloca puts at least 16 KB on the sync task's stack (SYNC_TASK_STACK_SIZE).
+#ifdef CONFIG_OPUS_USE_ALLOCA
+#error "The player's Opus decoder needs one of micro-opus's pseudostack allocation modes"
+#endif
+
+// micro-opus README, "Pseudostack Sizing": a float stereo decode overruns a smaller pseudostack
+// rather than failing. In fixed point every size its Kconfig accepts is enough.
+#if defined(CONFIG_OPUS_FLOATING_POINT) && defined(CONFIG_OPUS_PSEUDOSTACK_SIZE) && \
+    CONFIG_OPUS_PSEUDOSTACK_SIZE < 28672
+#error "Opus decoding in floating point needs CONFIG_OPUS_PSEUDOSTACK_SIZE of at least 28672"
+#endif
+#endif
 
 namespace sendspin {
 
@@ -42,7 +60,7 @@ SendspinDecoder::~SendspinDecoder() {
 }
 
 void SendspinDecoder::reset_decoders() {
-    // process_header() initializes the kept Opus state again.
+    // process_header() resets the Opus decoder for each stream.
     if (micro_flac::FLACDecoder* flac = this->flac_decoder()) {
         flac->reset();
     }
@@ -109,27 +127,10 @@ bool SendspinDecoder::process_header(const uint8_t* data, size_t data_size, Chun
                 return false;
             }
 
-            size_t opus_size = opus_decoder_get_size(stream_info->get_channels());
-            if (this->opus_decoder_buf_.size() < opus_size &&
-                !this->opus_decoder_buf_.allocate(opus_size, OPUS_STATE_LOCATION)) {
-                SS_LOGE(TAG, "Failed to allocate %zu bytes for OPUS decoder", opus_size);
-                return false;
-            }
-
-            auto decoder_error =
-                opus_decoder_init(this->opus_decoder_buf_.as<OpusDecoder>(),
-                                  stream_info->get_sample_rate(), stream_info->get_channels());
-
-            if (decoder_error != OPUS_OK) {
-                SS_LOGE(TAG, "Failed to create OPUS decoder, error %d", decoder_error);
-                return false;
-            }
-
-            // Opus packets are almost always a single 20ms frame, so size the decode buffer for
-            // that. decode_audio_chunk() raises this estimate (up to the 120ms spec maximum) the
-            // first time it sees a larger packet, signalling the caller to grow its buffer.
-            static constexpr uint32_t OPUS_TYPICAL_FRAME_MS = 20U;
-            this->decode_buffer_size_ = stream_info->ms_to_bytes(OPUS_TYPICAL_FRAME_MS);
+            // Also drops a packet the previous stream left partly decoded. The decoder allocates
+            // its state at the first packet and keeps it for later streams.
+            this->opus_decoder_.reset(stream_info->get_sample_rate(), stream_info->get_channels());
+            this->decode_buffer_size_ = this->opus_decoder_.get_pcm_format().min_output_bytes();
             this->current_stream_info_ = *stream_info;
             this->current_codec_ = SendspinCodecFormat::OPUS;
             break;
@@ -208,25 +209,22 @@ bool SendspinDecoder::decode_audio_chunk(const uint8_t* data, size_t data_size,
             *decoded_size += this->current_stream_info_.samples_to_bytes(samples_decoded);
         }
 #ifdef SENDSPIN_ENABLE_OPUS
-    } else if (this->opus_decoder_buf_ && (this->current_codec_ == SendspinCodecFormat::OPUS)) {
-        int output_frames = opus_decode(
-            this->opus_decoder_buf_.as<OpusDecoder>(), data, data_size, (int16_t*)output_buffer,
-            this->current_stream_info_.bytes_to_frames(output_buffer_size), 0);
-        if (output_frames == OPUS_BUFFER_TOO_SMALL) {
-            // The buffer is sized for a typical 20ms frame. Raise the estimate to the Opus
-            // maximum (120ms) and consume nothing, so the caller grows the buffer and resumes.
-            static constexpr uint32_t OPUS_MAX_FRAME_MS = 120U;
-            this->decode_buffer_size_ = this->current_stream_info_.ms_to_bytes(OPUS_MAX_FRAME_MS);
-            SS_LOGD(TAG, "Opus packet exceeds decode buffer; raising estimate to %zu bytes",
-                    this->decode_buffer_size_);
-            return true;
-        }
-        if (output_frames < 0) {
-            SS_LOGE(TAG, "Error decoding opus chunk: %d", output_frames);
+    } else if (this->current_codec_ == SendspinCodecFormat::OPUS) {
+        // A packet longer than the output is written over several calls. *consumed stays 0 until
+        // the last one, so the caller passes the same packet again.
+        const auto result = this->opus_decoder_.decode(
+            data, data_size, output_buffer, output_buffer_size, *decoded_size, *consumed);
+        if (result == micro_opus::OPUS_PACKET_DECODER_ERROR_DECODE_FAILED) {
+            SS_LOGE(TAG, "Error decoding Opus packet");
             return false;
         }
-        *consumed = data_size;
-        *decoded_size = this->current_stream_info_.frames_to_bytes(output_frames);
+        if (result != micro_opus::OPUS_PACKET_DECODER_SUCCESS) {
+            // An error the next packet would repeat, such as a failed allocation or an unsupported
+            // sample rate: drop the stream until the next codec header, as for a header that fails.
+            SS_LOGE(TAG, "Opus decoder failed: %d; dropping the stream", static_cast<int>(result));
+            this->current_codec_ = SendspinCodecFormat::UNSUPPORTED;
+            return false;
+        }
         pcm16_le_to_from_host(output_buffer, *decoded_size);
 #endif
     } else {

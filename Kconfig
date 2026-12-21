@@ -31,7 +31,9 @@ menu "sendspin-cpp"
             source role (opus streams). Opus is covered by third-party patents (see the
             player and source role specs); disable to drop the codec and its dependency.
             The source role's encoder needs micro-opus's thread-safe pseudostack
-            allocation mode (the default).
+            allocation mode (the default); the player role's decoder cannot use
+            alloca, and can use the non-thread-safe mode only if no other task in the
+            firmware uses micro-opus.
 
     config SENDSPIN_ENABLE_CONTROLLER
         bool "Enable controller role"
