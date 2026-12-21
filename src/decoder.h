@@ -50,8 +50,8 @@ static constexpr uint8_t OPUS_DECODED_BITS_PER_SAMPLE = 16U;
  * 1. Call process_header() with the first chunk to initialize the codec and stream info
  * 2. Allocate an output buffer of at least get_decode_buffer_size() bytes
  * 3. Call decode_audio_chunk() for each encoded chunk. While it consumes less than the whole
- *    chunk, keep what it decoded, make at least get_decode_buffer_size() bytes free, and call
- *    again with the rest.
+ *    chunk or has_pending_output(), keep what it decoded, make at least get_decode_buffer_size()
+ *    bytes free, and call again with the rest, which may be empty.
  * 4. Call reset_decoders() when the stream ends or a new stream starts
  *
  * @code
@@ -90,16 +90,25 @@ public:
                         AudioStreamInfo* stream_info);
 
     /// @brief Decodes an encoded audio chunk into a caller-provided buffer.
+    /// @details get_decode_buffer_size() bytes of room is enough for any codec; FLAC and PCM make
+    /// progress with room for one sample frame.
     /// @param data Pointer to the encoded audio data.
-    /// @param data_size Size of the encoded audio data in bytes.
+    /// @param data_size Size of the encoded audio data in bytes; 0 only to output what
+    ///        has_pending_output() holds.
     /// @param output_buffer Pointer to the buffer where decoded audio will be written.
     /// @param output_buffer_size Size of the output buffer in bytes.
-    /// @param[out] consumed Encoded bytes decoded. Less than data_size means the output ran out
-    ///             of room: make get_decode_buffer_size() bytes free and call again with the rest.
+    /// @param[out] consumed Encoded bytes decoded. Less than data_size, or has_pending_output()
+    ///             afterward, means the output ran out of room: make get_decode_buffer_size()
+    ///             bytes free and call again with the rest.
     /// @param[out] decoded_size Decoded bytes written.
-    /// @return False on a decode error.
+    /// @return False on a decode error. A FLAC error also fails every later chunk, until the
+    ///         next process_header().
     bool decode_audio_chunk(const uint8_t* data, size_t data_size, uint8_t* output_buffer,
                             size_t output_buffer_size, size_t* consumed, size_t* decoded_size);
+
+    /// @brief Whether the decoder holds the rest of a FLAC frame that the last
+    /// decode_audio_chunk() call had no room to output
+    bool has_pending_output() const;
 
     /// @brief Returns the currently active codec format.
     /// @return The codec format in use for decoding.
@@ -108,9 +117,9 @@ public:
     }
 
     /// @brief Returns the size to allocate for the decoded-output buffer.
-    /// @details The free space decode_audio_chunk() needs to make progress: one maximum-size FLAC
-    /// frame, MAX_AUDIO_CHUNK_MS of PCM, or one Opus packet (20 ms, raised to 120 ms on a larger
-    /// packet).
+    /// @details The free space to make before each decode_audio_chunk() call: one maximum-size
+    /// FLAC frame, MAX_AUDIO_CHUNK_MS of PCM, or one Opus packet (20 ms, raised to 120 ms on a
+    /// larger packet).
     /// @return Required decoded-output buffer size in bytes.
     size_t get_decode_buffer_size() const {
         return this->decode_buffer_size_;
@@ -130,6 +139,10 @@ protected:
     /// @brief The FLAC decoder constructed in flac_decoder_buf_, or nullptr before the first FLAC
     /// header
     micro_flac::FLACDecoder* flac_decoder() {
+        return this->flac_decoder_buf_ ? this->flac_decoder_buf_.as<micro_flac::FLACDecoder>()
+                                       : nullptr;
+    }
+    const micro_flac::FLACDecoder* flac_decoder() const {
         return this->flac_decoder_buf_ ? this->flac_decoder_buf_.as<micro_flac::FLACDecoder>()
                                        : nullptr;
     }

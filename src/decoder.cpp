@@ -157,8 +157,8 @@ bool SendspinDecoder::process_header(const uint8_t* data, size_t data_size, Chun
 bool SendspinDecoder::decode_audio_chunk(const uint8_t* data, size_t data_size,
                                          uint8_t* output_buffer, size_t output_buffer_size,
                                          size_t* consumed, size_t* decoded_size) {
-    if (data == nullptr || data_size == 0 || output_buffer == nullptr || consumed == nullptr ||
-        decoded_size == nullptr) {
+    if (data == nullptr || (data_size == 0 && !this->has_pending_output()) ||
+        output_buffer == nullptr || consumed == nullptr || decoded_size == nullptr) {
         SS_LOGE(TAG, "Invalid data passed to decode_audio_chunk");
         return false;
     }
@@ -179,24 +179,29 @@ bool SendspinDecoder::decode_audio_chunk(const uint8_t* data, size_t data_size,
         *decoded_size = copy;
     } else if (micro_flac::FLACDecoder* flac = this->flac_decoder();
                (flac != nullptr) && (this->current_codec_ == SendspinCodecFormat::FLAC)) {
-        // roles/player/v1.md "Codec framing": a FLAC chunk carries one or more complete frames,
-        // and micro-flac decodes one per call.
-        while (*consumed < data_size) {
+        // roles/player/v1.md "Codec framing": a FLAC chunk carries one or more complete frames.
+        // micro-flac writes as many of a frame's samples as fit and outputs the rest on its next
+        // calls, so decode until the input and its pending output are done or the room is.
+        const size_t frame_bytes = this->current_stream_info_.frames_to_bytes(1);
+        while ((*consumed < data_size || flac->get_pending_samples() > 0) &&
+               output_buffer_size - *decoded_size >= frame_bytes) {
             size_t bytes_consumed = 0;
             size_t samples_decoded = 0;
             auto result =
                 flac->decode(data + *consumed, data_size - *consumed, output_buffer + *decoded_size,
                              output_buffer_size - *decoded_size, bytes_consumed, samples_decoded);
-
-            if (result == micro_flac::FLAC_DECODER_ERROR_OUTPUT_TOO_SMALL) {
-                break;  // No room for another frame; the caller grows the buffer and resumes.
-            }
-            if (result == micro_flac::FLAC_DECODER_NEED_MORE_DATA) {
-                SS_LOGE(TAG, "FLAC chunk ends mid-frame");
-                return false;
-            }
-            if (result != micro_flac::FLAC_DECODER_SUCCESS || bytes_consumed == 0) {
-                SS_LOGE(TAG, "Error decoding FLAC frame: %d", static_cast<int>(result));
+            if (result != micro_flac::FLAC_DECODER_SUCCESS ||
+                (bytes_consumed == 0 && samples_decoded == 0)) {
+                // Drop the stream until the next codec header, as for a header that fails. A frame
+                // in a format other than the codec header's fails before micro-flac allocates for
+                // it.
+                if (result == micro_flac::FLAC_DECODER_NEED_MORE_DATA) {
+                    SS_LOGE(TAG, "FLAC chunk ends mid-frame; dropping the stream");
+                } else {
+                    SS_LOGE(TAG, "Error decoding FLAC frame: %d; dropping the stream",
+                            static_cast<int>(result));
+                }
+                this->current_codec_ = SendspinCodecFormat::UNSUPPORTED;
                 return false;
             }
             *consumed += bytes_consumed;
@@ -229,6 +234,12 @@ bool SendspinDecoder::decode_audio_chunk(const uint8_t* data, size_t data_size,
     }
 
     return true;
+}
+
+bool SendspinDecoder::has_pending_output() const {
+    const micro_flac::FLACDecoder* flac = this->flac_decoder();
+    return flac != nullptr && this->current_codec_ == SendspinCodecFormat::FLAC &&
+           flac->get_pending_samples() > 0;
 }
 
 bool SendspinDecoder::decode_dummy_header(const uint8_t* data, size_t data_size,
