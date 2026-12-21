@@ -44,11 +44,12 @@ void OpusSourceEncoder::EncoderDeleter::operator()(OpusEncoder* encoder) const {
 bool OpusSourceEncoder::init(const SourceRoleConfig& config) {
     this->bytes_per_frame_ = source_bytes_per_frame(config.channels, config.bit_depth);
 
-    // RESTRICTED_LOWDELAY is CELT only: SILK keeps over 12 KB of fixed arrays on the task stack
-    // in micro-opus's float build (the ESP32-S3 default) and cannot encode in real time there.
+    // RESTRICTED_CELT leaves SILK out: it keeps over 12 KB of fixed arrays on the task stack in
+    // micro-opus's float build (the ESP32-S3 default), cannot encode in real time there, and would
+    // take about two thirds of the encoder state.
     int err = OPUS_OK;
     this->encoder_.reset(opus_encoder_create(static_cast<opus_int32>(config.sample_rate),
-                                             config.channels, OPUS_APPLICATION_RESTRICTED_LOWDELAY,
+                                             config.channels, OPUS_APPLICATION_RESTRICTED_CELT,
                                              &err));
     OpusEncoder* encoder = this->encoder_.get();
     if (err == OPUS_OK) {
