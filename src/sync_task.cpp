@@ -824,7 +824,8 @@ DecodeResult SyncTask::decode_whole_chunk(SyncContext& sync_context) {
         }
     }
 
-    if (remaining == 0 && produced <= max_produced) {
+    // The buffer can fail to grow with all input read but the rest of a split frame still held.
+    if (remaining == 0 && !sync_context.decoder->has_pending_output() && produced <= max_produced) {
         return DecodeResult::SUCCESS;
     }
     // All or nothing. The buffer was empty on entry, so this drops just this chunk's output.
