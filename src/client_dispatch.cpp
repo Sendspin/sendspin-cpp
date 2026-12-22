@@ -156,12 +156,7 @@ uint32_t SendspinClient::protocol_tick() {
     }
 
     // 3. The newest client/state snapshot, sent to every admitted connection that can take it.
-    {
-        ClientStateMessage snapshot;
-        if (this->protocol_task_->take_state(snapshot)) {
-            this->adopt_client_state(snapshot);
-        }
-    }
+    this->adopt_client_state();
 
     // 4. client/init on the outbound connections whose upgrade completed: the server says
     //    nothing before it, so it goes ahead of the receive pass.
@@ -758,8 +753,12 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
             const bool take_player =
                 this->player_ &&
                 role_accepts_traffic(*this->connection_manager_, conn, SendspinRole::PLAYER);
+            // roles/player/v1.md "client/state player object": a set_multichannel_group this
+            // connection does not take is ignored, its group unvalidated.
+            const bool takes_multichannel_group = this->takes_multichannel_group(*conn);
             ServerCommandMessage cmd_msg;
             ParseOutcome player_outcome = ParseOutcome::IGNORED;
+            std::optional<MultichannelGroupOutcome> group_outcome;
 #endif
 #ifdef SENDSPIN_ENABLE_SOURCE
             const bool take_source =
@@ -783,6 +782,28 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
                 if (take_player) {
                     player_outcome = process_server_command_message(root, &cmd_msg);
                 }
+                const bool sets_group =
+                    player_outcome == ParseOutcome::PARSED && cmd_msg.player.has_value() &&
+                    cmd_msg.player->command == SendspinPlayerCommand::SET_MULTICHANNEL_GROUP;
+                // roles/player/v1.md "server/command player object": the group command carries no
+                // volume, mute or output delay, so its object goes to the group path alone and
+                // never to the generic player handler.
+                if (sets_group) {
+                    player_outcome = ParseOutcome::IGNORED;
+                }
+                if (sets_group && !takes_multichannel_group) {
+                    SS_LOGD(TAG, "Ignoring set_multichannel_group: not taken on this connection");
+                } else if (sets_group) {
+                    JsonVariantConst group = root["payload"]["player"]["multichannel_group"];
+                    group_outcome = check_multichannel_group(group);
+                    const bool valid = group_outcome == MultichannelGroupOutcome::SET ||
+                                       group_outcome == MultichannelGroupOutcome::REMOVE;
+                    if (valid && client_command != ClientCommandOutcome::REJECTED) {
+                        // Taken here: the group is read from the document, alive only inside
+                        // extract()
+                        this->player_->impl_->handle_set_multichannel_group(group);
+                    }
+                }
 #endif
 #ifdef SENDSPIN_ENABLE_SOURCE
                 source_valid = take_source && process_server_command_source(root, &source_cmd);
@@ -790,10 +811,12 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
             });
             bool rejected = client_command == ClientCommandOutcome::REJECTED;
 #ifdef SENDSPIN_ENABLE_PLAYER
-            rejected = rejected || player_outcome == ParseOutcome::REJECTED;
+            rejected = rejected || player_outcome == ParseOutcome::REJECTED ||
+                       group_outcome == MultichannelGroupOutcome::REJECTED;
 #endif
             if (rejected) {
-                // messaging.md "Out-of-range values": nothing in the message is applied
+                // messaging.md "Out-of-range values" and roles/player/v1.md "client/state player
+                // object": nothing in the message is applied
                 this->connection_manager_->close_on_malformed_message(conn);
                 break;
             }
