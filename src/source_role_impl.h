@@ -18,6 +18,7 @@
 #pragma once
 
 #include "inbox.h"
+#include "protocol_messages.h"
 #include "sendspin/source_role.h"
 #include "source_task.h"
 #include "teardown_tracker.h"
@@ -26,6 +27,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string_view>
 
 namespace sendspin {
 
@@ -33,6 +35,7 @@ class ProtocolTask;
 class SendspinArenaAllocator;
 class SendspinClient;
 class SendspinConnection;
+class SendspinPersistenceProvider;
 struct ClientHelloMessage;
 struct ClientStateMessage;
 struct ServerSourceCommandObject;
@@ -63,9 +66,11 @@ struct SourceRole::Impl : RoleTeardown {
     /// @param arena The client's JSON arena, which the protocol-task half builds its stream
     ///        messages in.
     void attach(Inbox& inbox, SendspinArenaAllocator& arena);
-    /// @brief Starts the source task, unless the config is invalid, which leaves the role inert.
+    /// @brief Starts the source task and, when `persistence` differs from the previous start's,
+    /// loads the stored input name, unless the config is invalid, which leaves the role inert.
     /// Main loop, from SendspinClient::start(), before the protocol task starts.
-    bool start(ProtocolTask* protocol_task) const;
+    /// @param persistence The client's provider at this start, or nullptr.
+    bool start(SendspinPersistenceProvider* persistence, ProtocolTask* protocol_task);
     /// @brief Joins the source task; no-op if it is not running. Main loop.
     void stop() const;
     void build_hello_fields(ClientHelloMessage& msg) const;
@@ -81,6 +86,9 @@ struct SourceRole::Impl : RoleTeardown {
     /// and `conn` declares 'playback'; a start is ignored otherwise.
     void handle_server_command(const ServerSourceCommandObject& command, SendspinConnection& conn,
                                bool may_start);
+    /// @brief Hands the main loop a server's set_name the client takes (roles/source/v1.md "Input
+    /// name"). Does not start or stop the input stream.
+    void handle_set_name(std::string_view name);
     /// @brief Clears any pending authorization and closes the open stream, sending
     /// client-stream/end on `conn` when the stream is open there, or owing it to the next
     /// activation inside a quiet window.
@@ -107,6 +115,15 @@ struct SourceRole::Impl : RoleTeardown {
     /// @brief The main-loop teardown half: the STREAMING_STOPPED a teardown owes the listener, when
     /// a stream was open. Main loop only, through catch_up_teardown().
     void complete_teardown();
+    /// @brief Whether a server's set_name waits in name_slot
+    bool needs_drain(uint32_t pending_bits) const {
+        return (pending_bits & INBOX_TOPIC_SOURCE_NAME) != 0;
+    }
+    /// @brief Applies a server's set_name from name_slot. Main loop.
+    void drain_events();
+    /// @brief Stores a name a server set since the last drain, published nowhere and reported to
+    /// no listener. Client destructor, once the protocol task is joined.
+    void store_pending_name();
 
     // ========================================
     // Consumer-facing method implementations
@@ -114,6 +131,7 @@ struct SourceRole::Impl : RoleTeardown {
 
     bool write_audio(const uint8_t* data, size_t len, int64_t capture_time_us) const;
     void set_signal(SourceSignal new_signal);
+    bool update_name(std::string_view new_name);
 
     // ========================================
     // Helpers
@@ -135,6 +153,22 @@ struct SourceRole::Impl : RoleTeardown {
     void enqueue_stream_event(SourceStreamEventType event) const;
     /// @brief Sends client-stream/end on `conn`
     void send_stream_end(SendspinConnection& conn) const;
+    /// @brief Loads the stored input name while it is adjustable, or gives a provider that holds
+    /// none the input's name. Main loop, start(), when its persistence provider differs from the
+    /// previous start()'s (name_loaded_from).
+    void load_name();
+    /// @brief Writes the input name through the persistence provider while it is adjustable.
+    /// Main loop only.
+    void persist_name() const;
+    /// @brief persist_name(), unless the stored name is already that one. Main loop, start().
+    void store_name_if_changed() const;
+    /// @brief Makes `new_name` the input's name when it differs, persisted while adjustable. Main
+    /// loop, or the client destructor.
+    /// @return Whether the name changed.
+    bool adopt_name(const FriendlyName& new_name);
+    /// @brief adopt_name(), then, for a change, published and reported to the listener when a
+    /// server set it. Main loop.
+    void apply_name(const FriendlyName& new_name, bool from_server);
 
     // ========================================
     // Fields
@@ -145,12 +179,24 @@ struct SourceRole::Impl : RoleTeardown {
     /// Last set_signal() value, reported in every client/state; ABSENT until one is set.
     /// Main loop only.
     SourceSignal signal{SourceSignal::ABSENT};
+    /// The input's name, empty for none, which name() views. Main loop only.
+    FriendlyName name;
+    /// The name of a server's set_name, written by the protocol task, latest-wins.
+    InboxSlot<FriendlyName> name_slot;
 
     // Pointer fields
     SendspinClient* client;
     Inbox* inbox{nullptr};
     SendspinArenaAllocator* json_arena{nullptr};
     SourceRoleListener* listener{nullptr};
+    /// The client's provider at the latest start(), or nullptr. Main loop only.
+    SendspinPersistenceProvider* persistence{nullptr};
+    /// The provider the input name was last loaded from; nullopt before the first start(). Main
+    /// loop only.
+    std::optional<SendspinPersistenceProvider*> name_loaded_from;
+    /// Whether update_name() was called while the client was stopped: that name is written nowhere
+    /// until the next start(), which keeps it over the stored one and stores it. Main loop only.
+    bool name_set_while_stopped{false};
     std::unique_ptr<SourceTask> task;
 
     // 32-bit fields
