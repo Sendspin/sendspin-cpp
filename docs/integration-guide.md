@@ -326,7 +326,7 @@ struct MyPlayerListener : PlayerRoleListener {
 
 Each write carries the format of exactly its bytes: interleaved, little-endian, signed PCM of `format.channels` channels at `format.sample_rate`, `format.bits_per_sample / 8` bytes per sample (24-bit packed in 3 bytes). `bits_per_sample` is the container depth, 8, 16, 24 or 32: a stream of another depth, such as a 20-bit FLAC stream, is reported at the next multiple of 8, its samples in the top bits. A `stream/start` that changes the format of the running stream applies from the first audio received after it, so the writes of the audio buffered before it keep the old format. Play those out before reopening the output in the new format: every frame a write accepted counts as queued until it is reported played, so report a frame your output discards instead of playing as played when it discards it. Configure the output from the writes rather than from `on_stream_start()`, which the main loop can fire for such an update while the old audio is still being written. For display, `PlayerRole::stream_info()` reports on the main loop what the latest `stream/start` announced, its codec included, or `nullopt` while no stream is active.
 
-A write is always a whole number of frames (`channels * bits_per_sample / 8` bytes), and so must be what the callback returns: the sync task counts played frames from it, and the next write offers the rest of the same bytes.
+A write is always a whole number of frames (`channels * bits_per_sample / 8` bytes), and so must be what the callback returns: the sync task counts played frames from it, and the next write offers the rest of the same bytes. A long chunk reaches the callback over several writes.
 
 ### Audio Playback Feedback
 
@@ -1528,7 +1528,7 @@ Configuration passed to `client.add_player()`.
 | `min_buffer_ms` | `uint16_t` | `500` | Ongoing buffer duration in milliseconds reported to the server as `min_buffer_ms`: how much audio the player wants held ahead of playback during a stream to absorb network jitter and decode timing variance. Mostly relevant for live streams. The audio it represents must fit `audio_buffer_capacity` at the highest-bitrate entry in `audio_formats`. At most 5000 (roles/player/v1.md "client/state player object"); `start()` fails and logs over it. |
 | `psram_stack` | `bool` | `false` | Allocate sync/decode task stack in PSRAM (ESP-IDF only) |
 | `priority` | `unsigned` | `6` | FreeRTOS priority for the sync/decode task (ESP-IDF only). The default value, `6`, is one above the default `httpd_priority` (`5`). If you customize priorities, keep this above `httpd_priority` so the HTTP server task cannot starve the decoder during the initial burst of encoded audio that fills the buffer at stream start. |
-| `decode_buffer_location` | `MemoryLocation` | `PREFER_EXTERNAL` | Memory placement preference for the decode transfer buffer. `PREFER_EXTERNAL` tries SPIRAM first and falls back to internal RAM; `PREFER_INTERNAL` does the reverse. ESP-IDF only; ignored on host. |
+| `decode_buffer_location` | `MemoryLocation` | `PREFER_EXTERNAL` | Memory placement preference for the decode buffer, about 4 KB allocated by `client.start()`. `PREFER_EXTERNAL` tries SPIRAM first and falls back to internal RAM; `PREFER_INTERNAL` does the reverse. ESP-IDF only; ignored on host. |
 
 Each entry in `audio_formats` is an `AudioSupportedFormatObject`:
 
