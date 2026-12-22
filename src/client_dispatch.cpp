@@ -625,8 +625,9 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
         }
         case SendspinServerToClientMessageType::SERVER_ACTIVATE: {
             ServerActivateMessage activate_msg;
-            const ParseOutcome outcome =
-                parsed.extract<process_server_activate_message>(&activate_msg);
+            const ParseOutcome outcome = parsed.extract<process_server_activate_message>(
+                &activate_msg,
+                std::span<const SendspinApplicationRole>(this->config_.application_roles));
             if (outcome == ParseOutcome::REJECTED) {
                 this->connection_manager_->close_on_malformed_message(conn);
             } else if (outcome == ParseOutcome::PARSED) {
@@ -749,9 +750,10 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
             break;
         }
         case SendspinServerToClientMessageType::SERVER_COMMAND: {
-            // One parse serves both role objects, as for server/state: each is parsed only when
-            // its role takes it, and a malformed one never affects the other, though a value
-            // outside its limit in the player object closes the connection with neither applied.
+            // One parse serves the client object and both role objects, as for server/state: each
+            // role object is parsed only when its role takes it, and a malformed object never
+            // affects another, though a value outside its limit in the client or player object
+            // closes the connection with nothing applied.
 #ifdef SENDSPIN_ENABLE_PLAYER
             const bool take_player =
                 this->player_ &&
@@ -766,7 +768,17 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
             ServerSourceCommandObject source_cmd;
             bool source_valid = false;
 #endif
-            parsed.extract([&]([[maybe_unused]] JsonObject root) {
+            // messaging.md "server/command": a command this connection does not take is ignored,
+            // its values unvalidated.
+            const bool takes_set_name = this->takes_set_name(*conn);
+            FriendlyName name;
+            ClientCommandOutcome client_command = ClientCommandOutcome::NONE;
+            parsed.extract([&](JsonObject root) {
+                if (takes_set_name) {
+                    client_command = process_server_command_client(root, &name);
+                } else if (!root["payload"]["client"].isNull()) {
+                    SS_LOGD(TAG, "Ignoring the client object: set_name is not offered");
+                }
 #ifdef SENDSPIN_ENABLE_PLAYER
                 if (take_player) {
                     player_outcome = process_server_command_message(root, &cmd_msg);
@@ -776,12 +788,19 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
                 source_valid = take_source && process_server_command_source(root, &source_cmd);
 #endif
             });
+            bool rejected = client_command == ClientCommandOutcome::REJECTED;
 #ifdef SENDSPIN_ENABLE_PLAYER
-            if (player_outcome == ParseOutcome::REJECTED) {
+            rejected = rejected || player_outcome == ParseOutcome::REJECTED;
+#endif
+            if (rejected) {
                 // messaging.md "Out-of-range values": nothing in the message is applied
                 this->connection_manager_->close_on_malformed_message(conn);
                 break;
             }
+            if (client_command == ClientCommandOutcome::SET_NAME) {
+                this->handle_set_name(name.view());
+            }
+#ifdef SENDSPIN_ENABLE_PLAYER
             if (player_outcome == ParseOutcome::PARSED && cmd_msg.player.has_value() &&
                 cmd_msg.player->output_delay_ms.has_value() &&
                 this->withholds_paired_only_commands(*conn)) {

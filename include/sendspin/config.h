@@ -296,7 +296,7 @@ struct SendspinClientConfig {
 
     /// @brief Default protocol task stack size in bytes (ESP-IDF only). Derived in
     /// tools/stack_usage/README.md.
-    static constexpr size_t DEFAULT_PROTOCOL_TASK_STACK_SIZE = 7168U;
+    static constexpr size_t DEFAULT_PROTOCOL_TASK_STACK_SIZE = 7680U;
 
     size_t protocol_task_stack_size{
         DEFAULT_PROTOCOL_TASK_STACK_SIZE};  ///< Protocol task stack size in bytes (ESP-IDF only).
@@ -391,6 +391,12 @@ struct SendspinClientConfig {
     /// @brief Opt-in plaintext trace of every protocol message; empty for none
     SendspinMessageTraceFn message_trace;
 #endif
+
+    /// @brief Lets servers rename the client with set_name (messaging.md "server/command"),
+    /// offered only while a persistence provider is set. The name a server sets replaces `name`
+    /// and is persisted under persistence_keys::CLIENT_NAME. See docs/integration-guide.md
+    /// "Letting Servers Rename the Client".
+    bool name_adjustable{false};
 };
 
 // ============================================================================

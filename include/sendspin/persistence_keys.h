@@ -111,6 +111,12 @@ inline constexpr const char* OUTPUT_DELAY = "output_delay";
 /// Size of the `OUTPUT_DELAY` blob.
 inline constexpr size_t OUTPUT_DELAY_SIZE = 2;
 
+/// Raw bytes: the client's name as a server set it (SendspinClientConfig::name_adjustable), a
+/// length byte and then that many bytes of UTF-8, zero padded.
+inline constexpr const char* CLIENT_NAME = "client_name";
+/// Size of the `CLIENT_NAME` blob: the length byte and the 64 bytes a name holds at most.
+inline constexpr size_t CLIENT_NAME_SIZE = 65;
+
 }  // namespace persistence_keys
 
 }  // namespace sendspin

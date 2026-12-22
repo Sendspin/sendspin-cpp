@@ -59,6 +59,29 @@ The `client_id` uniquely identifies this device to Sendspin servers and must be 
 across reboots for pairing and server-preference to work correctly. Without a persistence
 provider the keypair is regenerated on every boot (development use only).
 
+### Letting Servers Rename the Client
+
+Set `config.name_adjustable` to let servers rename the client (messaging.md "server/command"
+"Name"). It takes effect only while a persistence provider is set (see
+[SendspinPersistenceProvider](#sendspinpersistenceprovider-optional)). The name a server sets is
+persisted under `persistence_keys::CLIENT_NAME`, replaces `config.name` from then on and is
+reported through `SendspinClientListener::on_name_changed()`. `client.name()` returns the current
+name: publish the mDNS TXT `name` from it after `start()`, which may have loaded a stored name, and
+update it in `on_name_changed()`.
+
+Of the names set between two `loop()` calls only the last is written; `stop()` and the destructor
+write one still pending. A `start()` with the same provider as the previous one keeps the current
+name even if its write was rejected; one with a different provider loads the name stored there.
+
+A server can rename the client only once it has activated a role the client supports (one of
+`config.application_roles` included), and only on a paired session once the client holds a pairing
+record (see [Paired Sessions](#paired-sessions)); any other `set_name` is ignored. Where it is
+offered, a name over 64 bytes closes the connection (messaging.md "Out-of-range values"), and one
+holding a control character other than `\b`, `\f`, `\n`, `\r` and `\t` is ignored.
+
+With the setting in effect, `start()` fails when `client/hello` would not fit its 16384 bytes with
+the longest name a server can set.
+
 ## Step 2: Add Roles
 
 Add only the roles your application needs. All roles must be added before calling `start()`.
@@ -212,9 +235,9 @@ config.application_roles.push_back({"_acme_display@v1", std::string(R"({"port":8
 config.application_roles.push_back({"_acme_lights@v1", std::nullopt});  // no support object
 ```
 
-A role name is a leading `_`, a name, `@` and a version, in visible ASCII other than `"` and `\`, and at most 64 bytes (README.md "Role versioning"); include a vendor prefix to avoid collisions. `support_json` is serialized JSON and must be exactly one object, nested at most 8 levels deep (the object itself is level 1) so the hello stays within the 10 levels messaging.md "client/hello" allows; `start()` parses it and sends the parser's own serialization, so lenient input such as an unquoted key goes out as standard JSON. A string that is not UTF-8, or holds a control character the serializer would write back unescaped (a raw one, or an escape such as `\u0001`), is refused. An escaped surrogate outside a valid pair is dropped or replaced by another character, and a number beyond `double` range goes out as `null`, so keep to plain values. The whole `client/hello`, support objects included, must also fit the 16384 bytes messaging.md "client/hello" allows; `start()` builds one to check, counting a MAC address the platform may detect only later. `client.start()` logs an error and returns false on a malformed name, a name listed twice, a support object that does not meet those rules, or a hello over that size. The library only announces these roles: the server may list one in `active_roles`, and what that means, and any messages it carries, is up to the application.
+A role name is a leading `_`, a name, `@` and a version, in visible ASCII other than `"` and `\`, and at most 64 bytes (README.md "Role versioning"); include a vendor prefix to avoid collisions. `support_json` is serialized JSON and must be exactly one object, nested at most 8 levels deep (the object itself is level 1) so the hello stays within the 10 levels messaging.md "client/hello" allows; `start()` parses it and sends the parser's own serialization, so lenient input such as an unquoted key goes out as standard JSON. A string that is not UTF-8, or holds a control character the serializer would write back unescaped (a raw one, or an escape such as `\u0001`), is refused. An escaped surrogate outside a valid pair is dropped or replaced by another character, and a number beyond `double` range goes out as `null`, so keep to plain values. The whole `client/hello`, support objects included, must also fit the 16384 bytes messaging.md "client/hello" allows; `start()` builds one to check, counting a MAC address the platform may detect only later and, with `name_adjustable` and a persistence provider, the longest name a server can set. `client.start()` logs an error and returns false on a malformed name, a name listed twice, a support object that does not meet those rules, or a hello over that size. The library only announces these roles: the server may list one in `active_roles`, and what that means, and any messages it carries, is up to the application.
 
-The library does not report which application roles the server activates: it reads `active_roles` into the set of its own roles plus whether the list has any entry, so an application that needs to know learns it through its own channel. An activated application role still makes `active_roles` non-empty, so on a connection that is not playback-capable (messaging.md "server/activate", "Playback-capable connections") the client closes with `unauthorized`, or with `pairing_required` when enabling unpaired access would have admitted it, just as it does for one of its own roles.
+The library does not report which application roles the server activates: it reads `active_roles` into the set of its own roles, whether the list has any entry and whether it names one of `config.application_roles`, which only decides whether the client offers `set_name` there, so an application that needs to know which roles are active learns it through its own channel. An activated application role still makes `active_roles` non-empty, so on a connection that is not playback-capable (messaging.md "server/activate", "Playback-capable connections") the client closes with `unauthorized`, or with `pairing_required` when enabling unpaired access would have admitted it, just as it does for one of its own roles.
 
 ## Step 3: Implement Listener Interfaces
 
@@ -241,12 +264,13 @@ already ended; the artwork, metadata, controller and color roles carry on.
 
 ### Text from the server is untrusted
 
-Every string the library hands you from a server is that server's own text: `TrackMetadata`'s
-text fields (`artwork_url` among them), `GroupState::group_name`, `ServerInformation::name` and,
-with the message trace, each traced message's `plaintext`. With unpaired access on, any server on
-the network can send it. The library bounds each field and checks that it is UTF-8, but does not
-filter its characters, so it may hold control characters (ESC, CR, LF, the C1 controls such as
-U+009B) and embedded NULs. Before you use one:
+Every string the library hands you from a server is that server's own text: `TrackMetadata`'s text
+fields (`artwork_url` among them), `GroupState::group_name`, `ServerInformation::name`, a name a
+server set (`SendspinClient::name()`, `on_name_changed()`) and, with the message trace, each traced
+message's `plaintext`. With unpaired access on, any server on the network can send it. The library
+bounds each field and checks that it is UTF-8, but does not filter its characters, so it may hold
+control characters (ESC, CR, LF, the C1 controls such as U+009B) and embedded NULs. Before you use
+one:
 
 - Escape it before writing it to a terminal or a log. Written as it is, an ESC or a C1 CSI starts
   an escape sequence that can recolor or rewrite earlier output, set the window title, write the
@@ -634,7 +658,9 @@ client.
 Provisioning writes from inside `start()` rather than in response to a runtime event:
 `write_blob(persistence_keys::KEYPAIR, ...)` when no valid keypair is stored, and
 `write_blob(persistence_keys::PAIRING_PSK, ...)` when no Pairing PSK is stored and none is
-configured.
+configured. After a server renamed the client, `start()` also calls
+`write_blob(persistence_keys::CLIENT_NAME, ...)` on a provider that differs from the previous
+`start()`'s and holds none.
 
 #### Keyspace
 
@@ -658,6 +684,7 @@ byte order: a blob is only ever read back by the device that wrote it.
 | `persistence_keys::PAIRING_PSK` | `PAIRING_PSK_SIZE` (32) | The stored `SendspinPairingPsk` as a codec blob (`encode_pairing_psk()` / `decode_pairing_psk()`). Never written while `SendspinClientConfig::pairing_psk` is set, which outranks a stored one. |
 | `persistence_keys::LAST_PLAYED` | `LAST_PLAYED_SIZE` (32) | The X25519 public key of the last-playback server, the key its base64url `server_id` encodes. |
 | `persistence_keys::OUTPUT_DELAY` | `OUTPUT_DELAY_SIZE` (2) | A `uint16_t`: the player's output delay in milliseconds. |
+| `persistence_keys::CLIENT_NAME` | `CLIENT_NAME_SIZE` (65) | The client's name as a server set it: a length byte, then that many bytes of UTF-8, zero padded. Read and written only with `SendspinClientConfig::name_adjustable` set. |
 
 `sendspin/persistence_codec.h` is public so a custom provider (or a test) can inspect or seed
 the record slot / `PAIRING_PSK` content in exactly the format the library itself
@@ -689,7 +716,7 @@ recency writes only the order.
 - `commit()` makes every accepted write durable. The library calls it once after a batch of
   accepted writes that holds pairing material (`KEYPAIR`, `PAIRING_PSK`, or a record slot) and,
   for a pairing, does so before `on_paired` fires. Writes to `RECORD_ORDER`,
-  `LAST_PLAYED` and `OUTPUT_DELAY` never trigger it, so a provider that queues its writes may
+  `LAST_PLAYED`, `OUTPUT_DELAY` and `CLIENT_NAME` never trigger it, so a provider that queues its writes may
   batch those on its own schedule. A provider that writes through in `write_blob()` keeps the
   default, which returns `true`. A `false` return is logged like a rejected write and not
   retried.
@@ -760,6 +787,13 @@ struct MyClientListener : SendspinClientListener {
     // Called after a time sync burst completes, once the filter has a measurement.
     void on_time_sync_updated(float error) override {
         log_sync_quality(error);
+    }
+
+    // Called when a server renamed the client (config.name_adjustable). The view is valid for the
+    // duration of the callback.
+    void on_name_changed(std::string_view name) override {
+        update_device_name_display(name);
+        update_mdns_txt_name(name);  // The TXT record's `name` follows the client's
     }
 
     // Called when the library needs low-latency networking (e.g., during active streaming).
@@ -1090,6 +1124,11 @@ post-pairing rekey completes. Read it before `is_connected()`: between a re-hand
 `server/activate` that follows it, it already describes the new session while `is_connected()`
 reads `false`, and a `true` `is_connected()` read after it means that session is activated.
 
+A client that holds a pairing record offers the commands that change a setting it keeps only on
+paired sessions: `set_output_delay` (roles/player/v1.md "Output delay") and `set_name`
+(messaging.md "server/command" "Name"). On an unpaired session its `client/state` leaves them out
+and the library ignores them. A client that holds no record offers them on every session.
+
 ### Unpaired Access
 
 Paired servers (long-term record) may declare playback and activate roles at any time. Unpaired
@@ -1260,6 +1299,7 @@ bool synced = client.is_time_synced();         // Time filter has received at le
 bool held = client.is_output_held();           // Server-driven output held for pairing
 GroupState group = client.group_state();       // Group id, name, playback state (all optional);
                                                // its views hold until control returns to loop(), or stop()
+std::string_view name = client.name();         // The client's name; viewed like group_state()
 auto server = client.server_information();     // Active server's id and name as of the last loop(),
                                                // nullopt with none; views held like group_state()'s;
                                                // can trail is_connected() by one loop(), so read it
@@ -1479,6 +1519,7 @@ X25519 keypair and read back via `client.client_id()` after `start()`.
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `name` | `std::string` | (none) | Friendly display name shown in the Sendspin UI. messaging.md "client/hello" allows at most 64 bytes of UTF-8, so `start()` cuts a longer one at a character boundary with a warning; keep it within 64 bytes so the mDNS TXT `name` you publish matches it. |
+| `name_adjustable` | `bool` | `false` | Lets servers rename the client while a persistence provider is set; see [Letting Servers Rename the Client](#letting-servers-rename-the-client). |
 | `product_name` | `std::optional<std::string>` | unset | Device product name; sent in `client/hello` only when set, cut to 64 bytes like `name` |
 | `manufacturer` | `std::optional<std::string>` | unset | Manufacturer name (e.g., `"ESPHome"`); sent in `client/hello` only when set, cut to 64 bytes like `name` |
 | `software_version` | `std::optional<std::string>` | unset | Software version string; sent in `client/hello` only when set, cut to 64 bytes like `name` |
@@ -1493,7 +1534,7 @@ X25519 keypair and read back via `client.client_id()` after `start()`.
 | `websocket_stack_size` | `size_t` | `4608` | esp_websocket_client task stack size in bytes (ESP-IDF only), the outbound connection's transport task. Derived as for `httpd_stack_size`. Values below the default are clamped up to it with a warning. Raising it is allowed. |
 | `protocol_task_psram_stack` | `bool` | `false` | Allocate the protocol task (`SsProto`) stack in PSRAM (ESP-IDF only). The task never writes flash (the persistence provider runs on the main loop), so its stack may live in PSRAM; a consumer that already exposes `httpd_psram_stack` (ESPHome does) should pass this through beside it, which moves the largest library task stack out of internal RAM on a device with PSRAM. |
 | `protocol_task_priority` | `unsigned` | `5` | FreeRTOS priority for the protocol task (ESP-IDF only). Defaults to the httpd task's priority, below the player's sync task. |
-| `protocol_task_stack_size` | `size_t` | `7168` | Protocol task stack size in bytes (ESP-IDF only). Every Noise handshake (including the in-band re-handshake after pairing, with its X25519 crypto), the pairing exchange (CPace and SHA-512), the JSON parse, the role handlers and every send run on this task. Derived as for `httpd_stack_size`. Values below the default are clamped up to it with a warning. |
+| `protocol_task_stack_size` | `size_t` | `7680` | Protocol task stack size in bytes (ESP-IDF only). Every Noise handshake (including the in-band re-handshake after pairing, with its X25519 crypto), the pairing exchange (CPace and SHA-512), the JSON parse, the role handlers and every send run on this task. Derived as for `httpd_stack_size`. Values below the default are clamped up to it with a warning. |
 | `server_port` | `uint16_t` | `8928` | WebSocket server port |
 | `accept_inbound_connections` | `bool` | `true` | Whether to run the WebSocket server that servers connect to. `false` leaves `connect_to()` as the only way a server reaches the client, for a client that dials one configured server and must not be reachable by any other; `server_port` is then unused. |
 | `server_max_connections` | `uint8_t` | `4` | Maximum simultaneous WebSocket connections (one established, two unproven, and one spare so a surplus peer can be rejected with a goodbye); at most 7 on ESP, where a larger value is clamped |

@@ -409,9 +409,10 @@ public:
     /// @brief extract() through one of the protocol's process_*() parsers: fills @p out and
     /// returns what the parser returned. The parser is a template argument so the call to it is
     /// direct, which keeps it visible to the static stack analysis (tools/stack_usage/)
-    template <auto Parser, typename T>
-    auto extract(T* out) {
-        const auto result = Parser(this->root(), out);
+    /// @param inputs What the parser takes after @p out.
+    template <auto Parser, typename T, typename... Inputs>
+    auto extract(T* out, const Inputs&... inputs) {
+        const auto result = Parser(this->root(), out, inputs...);
         this->release();
         return result;
     }

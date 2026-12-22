@@ -54,6 +54,21 @@ class SendspinArenaAllocator;
 // Internal protocol types
 // ============================================================================
 
+/// @brief Longest friendly name, in UTF-8 bytes: messaging.md "server/hello" and "client/hello"
+/// cap `name`, "client/hello" each `device_info` string and "group/update" `group_name` at 64
+/// bytes.
+constexpr size_t MAX_FRIENDLY_NAME_BYTES = 64;
+
+/// @brief The server's friendly name from server/hello
+using ServerName = InlineText<MAX_FRIENDLY_NAME_BYTES>;
+
+/// @brief The client's own name
+using FriendlyName = InlineText<MAX_FRIENDLY_NAME_BYTES>;
+
+/// @brief Whether `text` goes out in a JSON string as valid JSON and UTF-8: well-formed UTF-8 whose
+/// only control characters are the five JSON has a short escape for (\b \f \n \r \t)
+bool is_sendable_text(std::string_view text);
+
 /// @brief Role field values for binary message type bytes
 ///
 /// Bits 7-2 encode the role (upper 6 bits of the type byte); bits 1-0 encode
@@ -211,7 +226,8 @@ inline bool is_within_role_id_limits(std::string_view id) {
 }
 
 /// @brief A server/activate active_roles set, as the client acts on it: the roles this library
-/// implements that it names, and whether it has any entry at all
+/// implements that it names, whether it names one of the client's application roles, and whether
+/// it has any entry at all
 ///
 /// The mask is what the receive and send gates, the client/state role objects and role removal
 /// all read, so none of them can disagree. A role this library does not implement still makes
@@ -228,10 +244,16 @@ public:
 
     /// @brief Adds one active_roles entry: its versioned role name, or an empty name for an entry
     /// that is not a string.
-    void add(std::string_view name) {
+    /// @param application_roles The client's application roles, which the name may be one of.
+    void add(std::string_view name,
+             std::span<const SendspinApplicationRole> application_roles = {}) {
         this->names_any_ = true;
         if (const std::optional<SendspinRole> role = role_from_string(name)) {
             this->mask_ |= role_mask_bit(role.value());
+            return;
+        }
+        for (const SendspinApplicationRole& application_role : application_roles) {
+            this->names_application_role_ |= application_role.role == name;
         }
     }
 
@@ -245,11 +267,17 @@ public:
         return !this->names_any_;
     }
 
+    /// @brief Whether it names one of the application roles add() was given.
+    bool names_application_role() const {
+        return this->names_application_role_;
+    }
+
     bool operator==(const ActiveRoles&) const = default;
 
 private:
     uint16_t mask_{0};
     bool names_any_{false};
+    bool names_application_role_{false};
 };
 
 /// @brief Activity declared in a server/activate message.
@@ -1057,6 +1085,33 @@ struct ClientSourceStateObject {
 // Message envelope structs
 // ============================================================================
 
+/// @brief Client-level commands a server can send in server/command (messaging.md
+/// "server/command")
+enum class ClientCommand : uint8_t {
+    SET_NAME,  // Rename the client
+};
+
+inline const char* to_cstr(ClientCommand command) {
+    switch (command) {
+        case ClientCommand::SET_NAME:
+            return "set_name";
+    }
+    return "unknown";
+}
+
+inline std::optional<ClientCommand> client_command_from_string(std::string_view str) {
+    if (str == "set_name") {
+        return ClientCommand::SET_NAME;
+    }
+    return std::nullopt;
+}
+
+/// @brief The client object of client/state (messaging.md "client/state")
+struct ClientLevelStateObject {
+    EnumSet<ClientCommand> supported_commands{};
+    FriendlyName name{};
+};
+
 /// @brief A pairing method descriptor for client/hello supported_pair_methods, viewing the lists
 /// it names.
 /// An empty list is omitted from the wire (omit_none semantics). The methods are held as a list
@@ -1118,6 +1173,7 @@ static_assert(!std::is_copy_constructible_v<ClientHelloMessage> &&
 /// @brief Outgoing client/state message reporting client playback state to the server
 struct ClientStateMessage {
     bool available{true};
+    std::optional<ClientLevelStateObject> client{};
     std::optional<ClientPlayerStateObject> player{};
     std::optional<ClientArtworkStateObject> artwork{};
     std::optional<ClientVisualizerStateObject> visualizer{};
@@ -1131,8 +1187,8 @@ struct ClientStateMessage {
 // protocol task reads only a snapshot that its run's start() or a later publish_state() wrote.
 static_assert(std::is_trivially_copyable_v<ClientStateMessage>);
 
-/// @brief The client/state one connection receives: the snapshot's availability and the role
-/// objects of the roles in `roles` only
+/// @brief The client/state one connection receives: the snapshot's availability, its client
+/// object and the role objects of the roles in `roles` only
 ///
 /// messaging.md "client/state" includes a role object only while that role is active, and a
 /// role this client drives has one owner among the admitted connections, so each connection is
@@ -1143,6 +1199,7 @@ inline ClientStateMessage client_state_for_roles(const ClientStateMessage& snaps
                                                  uint16_t roles) {
     ClientStateMessage msg;
     msg.available = snapshot.available;
+    msg.client = snapshot.client;
     if ((roles & role_mask_bit(SendspinRole::PLAYER)) != 0) {
         msg.player = snapshot.player;
     }
@@ -1182,14 +1239,6 @@ struct ClientStreamStartMessage {
 // Every codec, UNSUPPORTED (the last) included, is an EnumSet<SendspinCodecFormat> member
 static_assert(static_cast<uint8_t>(SendspinCodecFormat::UNSUPPORTED) < 8,
               "EnumSet<SendspinCodecFormat> needs 8 bits");
-
-/// @brief Longest friendly name, in UTF-8 bytes: messaging.md "server/hello" and "client/hello"
-/// cap `name`, "client/hello" each `device_info` string and "group/update" `group_name` at 64
-/// bytes.
-constexpr size_t MAX_FRIENDLY_NAME_BYTES = 64;
-
-/// @brief The server's friendly name from server/hello
-using ServerName = InlineText<MAX_FRIENDLY_NAME_BYTES>;
 
 /// @brief Parsed server/hello handshake message received at connection startup.
 /// server_id comes from the Noise handshake result (set on the connection at COMPLETE), and
@@ -1318,7 +1367,11 @@ SendspinServerToClientMessageType determine_message_type(JsonObject root);
 ParseOutcome process_server_hello_message(JsonObject root, ServerHelloMessage* hello_msg);
 
 /// @brief Parses a server/activate JSON message into the provided struct.
-ParseOutcome process_server_activate_message(JsonObject root, ServerActivateMessage* activate_msg);
+/// @param application_roles The client's application roles, which active_roles may name
+///        (ActiveRoles::names_application_role()).
+ParseOutcome process_server_activate_message(
+    JsonObject root, ServerActivateMessage* activate_msg,
+    std::span<const SendspinApplicationRole> application_roles = {});
 
 /// @brief A server/time reply (messaging.md "server/time"), every field in microseconds
 struct ServerTimeMessage {
@@ -1358,6 +1411,18 @@ ParseOutcome process_server_command_message(JsonObject root, ServerCommandMessag
 /// @brief Parses the source section of a server/command JSON message; false when the section
 /// is absent or invalid
 bool process_server_command_source(JsonObject root, ServerSourceCommandObject* source_cmd);
+
+/// @brief What process_server_command_client() found in a server/command
+enum class ClientCommandOutcome : uint8_t {
+    NONE,      ///< No client object, or one that is ignored (logged)
+    SET_NAME,  ///< A set_name, its name in the out parameter
+    REJECTED,  ///< A name over MAX_FRIENDLY_NAME_BYTES: a protocol error
+};
+
+/// @brief Parses the client object of a server/command JSON message (messaging.md
+/// "server/command")
+/// @param name Receives the name of a set_name.
+ClientCommandOutcome process_server_command_client(JsonObject root, FriendlyName* name);
 
 /// @brief Reads a text field of a server/state metadata object, at most `cap` bytes
 /// (roles/metadata/v1.md "server/state metadata object")
@@ -1405,12 +1470,14 @@ void build_client_hello_message(const ClientHelloMessage* msg, JsonDocument& doc
 /// @brief Whether every client/hello a connection could send from `msg` fits
 /// MAX_CLIENT_HELLO_BYTES
 ///
-/// Two fields can differ between connections: the unpaired-access flag, which can change while
-/// running, and a MAC address the platform detects only once the network is up. `msg` is set to
-/// the longer value of each ("false", and a MAC address where device_info has none) before it is
-/// measured.
+/// Three fields can differ between connections: the unpaired-access flag, which can change while
+/// running, a MAC address the platform detects only once the network is up, and a name a server
+/// can change. `msg` is set to the longest value of each ("false", a MAC address where
+/// device_info has none, and with `name_adjustable` the longest name a server can set) before it
+/// is measured.
+/// @param name_adjustable Whether a server can rename the client (SendspinClient::name_settable()).
 /// @return false (logged) when that hello is over the cap or cannot be built.
-bool client_hello_fits(ClientHelloMessage& msg);
+bool client_hello_fits(ClientHelloMessage& msg, bool name_adjustable);
 
 /// @brief Builds a client/state message
 void build_client_state_message(const ClientStateMessage* msg, JsonDocument& doc);
