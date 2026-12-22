@@ -72,10 +72,9 @@ public:
     virtual void on_time_sync_updated(float /*error*/) {}
 
     /// @brief Called on the main loop when a server renamed the client
-    /// (SendspinClientConfig::name_adjustable), only for an actual change: a name the client
-    /// already has sets nothing. It comes after the persistence attempt and, while the client runs,
-    /// with the client/state update queued. The view is valid for the duration of the call. The
-    /// name is untrusted (docs/integration-guide.md "Text from the server is untrusted").
+    /// (SendspinClientConfig::name_adjustable), after the attempt to persist the name. The view is
+    /// valid for the duration of the call. The name is untrusted (docs/integration-guide.md "Text
+    /// from the server is untrusted").
     virtual void on_name_changed(std::string_view /*name*/) {}
 
     /// @brief Called when the library needs high-performance networking (e.g., disable WiFi
@@ -192,9 +191,9 @@ public:
 /// Threading: every method is invoked on the main loop thread, for every key, so a provider needs
 /// no locking of its own. Provisioning writes from inside `start()` rather than in response to a
 /// runtime event: `KEYPAIR` when none is stored, and `PAIRING_PSK` when none is stored and
-/// `SendspinClientConfig::pairing_psk` is unset. `start()` also writes the current value of a
-/// setting it keeps into a provider that differs from the previous `start()`'s and holds none:
-/// `CLIENT_NAME`, after a server renamed the client.
+/// `SendspinClientConfig::pairing_psk` is unset. After a server renamed the client,
+/// `start()` also writes `CLIENT_NAME` into a provider that differs from the previous `start()`'s
+/// and holds none.
 ///
 /// Re-entrancy: implementations must not call back into the library from inside
 /// read_blob/write_blob/commit. Every call is made from the middle of a library step that is
@@ -974,23 +973,18 @@ private:
     bool withholds_paired_only_commands(const SendspinConnection& conn) const;
 
     /// @brief Resends client/state to each unpaired connection whose paired-only commands change
-    /// when whether the client holds a pairing record changed: one that owns the active player
-    /// (set_output_delay), or whose listing no longer matches its offer (listing_stale()).
-    /// Protocol task only.
+    /// when whether the client holds a pairing record changed. Protocol task only.
     /// @param had_records Whether the record store held a record before the change.
     void note_records_changed(bool had_records);
 
-    /// @brief The name client/hello sends: the one the adopted client/state snapshot carries in
-    /// its client object, or SendspinClientConfig::name while no adopted snapshot has one (before
-    /// the first is adopted, as in start()'s size check, or while name_settable() is false).
-    /// Protocol task, or start() before the task runs.
+    /// @brief The name client/hello sends: the adopted client/state snapshot's, or
+    /// SendspinClientConfig::name while no adopted snapshot has a client object. Protocol task, or
+    /// start() before the task runs.
     std::string_view adopted_name() const;
 
     /// @brief Whether `conn` is offered set_name now (messaging.md "server/command" "Name"): the
-    /// client offers it at all (name_settable()), `conn` is admitted with a role active
-    /// (has_supported_role_active()), and it does not withhold paired-only commands
-    /// (withholds_paired_only_commands()). Each client/state sent to `conn` lists set_name exactly
-    /// then (publish_client_state()). Protocol task only.
+    /// client offers it at all, and `conn` is admitted, has a role active and is not withheld the
+    /// paired-only commands. Protocol task only.
     bool offers_set_name(const SendspinConnection& conn) const;
 
     /// @brief Whether this run offers set_name at all: SendspinClientConfig::name_adjustable with
@@ -1009,10 +1003,8 @@ private:
     /// one of SendspinClientConfig::application_roles. Protocol task only.
     bool has_supported_role_active(const SendspinConnection& conn) const;
 
-    /// @brief Hands the name of a set_name the dispatch took from a connection to the main loop,
-    /// which persists, reports and publishes it. Called only for a connection that takes set_name
-    /// (takes_set_name(): the last client/state sent to it listed the command, and it is still
-    /// offered). Protocol task only.
+    /// @brief Hands the name of a set_name from a connection that takes it (takes_set_name()) to
+    /// the main loop, which persists, reports and publishes it. Protocol task only.
     void handle_set_name(std::string_view name);
 
     /// @brief Folds a group/update delta from the primary admitted connection into group_slot
@@ -1036,9 +1028,8 @@ private:
     void load_last_played_server();
 
     /// @brief Sets the client's name: the configured one at the first start(), or the stored one
-    /// while the name is adjustable. A provider that holds no name is given the client's current
-    /// one, when that differs from the configured name. start() only, when its persistence provider
-    /// differs from the previous start()'s.
+    /// while name_settable(). start() only, when its persistence provider differs from the previous
+    /// start()'s.
     void load_name();
 
     /// @brief Makes the name in name_slot the client's name and persists it, unless the client

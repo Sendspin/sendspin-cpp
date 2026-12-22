@@ -713,8 +713,8 @@ bool process_server_command_source(JsonObject root, ServerSourceCommandObject* s
 }
 
 bool is_sendable_text(std::string_view text) {
-    // The JSON writer escapes these; it passes every other control character through raw, which
-    // is not valid JSON.
+    // ArduinoJson escapes these and writes every other control character but NUL raw, which is not
+    // valid JSON.
     static constexpr std::string_view SHORT_ESCAPED = "\b\f\n\r\t";
     static constexpr unsigned char FIRST_PRINTABLE = 0x20;
     for (const char c : text) {
@@ -726,8 +726,7 @@ bool is_sendable_text(std::string_view text) {
     return is_valid_utf8(text);
 }
 
-// A standalone section parser, like process_server_command_source(): a client object that is
-// malformed or names an unknown command leaves the role objects beside it.
+// A standalone section parser, like process_server_command_source().
 ClientCommandOutcome process_server_command_client(JsonObject root, FriendlyName* name) {
     if (!root["payload"]["client"].is<JsonObject>()) {
         return ClientCommandOutcome::NONE;
@@ -749,7 +748,7 @@ ClientCommandOutcome process_server_command_client(JsonObject root, FriendlyName
                 MAX_FRIENDLY_NAME_BYTES);
         return ClientCommandOutcome::REJECTED;
     }
-    // Reported back in client/state and client/hello, so a name that cannot go out is ignored
+    // client/state and client/hello report the name back
     if (!is_sendable_text(name->view())) {
         SS_LOGW(TAG, "Ignoring set_name: name is not UTF-8 or holds a control character");
         return ClientCommandOutcome::NONE;

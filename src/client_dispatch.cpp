@@ -768,8 +768,8 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
             ServerSourceCommandObject source_cmd;
             bool source_valid = false;
 #endif
-            // messaging.md "server/command": a client-level command this connection does not take
-            // is ignored, its values unvalidated.
+            // messaging.md "server/command": a command this connection does not take is ignored,
+            // its values unvalidated.
             const bool takes_set_name = this->takes_set_name(*conn);
             FriendlyName name;
             ClientCommandOutcome client_command = ClientCommandOutcome::NONE;

@@ -393,12 +393,9 @@ struct SendspinClientConfig {
 #endif
 
     /// @brief Lets servers rename the client with set_name (messaging.md "server/command"),
-    /// offered only while a persistence provider is set, since the client must keep the name
-    /// across reboots. The name a server sets replaces `name` from then on and is persisted under
-    /// persistence_keys::CLIENT_NAME, read by each start() whose persistence provider differs from
-    /// the previous start()'s. With a provider set, start() fails when client/hello would not fit
-    /// with the longest name a server can set. Off, `name` is always used and that key is never
-    /// read or written.
+    /// offered only while a persistence provider is set. The name a server sets replaces `name`
+    /// and is persisted under persistence_keys::CLIENT_NAME. See docs/integration-guide.md
+    /// "Letting Servers Rename the Client".
     bool name_adjustable{false};
 };
 

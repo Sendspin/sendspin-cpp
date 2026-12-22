@@ -561,9 +561,8 @@ bool SendspinClient::start() {
         }
         this->identity_provider_ = this->persistence_provider_;
     }
-    // Read when the provider differs from the previous start's, as the store is: a rename this boot
-    // stays across a restart, its write rejected or not
-    // (SendspinPersistenceProvider::write_blob()).
+    // Not reloaded from the same provider: a rename stays across a restart even when its write was
+    // rejected (SendspinPersistenceProvider::write_blob()).
     if (this->event_state_->name_loaded_from != this->persistence_provider_) {
         this->load_name();
         this->event_state_->name_loaded_from = this->persistence_provider_;
@@ -1212,8 +1211,6 @@ void SendspinClient::drain_inbox() {
 #endif
 
     // --- A server's set_name ---
-    // messaging.md "server/command" "Name": persisted, then reported on every connection; a name
-    // the client already has costs no flash write.
     if ((slot_bits & INBOX_TOPIC_CLIENT_NAME) != 0 && this->take_pending_name()) {
         this->publish_state();
         if (this->listener_) {
@@ -1439,8 +1436,8 @@ void SendspinClient::publish_state() {
 ClientStateMessage SendspinClient::build_client_state() const {
     ClientStateMessage state_msg;
     state_msg.available = this->available_;
-    // messaging.md "client/state": a client that offers a client-level command reports the client
-    // object, from its initial client/state on.
+    // messaging.md "client/state": a client that supports a client-level command reports the
+    // client object.
     if (this->name_settable()) {
         ClientLevelStateObject& client = state_msg.client.emplace();
         client.supported_commands.insert(ClientCommand::SET_NAME);
@@ -1643,9 +1640,7 @@ void SendspinClient::publish_client_state(SendspinConnection* conn) {
     if (this->withholds_paired_only_commands(*conn)) {
         withhold_paired_only_commands(state_msg);
     }
-    // messaging.md "server/command" "Name": the client object goes to every connection, listing
-    // set_name only where it is offered. What the last state sent lists decides what the client
-    // takes from this connection (takes_set_name()).
+    // The client object goes to every connection, listing set_name only where it is offered.
     if (state_msg.client.has_value() && !this->offers_set_name(*conn)) {
         state_msg.client->supported_commands.erase(ClientCommand::SET_NAME);
     }
@@ -1654,8 +1649,8 @@ void SendspinClient::publish_client_state(SendspinConnection* conn) {
         state_msg.client->supported_commands.contains(ClientCommand::SET_NAME);
     JsonDocument json = make_json_document(*this->json_arena_);
     build_client_state_message(&state_msg, json);
-    // A state that was not sent, which send_json() can refuse without closing the connection,
-    // leaves the listing the server last received.
+    // send_json() can refuse without closing the connection, which leaves the server with the
+    // listing it last received.
     if (conn->send_json(json) == SsErr::OK) {
         entry->set_name_listed = lists_set_name;
     }
@@ -1689,9 +1684,8 @@ void SendspinClient::note_records_changed(bool had_records) {
     if (this->record_store_->has_records() == had_records) {
         return;
     }
-    // Only the paired-only commands an unpaired session is sent change: set_output_delay where it
-    // owns the active player (roles/player/v1.md "Output delay"), and a command whose listing no
-    // longer matches its offer. A paired session, or one with neither, is left alone.
+    // Only an unpaired session's paired-only commands change: set_output_delay where it owns the
+    // active player (roles/player/v1.md "Output delay"), and set_name.
     this->connection_manager_->for_each_admitted([this](AdmittedEntry& entry) {
         SendspinConnection* conn = entry.conn.get();
         if (conn->get_psk_category() != PskCategory::LONG_TERM &&
@@ -1711,8 +1705,6 @@ std::string_view SendspinClient::adopted_name() const {
 }
 
 bool SendspinClient::offers_set_name(const SendspinConnection& conn) const {
-    // messaging.md "server/command" "Name": a server can rename the client only on a connection
-    // where it has activated a role.
     return this->name_settable() && this->connection_manager_->find_admitted(&conn) != nullptr &&
            this->has_supported_role_active(conn) && !this->withholds_paired_only_commands(conn);
 }
@@ -1723,8 +1715,8 @@ bool SendspinClient::name_settable() const {
 }
 
 bool SendspinClient::takes_set_name(const SendspinConnection& conn) const {
-    // messaging.md "server/command": set_name MUST be listed in the latest client object the
-    // server received, and the client ignores it once it no longer lists it.
+    // messaging.md "server/command": the command MUST be listed in the latest client object the
+    // server received.
     const AdmittedEntry* entry = this->connection_manager_->find_admitted(&conn);
     return entry != nullptr && entry->set_name_listed && this->offers_set_name(conn);
 }

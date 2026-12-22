@@ -62,7 +62,7 @@ constexpr size_t MAX_FRIENDLY_NAME_BYTES = 64;
 /// @brief The server's friendly name from server/hello
 using ServerName = InlineText<MAX_FRIENDLY_NAME_BYTES>;
 
-/// @brief The client's own name, as it holds and stores it, at most MAX_FRIENDLY_NAME_BYTES
+/// @brief The client's own name
 using FriendlyName = InlineText<MAX_FRIENDLY_NAME_BYTES>;
 
 /// @brief Whether `text` goes out in a JSON string as valid JSON and UTF-8: well-formed UTF-8 whose
@@ -1414,8 +1414,7 @@ bool process_server_command_source(JsonObject root, ServerSourceCommandObject* s
 
 /// @brief What process_server_command_client() found in a server/command
 enum class ClientCommandOutcome : uint8_t {
-    NONE,      ///< No client object, or one that is malformed, names an unknown command or carries
-               ///< a name that is not sendable (is_sendable_text()); logged
+    NONE,      ///< No client object, or one that is ignored (logged)
     SET_NAME,  ///< A set_name, its name in the out parameter
     REJECTED,  ///< A name over MAX_FRIENDLY_NAME_BYTES: a protocol error
 };

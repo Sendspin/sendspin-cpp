@@ -59,38 +59,28 @@ The `client_id` uniquely identifies this device to Sendspin servers and must be 
 across reboots for pairing and server-preference to work correctly. Without a persistence
 provider the keypair is regenerated on every boot (development use only).
 
+### Letting Servers Rename the Client
+
 Set `config.name_adjustable` to let servers rename the client (messaging.md "server/command"
-"Name"). The client must keep a server's name across reboots, so `set_name` is offered only while
-a persistence provider is set (see
-[SendspinPersistenceProvider](#sendspinpersistenceprovider-optional)); without one the setting
-changes nothing. The library persists the name a server sets under `persistence_keys::CLIENT_NAME`,
-reports it in every `client/state`, sends it in `client/hello` from then on, and tells the
-application through `SendspinClientListener::on_name_changed()`, after the attempt to persist it;
-`client.name()` returns the current name. Publish the mDNS TXT `name` from `client.name()` after
-`start()`, which may have loaded a stored name in place of `config.name`, and update it in
-`on_name_changed()`. A `start()` whose persistence provider differs from the previous `start()`'s
-reads the name stored there, or stores the current one in a provider that holds none; a `start()`
-with the same provider as the previous one keeps the current name, also when its write was
-rejected. Of the names servers set between two `loop()` calls only the last is written, and
-`stop()` writes one still pending, as does destroying a running client, which reports it to no
-listener.
+"Name"). It takes effect only while a persistence provider is set (see
+[SendspinPersistenceProvider](#sendspinpersistenceprovider-optional)). The name a server sets is
+persisted under `persistence_keys::CLIENT_NAME`, replaces `config.name` from then on and is
+reported through `SendspinClientListener::on_name_changed()`. `client.name()` returns the current
+name: publish the mDNS TXT `name` from it after `start()`, which may have loaded a stored name, and
+update it in `on_name_changed()`.
 
-`set_name` is offered only on a connection where the server has activated a role this client
-supports, one of `config.application_roles` included, and a client that holds a pairing record
-offers it only to paired servers (see [Paired Sessions](#paired-sessions)). Elsewhere
-`client/state` still carries the `client` object with an empty command list. A `set_name` is
-taken only from a connection whose latest `client/state` listed it and that is still offered it;
-any other is ignored unread. What happens to a name that breaks the rules:
+Of the names set between two `loop()` calls only the last is written; `stop()` and the destructor
+write one still pending. A `start()` with the same provider as the previous one keeps the current
+name even if its write was rejected; one with a different provider loads the name stored there.
 
-- A `set_name` in a message whose body is not UTF-8: the connection closes, as for any malformed
-  message.
-- An offered `set_name` over 64 bytes: the connection closes (messaging.md "Out-of-range values").
-- An offered `set_name` holding a control character other than `\b`, `\f`, `\n`, `\r` and `\t`:
-  ignored, since `client/state` could not carry it.
-- A stored name that is not UTF-8 or holds such a character: loads as absent.
+A server can rename the client only once it has activated a role the client supports (one of
+`config.application_roles` included), and only on a paired session once the client holds a pairing
+record (see [Paired Sessions](#paired-sessions)); any other `set_name` is ignored. Where it is
+offered, a name over 64 bytes closes the connection (messaging.md "Out-of-range values"), and one
+holding a control character other than `\b`, `\f`, `\n`, `\r` and `\t` is ignored.
 
-With a persistence provider set, `start()` fails when `client/hello` would not fit its 16384 bytes
-with the longest name a server can set. Left off, `config.name` is the name and `CLIENT_NAME` is never read or written.
+With the setting in effect, `start()` fails when `client/hello` would not fit its 16384 bytes with
+the longest name a server can set.
 
 ## Step 2: Add Roles
 
@@ -668,9 +658,9 @@ client.
 Provisioning writes from inside `start()` rather than in response to a runtime event:
 `write_blob(persistence_keys::KEYPAIR, ...)` when no valid keypair is stored, and
 `write_blob(persistence_keys::PAIRING_PSK, ...)` when no Pairing PSK is stored and none is
-configured. `start()` also writes the current value of a setting it keeps into a provider that
-differs from the previous `start()`'s and holds none: `write_blob(persistence_keys::CLIENT_NAME,
-...)` after a server renamed the client.
+configured. After a server renamed the client, `start()` also calls
+`write_blob(persistence_keys::CLIENT_NAME, ...)` on a provider that differs from the previous
+`start()`'s and holds none.
 
 #### Keyspace
 
@@ -799,8 +789,8 @@ struct MyClientListener : SendspinClientListener {
         log_sync_quality(error);
     }
 
-    // Called when a server renamed the client (config.name_adjustable). The name is in use and
-    // its write has been attempted; the view is valid for the duration of the callback.
+    // Called when a server renamed the client (config.name_adjustable). The view is valid for the
+    // duration of the callback.
     void on_name_changed(std::string_view name) override {
         update_device_name_display(name);
         update_mdns_txt_name(name);  // The TXT record's `name` follows the client's
@@ -1529,7 +1519,7 @@ X25519 keypair and read back via `client.client_id()` after `start()`.
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `name` | `std::string` | (none) | Friendly display name shown in the Sendspin UI. messaging.md "client/hello" allows at most 64 bytes of UTF-8, so `start()` cuts a longer one at a character boundary with a warning; keep it within 64 bytes so the mDNS TXT `name` you publish matches it. |
-| `name_adjustable` | `bool` | `false` | Lets servers rename the client with `set_name`, offered only while a persistence provider is set. The name a server sets is persisted under `persistence_keys::CLIENT_NAME`, read by each `start()` whose persistence provider differs from the previous `start()`'s, reported in `client/state` and sent in `client/hello` from then on, and replaces `name`; `on_name_changed()` reports it. Off, `name` is always used and `CLIENT_NAME` is never read or written. |
+| `name_adjustable` | `bool` | `false` | Lets servers rename the client while a persistence provider is set; see [Letting Servers Rename the Client](#letting-servers-rename-the-client). |
 | `product_name` | `std::optional<std::string>` | unset | Device product name; sent in `client/hello` only when set, cut to 64 bytes like `name` |
 | `manufacturer` | `std::optional<std::string>` | unset | Manufacturer name (e.g., `"ESPHome"`); sent in `client/hello` only when set, cut to 64 bytes like `name` |
 | `software_version` | `std::optional<std::string>` | unset | Software version string; sent in `client/hello` only when set, cut to 64 bytes like `name` |
