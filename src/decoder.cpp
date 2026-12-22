@@ -116,9 +116,6 @@ bool SendspinDecoder::process_header(const uint8_t* data, size_t data_size, Chun
                 AudioStreamInfo(static_cast<uint8_t>(info.bits_per_sample()),
                                 static_cast<uint8_t>(info.num_channels()), info.sample_rate());
             *stream_info = this->current_stream_info_;
-            this->decode_buffer_size_ = static_cast<size_t>(info.max_block_size()) *
-                                        static_cast<size_t>(info.num_channels()) *
-                                        static_cast<size_t>(info.bytes_per_sample());
             break;
         }
 #ifdef SENDSPIN_ENABLE_OPUS
@@ -130,7 +127,6 @@ bool SendspinDecoder::process_header(const uint8_t* data, size_t data_size, Chun
             // Also drops a packet the previous stream left partly decoded. The decoder allocates
             // its state at the first packet and keeps it for later streams.
             this->opus_decoder_.reset(stream_info->get_sample_rate(), stream_info->get_channels());
-            this->decode_buffer_size_ = this->opus_decoder_.get_pcm_format().min_output_bytes();
             this->current_stream_info_ = *stream_info;
             this->current_codec_ = SendspinCodecFormat::OPUS;
             break;
@@ -142,8 +138,6 @@ bool SendspinDecoder::process_header(const uint8_t* data, size_t data_size, Chun
             }
             this->current_stream_info_ = *stream_info;
             this->current_codec_ = SendspinCodecFormat::PCM;
-            // Room for any valid chunk, so one call decodes it.
-            this->decode_buffer_size_ = stream_info->ms_to_bytes(MAX_AUDIO_CHUNK_MS);
             break;
         }
         default: {
@@ -232,6 +226,26 @@ bool SendspinDecoder::decode_audio_chunk(const uint8_t* data, size_t data_size,
     }
 
     return true;
+}
+
+void SendspinDecoder::discard_chunk(uint8_t* scratch, size_t scratch_size) {
+#ifdef SENDSPIN_ENABLE_OPUS
+    if (this->current_codec_ == SendspinCodecFormat::OPUS) {
+        // micro-opus refuses every other packet while one is in flight. The history this also
+        // clears belongs to audio the next packet does not follow.
+        this->opus_decoder_.reset();
+        return;
+    }
+#endif
+    // micro-flac has no call that drops the rest of a frame, so it is output here.
+    while (this->has_pending_output()) {
+        size_t bytes_consumed = 0;
+        size_t samples_decoded = 0;
+        if (this->flac_decoder()->decode(nullptr, 0, scratch, scratch_size, bytes_consumed,
+                                         samples_decoded) != micro_flac::FLAC_DECODER_SUCCESS) {
+            break;
+        }
+    }
 }
 
 bool SendspinDecoder::has_pending_output() const {

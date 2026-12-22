@@ -26,6 +26,7 @@
 
 #include "connection.h"
 #include "connection_manager.h"
+#include "encoded_chunk_helpers.h"
 #include "fake_persistence.h"
 #include "inbound_test_helpers.h"
 #include "inbox.h"
@@ -1525,13 +1526,17 @@ TEST(PlayerHardSync, AfterAnUnderrunTheGapIsMeasuredFromNow) {
 
 namespace {
 
-// An audio chunk message as handle_binary() receives it, due at server time 0, its frame `bytes`
-// bytes of `fill`.
-std::vector<uint8_t> filled_audio_chunk(uint8_t fill, size_t bytes, int64_t server_timestamp = 0) {
+// An audio chunk message as handle_binary() receives it, carrying `frame`.
+std::vector<uint8_t> audio_chunk_of(const std::vector<uint8_t>& frame, int64_t server_timestamp) {
     std::vector<uint8_t> chunk = audio_chunk(0xDE, server_timestamp);
     chunk.resize(chunk.size() - 4);  // Drop audio_chunk()'s own frame
-    chunk.insert(chunk.end(), bytes, fill);
+    chunk.insert(chunk.end(), frame.begin(), frame.end());
     return chunk;
+}
+
+// audio_chunk_of() `bytes` bytes of `fill`, due at server time 0.
+std::vector<uint8_t> filled_audio_chunk(uint8_t fill, size_t bytes, int64_t server_timestamp = 0) {
+    return audio_chunk_of(std::vector<uint8_t>(bytes, fill), server_timestamp);
 }
 
 // A PCM stream/start player object of the given format.
@@ -1551,6 +1556,8 @@ PlayerStreamParams pcm_stream(uint32_t sample_rate, uint8_t channels, uint8_t bi
 // A SyncContext as IDLE leaves it for a new stream, past its initial-sync priming, so a silence
 // write does not wait for the sink to settle.
 void start_context(SyncTask& task, SyncContext& context) {
+    ASSERT_TRUE(context.decode_buffer.allocate(DECODE_BUFFER_CAPACITY,
+                                               MemoryLocation::PREFER_INTERNAL));
     context.decoder = std::make_unique<SendspinDecoder>();
     task.reset_context(context);
     context.initial_decode = false;
@@ -1731,6 +1738,347 @@ TEST(PlayerAudioOutput, AudioQueuedBeforeARateChangeKeepsItsOwnDuration) {
         task.process_playback_progress(context);
         EXPECT_EQ(context.new_audio_client_playtime, FINISH + report.queued_us);
     }
+}
+
+// ============================================================================
+// Chunks that decode to more than the decode buffer holds
+// ============================================================================
+
+namespace {
+
+constexpr uint32_t PIECE_RATE = 48000;
+constexpr size_t PIECE_FRAME_BYTES = 4;  // 16-bit stereo
+constexpr size_t PIECE_FRAMES = DECODE_BUFFER_BYTES / PIECE_FRAME_BYTES;
+constexpr int64_t CHUNK_SERVER_TS = 1000;
+
+// A stream's format, one chunk of it, and the audio the chunk decodes to.
+struct EncodedStream {
+    PlayerStreamPayload start;
+    std::vector<uint8_t> chunk;
+    std::vector<uint8_t> pcm;
+};
+
+EncodedStream encoded_stream(SendspinCodecFormat codec, std::vector<uint8_t> chunk,
+                             std::vector<uint8_t> pcm, uint8_t bit_depth = 16) {
+    EncodedStream stream;
+    stream.start.params = pcm_stream(PIECE_RATE, 2, bit_depth);
+    stream.start.params.codec = codec;
+    stream.chunk = std::move(chunk);
+    stream.pcm = std::move(pcm);
+    return stream;
+}
+
+EncodedStream pcm_chunk(size_t frames, uint8_t seed = 0, uint8_t bit_depth = 16) {
+    const std::vector<uint8_t> pcm = test::varied_pcm(frames * 2 * (bit_depth / 8), seed);
+    return encoded_stream(SendspinCodecFormat::PCM, pcm, pcm, bit_depth);
+}
+
+EncodedStream flac_chunk(size_t frames, uint32_t block_frames, uint8_t seed = 0) {
+    const std::vector<uint8_t> pcm = test::varied_pcm(frames * PIECE_FRAME_BYTES, seed);
+    test::FlacChunk flac = test::encode_flac(pcm, PIECE_RATE, 2, 16, block_frames);
+    EncodedStream stream = encoded_stream(SendspinCodecFormat::FLAC, std::move(flac.chunk), pcm);
+    FlacCodecHeader header{};
+    EXPECT_EQ(flac.header.size(), header.size());
+    std::copy(flac.header.begin(), flac.header.end(), header.begin());
+    stream.start.flac_header = header;
+    return stream;
+}
+
+#ifdef SENDSPIN_ENABLE_OPUS
+// The chunk decoded in one call by a decoder of its own.
+EncodedStream opus_chunk() {
+    const std::vector<uint8_t> packet = test::opus_packet_40_ms();
+    const DummyHeader header{.sample_rate = PIECE_RATE, .bits_per_sample = 16, .channels = 2};
+    SendspinDecoder decoder;
+    AudioStreamInfo info;
+    EXPECT_TRUE(decoder.process_header(reinterpret_cast<const uint8_t*>(&header), sizeof(header),
+                                       CHUNK_TYPE_OPUS_DUMMY_HEADER, &info));
+    std::vector<uint8_t> pcm(2 * DECODE_BUFFER_BYTES);
+    size_t consumed = 0;
+    size_t decoded = 0;
+    EXPECT_TRUE(decoder.decode_audio_chunk(packet.data(), packet.size(), pcm.data(), pcm.size(),
+                                           &consumed, &decoded));
+    EXPECT_EQ(decoded, pcm.size());
+    return encoded_stream(SendspinCodecFormat::OPUS, packet, std::move(pcm));
+}
+#endif
+
+// A player taking `stream`'s format, its thread's steps run on the test thread: the codec header is
+// decoded, priming is over and the sync has settled. Its tests reach SyncTask's handle_*() steps
+// and holds_partial_chunk(), which the sync thread runs, and its reset_context(),
+// release_held_item(), discard_to_clear_marker() and apply_stream_cut(), the steps that can end a
+// chunk early.
+struct PieceFixture {
+    explicit PieceFixture(const EncodedStream& stream) {
+        this->impl->listener = &this->sink;
+        const PlayerStreamParams& params = stream.start.params;
+        this->impl->config.audio_formats = {
+            {*params.codec, *params.channels, *params.sample_rate, *params.bit_depth}};
+        start_context(this->task, this->context);
+        this->start_stream(stream);
+    }
+    void start_stream(const EncodedStream& stream) {
+        this->impl->handle_stream_start(stream.start);
+        this->context.initial_decode = false;
+        decode_next_item(this->task, this->context);  // The codec header
+        this->context.hard_syncing = false;
+        this->context.aligning = false;
+    }
+    // Loads `chunk`, due `error_us` after the audio already written ends. The time is set here, as
+    // no clock is synced in this harness; far enough ahead that the sink never reads as starved.
+    void load(const std::vector<uint8_t>& chunk, int64_t error_us = 0) {
+        std::vector<uint8_t> bytes = audio_chunk_of(chunk, CHUNK_SERVER_TS);
+        InboundMessage message = message_over(bytes);
+        this->impl->handle_binary(message, true);
+        this->context.new_audio_client_playtime = 0;
+        decode_next_item(this->task, this->context);
+        this->context.chunk_client_timestamp = platform_time_us() + 60'000'000;
+        this->context.decoded_timestamp = this->context.chunk_client_timestamp;
+        this->context.new_audio_client_playtime = this->context.decoded_timestamp - error_us;
+        this->state = SyncTaskState::SYNCHRONIZE_AUDIO;
+    }
+    void step() {
+        switch (this->state) {
+            case SyncTaskState::LOAD_CHUNK:
+                this->state = this->task.handle_load_chunk(this->context);
+                break;
+            case SyncTaskState::SYNCHRONIZE_AUDIO:
+                this->state = this->task.handle_synchronize_audio(this->context);
+                break;
+            case SyncTaskState::TRANSFER_AUDIO:
+                this->state = this->task.handle_transfer_audio(this->context);
+                break;
+            case SyncTaskState::INITIAL_SYNC:
+                FAIL() << "priming is over";
+        }
+    }
+    // Steps to the end of the loaded chunk. Bounded, so a chunk that never ends fails the caller's
+    // checks rather than hanging.
+    void play() {
+        for (int i = 0; i < 1000 && (this->state != SyncTaskState::LOAD_CHUNK ||
+                                     SyncTask::holds_partial_chunk(this->context));
+             ++i) {
+            this->step();
+        }
+    }
+    size_t ring_bytes_held() {
+        return this->task.inbound().ring()->quota(InboundHolder::PLAYER).outstanding();
+    }
+
+    std::unique_ptr<PlayerRole::Impl> impl = make_impl();
+    RecordingSink sink;
+    SyncTask& task = *impl->sync_task;
+    SyncContext context;
+    SyncTaskState state{SyncTaskState::LOAD_CHUNK};
+};
+
+}  // namespace
+
+// roles/player/v1.md "Codec framing": a chunk of any codec and length plays whole and in order
+// through a decode buffer of one size, and its item goes back to the ring once it has decoded.
+TEST(PlayerChunkPieces, AChunkOfAnyLengthPlaysWholeAndInOrder) {
+    struct Row {
+        const char* name;
+        EncodedStream stream;
+        size_t writes;
+    };
+    const Row rows[] = {
+        {"Control: PCM that fits the buffer", pcm_chunk(PIECE_FRAMES), 1},
+        {"PCM of 25 ms", pcm_chunk(1200), 2},
+        {"PCM of 150 ms", pcm_chunk(7200), 8},
+        {"PCM over the 150 ms a server may send", pcm_chunk(7248), 8},
+        {"PCM whose frames do not divide the buffer's 20 ms", pcm_chunk(4800, 0, 24), 8},
+        {"FLAC, one frame of 96 ms", flac_chunk(4608, 4608), 5},
+        {"FLAC, frames that split across pieces", flac_chunk(3 * 1152, 1152), 4},
+        {"FLAC, many frames to a piece", flac_chunk(2 * PIECE_FRAMES, 64), 2},
+#ifdef SENDSPIN_ENABLE_OPUS
+        {"Opus, one packet of 40 ms", opus_chunk(), 2},
+#endif
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        PieceFixture f(row.stream);
+        ASSERT_NO_FATAL_FAILURE(f.load(row.stream.chunk));
+        ASSERT_NO_FATAL_FAILURE(f.play());
+
+        EXPECT_TRUE(f.sink.written == row.stream.pcm)
+            << f.sink.written.size() << " of " << row.stream.pcm.size() << " bytes";
+        EXPECT_EQ(f.sink.writes.size(), row.writes);
+        EXPECT_EQ(f.context.encoded_item, nullptr);
+        EXPECT_EQ(f.ring_bytes_held(), 0U);
+        // The next chunk is judged late against the whole of this one.
+        const AudioStreamInfo& info = f.context.current_stream_info;
+        EXPECT_EQ(f.context.last_chunk_duration_us,
+                  info.frames_to_microseconds(info.bytes_to_frames(row.stream.pcm.size())));
+    }
+}
+
+// roles/player/v1.md "Sample deletion and insertion" corrects once per decoded chunk, and "Large
+// errors and startup" snaps in one shot: however many pieces a chunk decodes in, it loses or gains
+// one frame, or only its late part, or waits behind one silence.
+TEST(PlayerChunkPieces, AChunkIsCorrectedOnceHoweverManyPiecesItHas) {
+    constexpr size_t CHUNK_FRAMES = 5 * PIECE_FRAMES;  // 100 ms
+    struct Row {
+        const char* name;
+        int64_t error_us;       // Positive when the chunk is due after the audio before it ends
+        size_t silence_frames;  // Written ahead of the chunk
+        size_t skipped_frames;  // Of the chunk's start, never written
+        int added_frames;       // Of soft sync, added or removed
+    };
+    const Row rows[] = {
+        {"Control: on time", 0, 0, 0, 0},
+        {"due slightly later", 200, 0, 0, 1},
+        {"due slightly earlier", -200, 0, 0, -1},
+        {"early by more than a piece", 50'000, 2400, 0, 0},
+        {"late by half a piece", -10'000, 0, 480, 0},
+        {"late by exactly a piece", -20'000, 0, 960, 0},
+        {"late by a piece and a half", -30'000, 0, 1440, 0},
+    };
+    const EncodedStream stream = pcm_chunk(CHUNK_FRAMES);
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        PieceFixture f(stream);
+        // One chunk already played, so nothing of it may carry over.
+        ASSERT_NO_FATAL_FAILURE(f.load(stream.chunk));
+        ASSERT_NO_FATAL_FAILURE(f.play());
+        f.sink.written.clear();
+        ASSERT_NO_FATAL_FAILURE(f.load(stream.chunk, row.error_us));
+        ASSERT_NO_FATAL_FAILURE(f.play());
+
+        const std::vector<uint8_t>& written = f.sink.written;
+        const size_t silence = row.silence_frames * PIECE_FRAME_BYTES;
+        const size_t skipped = row.skipped_frames * PIECE_FRAME_BYTES;
+        ASSERT_EQ(written.size() / PIECE_FRAME_BYTES,
+                  row.silence_frames + CHUNK_FRAMES - row.skipped_frames +
+                      static_cast<size_t>(row.added_frames));
+        EXPECT_TRUE(std::all_of(written.begin(),
+                                written.begin() + static_cast<std::ptrdiff_t>(silence),
+                                [](uint8_t byte) { return byte == 0; }));
+        if (row.added_frames == 0) {
+            EXPECT_TRUE(std::equal(written.begin() + static_cast<std::ptrdiff_t>(silence),
+                                   written.end(),
+                                   stream.pcm.begin() + static_cast<std::ptrdiff_t>(skipped),
+                                   stream.pcm.end()));
+        }
+    }
+}
+
+// A chunk given up at any point of its decoding leaves nothing behind: the sink gets no more of it,
+// its item goes back to the ring, it does not change the length predicted for the next chunk, and
+// the next chunk plays as its own audio.
+TEST(PlayerChunkPieces, AChunkGivenUpPartwayLeavesNothingForTheNext) {
+    enum class Event : uint8_t { SEEK, CUT, STREAM_END };
+    enum class Point : uint8_t { BEFORE_ITS_FIRST_WRITE, BETWEEN_PIECES, ON_ITS_LAST_PIECE };
+    struct Codec {
+        const char* name;
+        EncodedStream stream;
+        EncodedStream next;
+        bool exact;
+    };
+    const Codec codecs[] = {
+        {"PCM", pcm_chunk(2 * PIECE_FRAMES), pcm_chunk(2 * PIECE_FRAMES, 1), true},
+        {"FLAC", flac_chunk(2 * PIECE_FRAMES, 2 * PIECE_FRAMES),
+         flac_chunk(2 * PIECE_FRAMES, 2 * PIECE_FRAMES, 1), true},
+#ifdef SENDSPIN_ENABLE_OPUS
+        // Opus decodes a packet from what it kept of the one before, so only its length is fixed.
+        {"Opus", opus_chunk(), opus_chunk(), false},
+#endif
+    };
+    const std::pair<const char*, Event> events[] = {{"stream/clear", Event::SEEK},
+                                                    {"stream/clear from the chunk", Event::CUT},
+                                                    {"stream/end", Event::STREAM_END}};
+    const std::pair<const char*, Point> points[] = {
+        {"before its first write", Point::BEFORE_ITS_FIRST_WRITE},
+        {"between pieces", Point::BETWEEN_PIECES},
+        {"on its last piece", Point::ON_ITS_LAST_PIECE}};
+
+    for (const Codec& codec : codecs) {
+        for (const auto& [event_name, event] : events) {
+            for (const auto& [point_name, point] : points) {
+                SCOPED_TRACE(std::string(codec.name) + ", " + event_name + " " + point_name);
+                PieceFixture f(codec.stream);
+                constexpr int64_t EARLIER_CHUNK_US = 12345;
+                f.context.last_chunk_duration_us = EARLIER_CHUNK_US;
+                ASSERT_NO_FATAL_FAILURE(f.load(codec.stream.chunk));
+                const auto reached = [&] {
+                    switch (point) {
+                        case Point::BEFORE_ITS_FIRST_WRITE:
+                            return true;
+                        case Point::BETWEEN_PIECES:
+                            return f.sink.writes.size() == 1 &&
+                                   f.context.decode_buffer.available() == 0;
+                        default:
+                            return f.context.encoded_item == nullptr;
+                    }
+                };
+                for (int i = 0; i < 10 && !reached(); ++i) {
+                    ASSERT_NO_FATAL_FAILURE(f.step());
+                }
+                ASSERT_TRUE(reached());
+                const size_t written_before = f.sink.written.size();
+
+                if (event == Event::SEEK) {
+                    f.impl->handle_stream_clear();
+                    f.task.discard_to_clear_marker(f.context);
+                } else if (event == Event::CUT) {
+                    f.impl->handle_stream_clear_from(CHUNK_SERVER_TS);
+                    f.task.apply_stream_cut(f.context, f.state);
+                    EXPECT_EQ(f.state, SyncTaskState::LOAD_CHUNK);
+                } else {
+                    f.task.release_held_item(f.context);
+                    f.task.reset_context(f.context);
+                }
+                EXPECT_EQ(f.context.decode_buffer.available(), 0U);
+                EXPECT_EQ(f.context.encoded_item, nullptr);
+                EXPECT_EQ(f.ring_bytes_held(), 0U);
+                if (event == Event::STREAM_END) {
+                    ASSERT_NO_FATAL_FAILURE(f.start_stream(codec.next));
+                } else if (point != Point::ON_ITS_LAST_PIECE) {
+                    EXPECT_EQ(f.context.last_chunk_duration_us, EARLIER_CHUNK_US);
+                }
+
+                ASSERT_NO_FATAL_FAILURE(f.load(codec.next.chunk));
+                ASSERT_NO_FATAL_FAILURE(f.play());
+                ASSERT_EQ(f.sink.written.size() - written_before, codec.next.pcm.size());
+                if (codec.exact) {
+                    EXPECT_TRUE(std::equal(codec.next.pcm.begin(), codec.next.pcm.end(),
+                                           f.sink.written.begin() +
+                                               static_cast<std::ptrdiff_t>(written_before)));
+                }
+            }
+        }
+    }
+}
+
+// roles/player/v1.md "stream/clear player": a chunk that starts before the cut stays, the part of it
+// not yet decoded included.
+TEST(PlayerChunkPieces, ACutPastAPartlyDecodedChunkLeavesItPlaying) {
+    const EncodedStream stream = pcm_chunk(2 * PIECE_FRAMES);
+    PieceFixture f(stream);
+    ASSERT_NO_FATAL_FAILURE(f.load(stream.chunk));
+    ASSERT_TRUE(SyncTask::holds_partial_chunk(f.context));
+
+    f.impl->handle_stream_clear_from(CHUNK_SERVER_TS + 1);
+    f.task.apply_stream_cut(f.context, f.state);
+    ASSERT_NO_FATAL_FAILURE(f.play());
+    EXPECT_TRUE(f.sink.written == stream.pcm);
+}
+
+// A chunk that stops decoding partway keeps what it already gave the sink and goes back to the
+// ring. For FLAC that ends the stream until the next codec header.
+TEST(PlayerChunkPieces, AnErrorPartwayKeepsWhatAlreadyPlayed) {
+    const EncodedStream stream = flac_chunk(4 * PIECE_FRAMES, 2 * PIECE_FRAMES);
+    PieceFixture f(stream);
+    std::vector<uint8_t> truncated = stream.chunk;
+    truncated.resize(truncated.size() - 10);  // The second frame ends early
+    ASSERT_NO_FATAL_FAILURE(f.load(truncated));
+    ASSERT_NO_FATAL_FAILURE(f.play());
+
+    ASSERT_EQ(f.sink.written.size(), 2 * DECODE_BUFFER_BYTES);
+    EXPECT_TRUE(std::equal(f.sink.written.begin(), f.sink.written.end(), stream.pcm.begin()));
+    EXPECT_EQ(f.context.encoded_item, nullptr);
+    EXPECT_EQ(f.ring_bytes_held(), 0U);
+    EXPECT_EQ(f.context.decoder->get_current_codec(), SendspinCodecFormat::UNSUPPORTED);
 }
 
 namespace {

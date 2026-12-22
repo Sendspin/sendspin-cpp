@@ -14,17 +14,7 @@
 
 #include "transfer_buffer.h"
 
-#include <cstring>
-
 namespace sendspin {
-
-// ============================================================================
-// Constructor / Destructor
-// ============================================================================
-
-TransferBuffer::~TransferBuffer() {
-    this->deallocate();
-}
 
 // ============================================================================
 // Public API
@@ -36,12 +26,6 @@ bool TransferBuffer::allocate(size_t buffer_size, MemoryLocation location) {
     this->data_start_ = this->buffer_.data();
     this->buffer_length_ = 0;
     return allocated;
-}
-
-void TransferBuffer::deallocate() {
-    this->buffer_.reset();
-    this->data_start_ = nullptr;
-    this->buffer_length_ = 0;
 }
 
 size_t TransferBuffer::free() const {
@@ -63,25 +47,6 @@ void TransferBuffer::decrease_buffer_length(size_t bytes) {
 
 void TransferBuffer::increase_buffer_length(size_t bytes) {
     this->buffer_length_ += bytes;
-}
-
-bool TransferBuffer::reallocate(size_t new_buffer_size) {
-    if (new_buffer_size < this->buffer_length_) {
-        return false;
-    }
-
-    // Shift existing data to the start so realloc preserves it
-    if ((this->buffer_length_ > 0) && (this->data_start_ != this->buffer_.data())) {
-        std::memmove(this->buffer_.data(), this->data_start_, this->buffer_length_);
-        this->data_start_ = this->buffer_.data();
-    }
-
-    if (!this->buffer_.realloc(new_buffer_size)) {
-        return false;
-    }
-
-    this->data_start_ = this->buffer_.data();
-    return true;
 }
 
 }  // namespace sendspin

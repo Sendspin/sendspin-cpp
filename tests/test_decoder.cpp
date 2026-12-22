@@ -18,25 +18,19 @@
 #include "audio_stream_info.h"
 #include "audio_types.h"
 #include "decoder.h"
-#include "platform/memory.h"
-#include "sync_task.h"
-#include "transfer_buffer.h"
+#include "encoded_chunk_helpers.h"
 
 #include <gtest/gtest.h>
 
 #include <cstdint>
-#include <cstring>
-#include <memory>
 #include <vector>
-
-#ifdef SENDSPIN_ENABLE_OPUS
-#include <opus.h>
-#endif
 
 using sendspin::AudioStreamInfo;
 using sendspin::SendspinDecoder;
-using sendspin::SyncContext;
-using sendspin::SyncTask;
+#ifdef SENDSPIN_ENABLE_OPUS
+using sendspin::test::opus_packet_40_ms;
+using sendspin::test::OPUS_FRAMES_40_MS;
+#endif
 
 namespace {
 
@@ -121,7 +115,6 @@ TEST(Decoder, FlacChunkWithSeveralFramesDecodesEveryFrame) {
         SCOPED_TRACE(row.name);
         SendspinDecoder decoder;
         start_flac(decoder);
-        ASSERT_EQ(decoder.get_decode_buffer_size(), FLAC_FRAME_PCM_BYTES);
         int calls = 0;
         EXPECT_EQ(decode_resuming(decoder, FLAC_FRAMES, row.room, &calls), flac_source_pcm());
         EXPECT_EQ(calls, row.calls);
@@ -207,10 +200,9 @@ TEST(Decoder, FlacErrorFailsTheStreamUntilTheNextHeader) {
     }
 }
 
-// A PCM chunk as long as roles/player/v1.md "Server Audio Send Constraints" allows (150 ms) fits
-// the decode buffer in one call; with less room, whole frames are copied per call and the caller
-// resumes. A chunk that is not whole frames is rejected.
-TEST(Decoder, PcmChunkAtTheSpecMaximumFitsOneCallAndPartialFramesAreRejected) {
+// A PCM chunk is copied in one call when the room allows; with less, whole frames are copied per
+// call and the caller resumes. A chunk that is not whole frames is rejected.
+TEST(Decoder, PcmChunkIsCopiedInWholeFramesAndPartialFramesAreRejected) {
     SendspinDecoder decoder;
     AudioStreamInfo info;
     const sendspin::DummyHeader header{.sample_rate = 48000, .bits_per_sample = 16, .channels = 2};
@@ -223,7 +215,7 @@ TEST(Decoder, PcmChunkAtTheSpecMaximumFitsOneCallAndPartialFramesAreRejected) {
     }
 
     int calls = 0;
-    EXPECT_EQ(decode_resuming(decoder, chunk, decoder.get_decode_buffer_size(), &calls), chunk);
+    EXPECT_EQ(decode_resuming(decoder, chunk, chunk.size(), &calls), chunk);
     EXPECT_EQ(calls, 1);
     // Room for half the chunk plus part of a frame: the first call still stops at a whole frame.
     EXPECT_EQ(decode_resuming(decoder, chunk, chunk.size() / 2 + 1, &calls), chunk);
@@ -235,39 +227,6 @@ TEST(Decoder, PcmChunkAtTheSpecMaximumFitsOneCallAndPartialFramesAreRejected) {
     EXPECT_FALSE(decoder.decode_audio_chunk(chunk.data(), info.frames_to_bytes(1) + 1,
                                             buffer.data(), buffer.size(), &consumed, &decoded));
 }
-
-namespace {
-
-#ifdef SENDSPIN_ENABLE_OPUS
-constexpr int OPUS_FRAMES_40_MS = 1920;  // 40 ms at 48 kHz
-
-/// One 40 ms Opus packet of a 48 kHz stereo ramp, twice the 20 ms the decode buffer starts with.
-std::vector<uint8_t> opus_packet_40_ms() {
-    int error = OPUS_OK;
-    OpusEncoder* encoder = opus_encoder_create(48000, 2, OPUS_APPLICATION_AUDIO, &error);
-    EXPECT_EQ(error, OPUS_OK);
-    if (encoder == nullptr) {
-        return {};
-    }
-    std::vector<int16_t> pcm(OPUS_FRAMES_40_MS * 2);
-    for (size_t i = 0; i < pcm.size(); ++i) {
-        pcm[i] = static_cast<int16_t>((i * 97 % 8000) - 4000);
-    }
-    std::vector<uint8_t> packet(4000);
-    const int packet_size = opus_encode(encoder, pcm.data(), OPUS_FRAMES_40_MS, packet.data(),
-                                        static_cast<opus_int32>(packet.size()));
-    opus_encoder_destroy(encoder);
-    EXPECT_GT(packet_size, 0);
-    packet.resize(packet_size > 0 ? static_cast<size_t>(packet_size) : 0);
-    return packet;
-}
-#endif
-
-/// The 48 kHz stereo header the PCM and Opus rows share.
-const sendspin::DummyHeader STEREO_48K_HEADER{
-    .sample_rate = 48000, .bits_per_sample = 16, .channels = 2};
-
-}  // namespace
 
 #ifdef SENDSPIN_ENABLE_OPUS
 namespace {
@@ -289,11 +248,10 @@ void start_opus(SendspinDecoder& decoder, uint32_t sample_rate, uint8_t channels
 TEST(Decoder, OpusPacketDecodesWhateverTheRoom) {
     const std::vector<uint8_t> packet = opus_packet_40_ms();
     ASSERT_FALSE(packet.empty());
-    constexpr size_t BYTES_20_MS = 3840;
+    constexpr size_t BYTES_20_MS = sendspin::DECODE_BUFFER_BYTES;
     int calls = 0;
     SendspinDecoder whole;
     start_opus(whole, 48000, 2);
-    ASSERT_EQ(whole.get_decode_buffer_size(), BYTES_20_MS);
     const std::vector<uint8_t> expected = decode_resuming(whole, packet, 2 * BYTES_20_MS, &calls);
     ASSERT_EQ(expected.size(), 2 * BYTES_20_MS);
     EXPECT_EQ(calls, 1);
@@ -321,7 +279,8 @@ TEST(Decoder, OpusStreamAfterAPartDecodedPacketDecodesInItsOwnFormat) {
         EXPECT_EQ(decode_resuming(decoder, packet, bytes, &calls).size(), bytes);
         EXPECT_EQ(calls, 1);
 
-        std::vector<uint8_t> buffer(decoder.get_decode_buffer_size());
+        // Room for half the packet
+        std::vector<uint8_t> buffer(bytes / 2);
         size_t consumed = 0;
         size_t decoded = 0;
         ASSERT_TRUE(decoder.decode_audio_chunk(packet.data(), packet.size(), buffer.data(),
@@ -351,7 +310,7 @@ TEST(Decoder, OpusErrorDropsThePacketOrTheStream) {
         SCOPED_TRACE(row.name);
         SendspinDecoder decoder;
         start_opus(decoder, row.sample_rate, 2);
-        std::vector<uint8_t> buffer(2 * decoder.get_decode_buffer_size());
+        std::vector<uint8_t> buffer(2 * sendspin::DECODE_BUFFER_BYTES);
         size_t consumed = 0;
         size_t decoded = 0;
         EXPECT_EQ(decoder.decode_audio_chunk(row.chunk.data(), row.chunk.size(), buffer.data(),
@@ -366,119 +325,3 @@ TEST(Decoder, OpusErrorDropsThePacketOrTheStream) {
     }
 }
 #endif
-
-namespace {
-
-/// A sync context decoding `header`'s stream, with the decode buffer the sync task allocates at a
-/// codec header: one decoder unit plus the soft-sync spare frame, and `extra_room` bytes more, as
-/// a buffer an earlier stream grew keeps.
-void start_context(SyncContext& context, const std::vector<uint8_t>& header,
-                   sendspin::ChunkType header_type, size_t extra_room = 0) {
-    context.decoder = std::make_unique<SendspinDecoder>();
-    ASSERT_TRUE(context.decoder->process_header(header.data(), header.size(), header_type,
-                                                &context.current_stream_info));
-    context.bytes_per_frame = context.current_stream_info.frames_to_bytes(1);
-    ASSERT_TRUE(context.decode_buffer.allocate(
-        context.decoder->get_decode_buffer_size() + context.bytes_per_frame + extra_room,
-        sendspin::MemoryLocation::PREFER_EXTERNAL));
-}
-
-/// Storage for an inbound ring item holding `chunk` as its encoded bytes, laid out as the sync
-/// task reads one: the item header, then the bytes.
-std::vector<uint32_t> chunk_item(const std::vector<uint8_t>& chunk) {
-    std::vector<uint32_t> storage((sizeof(sendspin::InboundItemHeader) + chunk.size()) /
-                                      sizeof(uint32_t) +
-                                  1);
-    auto* header = reinterpret_cast<sendspin::InboundItemHeader*>(storage.data());
-    *header = sendspin::InboundItemHeader{};
-    header->type = sendspin::CHUNK_TYPE_ENCODED_AUDIO;
-    header->data_len = static_cast<uint32_t>(chunk.size());
-    std::memcpy(sendspin::inbound_item_bytes(header), chunk.data(), chunk.size());
-    return storage;
-}
-
-}  // namespace
-
-// The sync task decodes a chunk all or nothing: every frame, growing the buffer as the decoder
-// asks, or, when any part fails or the whole decodes past roles/player/v1.md "Server Audio Send
-// Constraints" (150 ms), none of it. Reached: SyncTask::decode_whole_chunk(), since nothing public
-// runs that loop without the sync thread.
-TEST(SyncTaskDecodeWholeChunk, DecodesEveryFrameOrLeavesTheBufferEmpty) {
-    const std::vector<uint8_t> stereo_48k_header(
-        reinterpret_cast<const uint8_t*>(&STEREO_48K_HEADER),
-        reinterpret_cast<const uint8_t*>(&STEREO_48K_HEADER) + sizeof(STEREO_48K_HEADER));
-#ifdef SENDSPIN_ENABLE_OPUS
-    const std::vector<uint8_t> opus_packet = opus_packet_40_ms();
-    ASSERT_FALSE(opus_packet.empty());
-#endif
-    struct Row {
-        const char* name;
-        const std::vector<uint8_t>* header;
-        sendspin::ChunkType header_type;
-        std::vector<uint8_t> chunk;
-        size_t output_bytes;  // 0 when the chunk must fail
-        size_t extra_room = 0;
-    };
-    const Row rows[] = {
-        {"Control: three FLAC frames outgrow a one-frame buffer", &FLAC_HEADER,
-         sendspin::CHUNK_TYPE_FLAC_HEADER, FLAC_FRAMES, 3 * FLAC_FRAME_PCM_BYTES},
-        {"FLAC frames into a buffer with room for a frame and a half", &FLAC_HEADER,
-         sendspin::CHUNK_TYPE_FLAC_HEADER, FLAC_FRAMES, 3 * FLAC_FRAME_PCM_BYTES,
-         FLAC_FRAME_PCM_BYTES / 2},
-        {"FLAC chunk ending mid-frame", &FLAC_HEADER, sendspin::CHUNK_TYPE_FLAC_HEADER,
-         std::vector<uint8_t>(FLAC_FRAMES.begin(), FLAC_FRAMES.end() - 10), 0},
-#ifdef SENDSPIN_ENABLE_OPUS
-        {"Control: 40 ms Opus packet decodes over two calls as the buffer grows", &stereo_48k_header,
-         sendspin::CHUNK_TYPE_OPUS_DUMMY_HEADER, opus_packet, 7680},
-#endif
-        {"Control: PCM chunk of 150 ms", &stereo_48k_header,
-         sendspin::CHUNK_TYPE_PCM_DUMMY_HEADER, std::vector<uint8_t>(28800, 0x11), 28800},
-        {"PCM chunk of 151 ms", &stereo_48k_header, sendspin::CHUNK_TYPE_PCM_DUMMY_HEADER,
-         std::vector<uint8_t>(28800 + 192, 0x11), 0},
-    };
-    for (const Row& row : rows) {
-        SCOPED_TRACE(row.name);
-        SyncContext context;
-        ASSERT_NO_FATAL_FAILURE(
-            start_context(context, *row.header, row.header_type, row.extra_room));
-        std::vector<uint32_t> storage = chunk_item(row.chunk);
-        context.encoded_item = storage.data();
-
-        // FAILED, not ALLOCATION_FAILED: only the latter makes the caller abandon the stream.
-        EXPECT_EQ(SyncTask::decode_whole_chunk(context),
-                  row.output_bytes != 0 ? sendspin::DecodeResult::SUCCESS
-                                        : sendspin::DecodeResult::FAILED);
-        EXPECT_EQ(context.decode_buffer.available(), row.output_bytes);
-        if (row.header_type == sendspin::CHUNK_TYPE_FLAC_HEADER && row.output_bytes != 0) {
-            const std::vector<uint8_t> pcm = flac_source_pcm();
-            ASSERT_EQ(context.decode_buffer.available(), pcm.size());
-            EXPECT_EQ(std::memcmp(context.decode_buffer.get_buffer_start(), pcm.data(), pcm.size()),
-                      0);
-        }
-    }
-}
-
-// A chunk that fails with part of a split frame still in the decoder drops that part too, so the
-// next chunk decodes to its own audio alone.
-TEST(SyncTaskDecodeWholeChunk, FailedChunkLeavesNothingForTheNext) {
-    // 78 frames of 16 samples: 156 ms at 8 kHz, past the 150 ms a chunk may hold.
-    std::vector<uint8_t> overlong;
-    for (int i = 0; i < 26; ++i) {
-        overlong.insert(overlong.end(), FLAC_FRAMES.begin(), FLAC_FRAMES.end());
-    }
-    SyncContext context;
-    // Half a frame of extra room, so every call ends partway through a frame.
-    ASSERT_NO_FATAL_FAILURE(start_context(context, FLAC_HEADER, sendspin::CHUNK_TYPE_FLAC_HEADER,
-                                          FLAC_FRAME_PCM_BYTES / 2));
-    std::vector<uint32_t> overlong_item = chunk_item(overlong);
-    context.encoded_item = overlong_item.data();
-    ASSERT_EQ(SyncTask::decode_whole_chunk(context), sendspin::DecodeResult::FAILED);
-    EXPECT_FALSE(context.decoder->has_pending_output());
-
-    std::vector<uint32_t> next_item = chunk_item(FLAC_FRAMES);
-    context.encoded_item = next_item.data();
-    ASSERT_EQ(SyncTask::decode_whole_chunk(context), sendspin::DecodeResult::SUCCESS);
-    const std::vector<uint8_t> pcm = flac_source_pcm();
-    ASSERT_EQ(context.decode_buffer.available(), pcm.size());
-    EXPECT_EQ(std::memcmp(context.decode_buffer.get_buffer_start(), pcm.data(), pcm.size()), 0);
-}

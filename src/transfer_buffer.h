@@ -31,9 +31,8 @@ namespace sendspin {
  * audio output sink.
  *
  * Manages a flat byte array with read/write cursors for audio data transfer. Data is written at
- * get_buffer_end() and read from get_buffer_start(). Supports dynamic reallocation. Held by value:
- * only the backing array comes from the platform heap, so an owner can allocate it on first use
- * and turn a failure into a refusal.
+ * get_buffer_end() and read from get_buffer_start(). Held by value: only the backing array comes
+ * from the platform heap, so an owner can turn a failed allocation into a refusal.
  *
  * Usage:
  *   1. Call allocate() to allocate the backing buffer.
@@ -54,23 +53,12 @@ namespace sendspin {
 class TransferBuffer {
 public:
     TransferBuffer() = default;
-    ~TransferBuffer();
 
     /// @brief Allocates the backing buffer, freeing any held one, and empties the buffer.
     /// @param buffer_size Size of the buffer in bytes.
-    /// @param location Memory placement preference for the backing allocation. Subsequent
-    /// reallocate() calls reuse this preference.
+    /// @param location Memory placement preference for the backing allocation.
     /// @return True if allocation succeeded, false otherwise (the buffer is left unallocated).
     bool allocate(size_t buffer_size, MemoryLocation location);
-
-    /// @brief Releases the backing buffer and resets all tracking state.
-    void deallocate();
-
-    /// @brief Whether a backing buffer is held.
-    /// @return True after a successful allocate() until deallocate().
-    bool is_allocated() const {
-        return static_cast<bool>(this->buffer_);
-    }
 
     /// @brief Returns the number of bytes available to read.
     /// @return Number of bytes currently held in the buffer.
@@ -90,12 +78,6 @@ public:
         return this->data_start_;
     }
 
-    /// @brief Returns the allocated capacity in bytes.
-    /// @return Total size of the backing allocation in bytes.
-    size_t capacity() const {
-        return this->buffer_.size();
-    }
-
     /// @brief Returns the number of free bytes available to write.
     /// @return Number of bytes that can be written before the buffer is full.
     size_t free() const;
@@ -107,11 +89,6 @@ public:
     /// @brief Advances the write cursor after data has been written.
     /// @param bytes Number of bytes written past the current end of the buffer.
     void increase_buffer_length(size_t bytes);
-
-    /// @brief Reallocates the buffer, preserving existing data.
-    /// @param new_buffer_size New size in bytes. Must be >= available().
-    /// @return True if successful, false otherwise (original buffer remains valid).
-    bool reallocate(size_t new_buffer_size);
 
 protected:
     // Struct fields

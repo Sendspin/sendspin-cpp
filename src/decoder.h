@@ -20,6 +20,7 @@
 #include "audio_stream_info.h"
 #include "audio_types.h"
 #include "platform/memory.h"
+#include "protocol_messages.h"     // For MAX_OPUS_CHANNELS
 #include "sendspin/player_role.h"  // For SendspinCodecFormat
 #include <micro_flac/flac_decoder.h>
 #ifdef SENDSPIN_ENABLE_OPUS
@@ -37,6 +38,11 @@ static constexpr uint32_t MAX_AUDIO_CHUNK_MS = 150U;
 /// writes micro-opus's 16-bit samples.
 static constexpr uint8_t OPUS_DECODED_BITS_PER_SAMPLE = 16U;
 
+/// @brief Output room that is enough for every decode_audio_chunk() call: 20 ms of 48 kHz stereo
+/// Opus, the longest unit micro-opus writes
+static constexpr size_t DECODE_BUFFER_BYTES =
+    static_cast<size_t>(48000 / 50) * MAX_OPUS_CHANNELS * (OPUS_DECODED_BITS_PER_SAMPLE / 8);
+
 /**
  * @brief Audio decoder wrapper supporting FLAC, raw PCM, and (with SENDSPIN_ENABLE_OPUS) Opus
  *
@@ -48,10 +54,10 @@ static constexpr uint8_t OPUS_DECODED_BITS_PER_SAMPLE = 16U;
  *
  * Usage:
  * 1. Call process_header() with the first chunk to initialize the codec and stream info
- * 2. Allocate an output buffer of at least get_decode_buffer_size() bytes
+ * 2. Allocate an output buffer of at least DECODE_BUFFER_BYTES
  * 3. Call decode_audio_chunk() for each encoded chunk. While it consumes less than the whole
- *    chunk or has_pending_output(), keep what it decoded, make at least get_decode_buffer_size()
- *    bytes free, and call again with the rest, which may be empty.
+ *    chunk or has_pending_output(), use what it decoded, make at least DECODE_BUFFER_BYTES free,
+ *    and call again with the rest, which may be empty; or give the rest up with discard_chunk().
  * 4. Call reset_decoders() when the stream ends or a new stream starts
  *
  * @code
@@ -60,7 +66,7 @@ static constexpr uint8_t OPUS_DECODED_BITS_PER_SAMPLE = 16U;
  *
  * decoder.process_header(header_data, header_size, CHUNK_TYPE_FLAC_HEADER, &stream_info);
  *
- * std::vector<uint8_t> output(decoder.get_decode_buffer_size());
+ * std::vector<uint8_t> output(DECODE_BUFFER_BYTES);
  * size_t consumed = 0;
  * size_t decoded_size = 0;
  * decoder.decode_audio_chunk(encoded_data, encoded_size, output.data(), output.size(), &consumed,
@@ -91,22 +97,28 @@ public:
                         AudioStreamInfo* stream_info);
 
     /// @brief Decodes an encoded audio chunk into a caller-provided buffer.
-    /// @details get_decode_buffer_size() bytes of room is enough for any codec; FLAC and PCM make
-    /// progress with room for one sample frame, Opus needs all of it.
+    /// @details DECODE_BUFFER_BYTES of room is enough for any codec; FLAC and PCM make progress
+    /// with room for one sample frame, Opus needs 20 ms of its own format.
     /// @param data Pointer to the encoded audio data.
     /// @param data_size Size of the encoded audio data in bytes; 0 only to output what
     ///        has_pending_output() holds.
     /// @param output_buffer Pointer to the buffer where decoded audio will be written.
     /// @param output_buffer_size Size of the output buffer in bytes.
     /// @param[out] consumed Encoded bytes decoded. Less than data_size, or has_pending_output()
-    ///             afterward, means the output ran out of room: make get_decode_buffer_size()
-    ///             bytes free and call again with the rest. The decoder keeps no copy of an Opus
+    ///             afterward, means the output ran out of room: make DECODE_BUFFER_BYTES
+    ///             free and call again with the rest. The decoder keeps no copy of an Opus
     ///             packet, so its bytes must not change until it is consumed.
     /// @param[out] decoded_size Decoded bytes written.
     /// @return False on a decode error. A FLAC error, or an Opus one that is not the packet's,
     ///         also fails every later chunk, until the next process_header().
     bool decode_audio_chunk(const uint8_t* data, size_t data_size, uint8_t* output_buffer,
                             size_t output_buffer_size, size_t* consumed, size_t* decoded_size);
+
+    /// @brief Gives up the chunk the last decode_audio_chunk() call left partly decoded, so the
+    /// next call starts another one
+    /// @param scratch Overwritten with the audio dropped; room for at least one frame.
+    /// @param scratch_size Size of `scratch` in bytes.
+    void discard_chunk(uint8_t* scratch, size_t scratch_size);
 
     /// @brief Whether the decoder holds the rest of a FLAC frame that the last
     /// decode_audio_chunk() call had no room to output
@@ -116,14 +128,6 @@ public:
     /// @return The codec format in use for decoding.
     SendspinCodecFormat get_current_codec() const {
         return this->current_codec_;
-    }
-
-    /// @brief Returns the size to allocate for the decoded-output buffer.
-    /// @details The free space to make before each decode_audio_chunk() call: one maximum-size
-    /// FLAC frame, MAX_AUDIO_CHUNK_MS of PCM, or 20 ms of Opus.
-    /// @return Required decoded-output buffer size in bytes.
-    size_t get_decode_buffer_size() const {
-        return this->decode_buffer_size_;
     }
 
     // ========================================
@@ -154,9 +158,6 @@ protected:
 #ifdef SENDSPIN_ENABLE_OPUS
     micro_opus::OpusPacketDecoder opus_decoder_;
 #endif
-
-    // size_t fields
-    size_t decode_buffer_size_{0};
 
     // 32-bit fields
     SendspinCodecFormat current_codec_ = SendspinCodecFormat::UNSUPPORTED;

@@ -25,6 +25,7 @@
 #include "inline_vector.h"
 #include "platform/event_flags.h"
 #include "platform/shadow_slot.h"
+#include "protocol_messages.h"
 #include "sendspin/player_role.h"
 #include "transfer_buffer.h"
 
@@ -84,33 +85,37 @@ protected:
 /// @brief States of the sync task's inner decode/playback loop
 enum class SyncTaskState : uint8_t {
     INITIAL_SYNC,       // Priming the audio pipeline with silence before playback
-    LOAD_CHUNK,         // Loading and decoding the next encoded chunk
+    LOAD_CHUNK,         // Decoding the next piece of a chunk, or loading the next one
     SYNCHRONIZE_AUDIO,  // Applying sync corrections (hard or soft) to align playback
     TRANSFER_AUDIO,     // Sending buffered PCM frames to the audio sink
 };
 
-/// @brief Result of decoding a single encoded audio chunk
+/// @brief Result of decoding a piece of an encoded audio chunk
 enum class DecodeResult : uint8_t {
-    SUCCESS,            // Audio decoded successfully (or header processed)
-    SKIPPED,            // Chunk skipped because it cannot be played in time
-    FAILED,             // Decoder failed to decode the chunk
-    ALLOCATION_FAILED,  // Decode buffer allocation failed; the stream is abandoned
+    SUCCESS,  // Audio decoded successfully (or header processed)
+    SKIPPED,  // Chunk skipped because it cannot be played in time
+    FAILED,   // Decoder failed to decode the chunk
 };
+
+/// @brief Size of the decode buffer: the decoder's room for a piece of a chunk, and past it one
+/// spare frame of the widest listed format (MAX_AUDIO_CHANNELS of 32 bits) for soft sync to insert
+static constexpr size_t DECODE_BUFFER_CAPACITY =
+    DECODE_BUFFER_BYTES + static_cast<size_t>(MAX_AUDIO_CHANNELS) * sizeof(int32_t);
 
 /// @brief Working state shared across the sync task's inner decode/sync/transfer loop
 struct SyncContext {
     // Struct fields
     AudioStreamInfo current_stream_info;  // Contains uint32_t and smaller members
-    TransferBuffer decode_buffer;  // Reusable decode + output buffer, allocated at the first codec
-                                   // header; reserves one spare frame past the decoded data for
-                                   // soft-sync frame insertion
-    QueuedAudio queued_audio;      // Written to the sink, not yet reported played
+    TransferBuffer decode_buffer;         // One piece of decoded audio on its way to the sink,
+                                          // DECODE_BUFFER_CAPACITY bytes
+    QueuedAudio queued_audio;             // Written to the sink, not yet reported played
 
     // Pointer fields
     std::unique_ptr<SendspinDecoder> decoder;
     /// The inbound ring item being decoded: an audio chunk, decoded straight from the ring
     /// storage it was received and decrypted into, or a codec header or stream/clear marker the
-    /// protocol task wrote. Returned to the ring once processed.
+    /// protocol task wrote. Returned to the ring once processed: a chunk that decodes to more
+    /// than one piece stays here until its last (holds_partial_chunk()).
     void* encoded_item{nullptr};
     /// The next stream's codec header, taken while the stream a stream/end had already ended was
     /// still active; IDLE starts from it (load_next_chunk(), wait_for_codec_header()).
@@ -118,6 +123,9 @@ struct SyncContext {
 
     // 64-bit fields
     int64_t decoded_timestamp{0};  // Timestamp for decoded audio
+    /// When the current chunk plays, on the client clock and less the output delays; converted
+    /// once, so every piece keeps to one timeline
+    int64_t chunk_client_timestamp{0};
     /// Server timestamp of the chunk the decoded audio came from, judged against a
     /// stream/clear's from_timestamp (apply_stream_cut())
     int64_t decoded_server_timestamp{0};
@@ -131,8 +139,12 @@ struct SyncContext {
 
     // size_t fields
     size_t bytes_per_frame{0};
+    size_t chunk_input_used{0};   // Encoded bytes of the current chunk already decoded
     size_t silence_remaining{0};  // Bytes of silence still to emit before the next/held chunk
                                   // (initial-sync priming or hard-sync gap fill)
+
+    // 32-bit fields
+    uint32_t chunk_frames_decoded{0};  // Frames the current chunk has decoded to so far
 
     // 16-bit fields
     uint16_t active_ordinal{0};  // Ordinal of the codec header the active stream started on
@@ -140,13 +152,13 @@ struct SyncContext {
     // 8-bit fields
     bool hard_syncing{true};  // Starts true so initial sync uses tight settle threshold
     bool initial_decode{false};
-    bool release_chunk{false};
+    bool release_chunk{false};  // The chunk last loaded is synced: its audio may go to the sink,
+                                // and its later pieces follow without another correction
     bool aligning{true};  // True during initial-sync alignment (both priming phases) and post-seek
                           // re-alignment; cleared on first in-tolerance sync. Hard syncs while
                           // aligning are expected and are not a loss of sync.
     bool sync_lost{false};  // True between an unexpected hard sync and the next in-tolerance
                             // sync; edge-triggers the lost/regained log lines.
-    bool abandoned{false};  // Set by abandon_stream(); ends the active stream at the next check
 };
 
 /// @brief Event flag bits used for sync task lifecycle and command signaling
@@ -187,6 +199,8 @@ public:
     /// Call after init(), once per client start. The thread idles until a codec header arrives.
     /// @param ring The client's inbound ring for this run.
     /// @param task_stack_in_psram Whether to allocate the task stack in PSRAM (ESP-IDF only).
+    /// @return false when the thread is already running, or the item list or the decode buffer
+    /// cannot be created.
     bool start(InboundRing* ring, bool task_stack_in_psram, unsigned priority);
 
     /// @brief Signals the task to stop, joins the thread, and returns every item it held or had
@@ -275,7 +289,8 @@ protected:
     /// @brief Handles the INITIAL_SYNC state: feeds zeros to prime the audio pipeline
     SyncTaskState handle_initial_sync(SyncContext& sync_context);
 
-    /// @brief Handles the LOAD_CHUNK state: loads and decodes the next encoded chunk
+    /// @brief Handles the LOAD_CHUNK state: decodes the next piece of the chunk partly decoded, or
+    /// else loads the next encoded chunk and decodes its first
     SyncTaskState handle_load_chunk(SyncContext& sync_context);
 
     /// @brief Handles the SYNCHRONIZE_AUDIO state: applies sync corrections based on predicted
@@ -337,16 +352,23 @@ protected:
     /// Returns 1 if a frame was added, 0 if preconditions not met.
     int32_t soft_sync_insert_frame(SyncContext& sync_context);
 
-    /// @brief Decodes the current encoded chunk
+    /// @brief Processes the item just loaded: a codec header, a stream/clear marker, or a chunk,
+    /// whose first piece it decodes
     DecodeResult decode_chunk(SyncContext& sync_context);
 
-    /// @brief Decodes all of the current encoded chunk into the decode buffer, growing it as the
-    /// decoder asks. On failure the buffer is left as it was. Reads and writes only
-    /// `sync_context`.
-    /// @return SUCCESS; ALLOCATION_FAILED when the buffer could not grow (the caller abandons
-    ///         the stream, as the decoder may hold part of the chunk until the next codec header);
-    ///         FAILED for a chunk that does not decode, of which the decoder holds nothing.
-    static DecodeResult decode_whole_chunk(SyncContext& sync_context);
+    /// @brief Decodes the current chunk's next piece, as much as fits, into the empty decode
+    /// buffer, and returns the chunk's item to the ring once none is left
+    /// @return SUCCESS, or FAILED for a chunk that does not decode: its item is returned, and what
+    ///         earlier pieces gave the sink stays played.
+    DecodeResult decode_piece(SyncContext& sync_context);
+
+    /// @brief Whether `encoded_item` is a chunk with more to decode. True only between pieces: a
+    /// chunk is returned to the ring in the step that decodes its last one.
+    static bool holds_partial_chunk(const SyncContext& sync_context);
+
+    /// @brief Drops what is left of the current chunk: its decoded audio, and the part not yet
+    /// decoded with its item
+    void drop_chunk(SyncContext& sync_context);
 
     /// @brief Waits in IDLE for a pending codec header (is_pending_header()), starting from
     /// `sync_context.next_header` and discarding everything else
@@ -365,33 +387,24 @@ protected:
     /// already have consumed before taking the header.
     bool is_pending_header(void* item) const;
 
-    /// @brief Handles a stream/clear (seek): discards queued chunks up to (and including) the
-    /// CHUNK_TYPE_STREAM_CLEAR_MARKER, keeping the newest pending codec header in
-    /// `encoded_item`, then applies apply_stream_clear()
+    /// @brief Handles a stream/clear (seek): drops the current chunk (drop_chunk()), discards
+    /// queued chunks up to (and including) the CHUNK_TYPE_STREAM_CLEAR_MARKER, keeping the newest
+    /// pending codec header in `encoded_item`, then applies apply_stream_clear()
     void discard_to_clear_marker(SyncContext& sync_context);
 
-    /// @brief Drops in-flight decoded audio and pending silence (they carry the pre-seek timeline),
-    /// forces hard_syncing on, and clears COMMAND_STREAM_CLEAR. Codec/decoder state, playtime
-    /// accounting, and initial_decode are left intact; the next chunk's server timestamp lets the
-    /// sync logic re-align on its own. The caller re-enters the loop at INITIAL_SYNC so unfinished
-    /// priming resumes.
+    /// @brief Drops pending silence (it carries the pre-seek timeline), forces hard_syncing on, and
+    /// clears COMMAND_STREAM_CLEAR. Codec/decoder state, playtime accounting, and initial_decode
+    /// are left intact; the next chunk's server timestamp lets the sync logic re-align on its own.
+    /// The caller re-enters the loop at INITIAL_SYNC so unfinished priming resumes.
     void apply_stream_clear(SyncContext& sync_context);
 
-    /// @brief Handles COMMAND_STREAM_CUT: clears it, then drops the decoded audio and the gap
-    /// silence ahead of it when the chunk it came from starts at or after
+    /// @brief Handles COMMAND_STREAM_CUT: clears it, then drops the current chunk (drop_chunk())
+    /// and the gap silence ahead of it when it starts at or after
     /// InboundItemList::cut_since_take(), moving `sync_state` to LOAD_CHUNK, and notes the cut
-    /// in `pending_cut_us` for decode_chunk(), or sets hard_syncing itself when the decoded chunk,
+    /// in `pending_cut_us` for decode_chunk(), or sets hard_syncing itself when the current chunk,
     /// not yet synced, is already the replacement. The codec, the decoder, the playtime accounting
     /// and aligning stay as they are.
     void apply_stream_cut(SyncContext& sync_context, SyncTaskState& sync_state);
-
-    /// @brief Gives up the active stream after a decode buffer allocation failure: frees the
-    /// decode buffer and resets the codec state (the FLAC decoder object is kept for the next FLAC
-    /// stream), and marks the stream
-    /// abandoned so the inner loop leaves for IDLE. IDLE returns the stream's remaining chunks as
-    /// it takes them, so none stays charged to the player, and starts again on a later stream's
-    /// codec header.
-    void abandon_stream(SyncContext& sync_context);
 
     /// @brief Leaves `encoded_item` empty on the way to IDLE: a still-pending codec header moves
     /// to `next_header` for IDLE to start from, anything else goes back to the ring
