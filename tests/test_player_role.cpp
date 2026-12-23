@@ -22,7 +22,8 @@
 /// never start the client, so they publish and adopt each client/state snapshot and dispatch the
 /// message themselves, reaching SendspinClient's protocol_task_, build_client_state(),
 /// adopt_client_state(), connection_manager_ (its install_admitted()) and
-/// process_binary_message().
+/// process_binary_message(). The fade tests call SyncTask's adjust_length() on a SyncContext of
+/// their own, as only a chosen correction of known audio pins its output.
 
 #include "audio_utils.h"
 #include "connection.h"
@@ -1812,8 +1813,8 @@ EncodedStream opus_chunk() {
 // decoded, priming is over and the sync has settled. Its tests reach SyncTask's handle_*() steps
 // and holds_partial_chunk(), which the sync thread runs, and its reset_context(),
 // release_held_item(), discard_to_clear_marker() and apply_stream_cut(), the steps that can end a
-// chunk early. They also reach its adjust_length(), whose output only a chosen correction of known
-// audio pins, and SinkClock's drift_ppm_, which reports would take minutes of audio to teach.
+// chunk early. They also reach SinkClock's drift_ppm_, which reports would take minutes of audio to
+// teach.
 struct PieceFixture {
     explicit PieceFixture(const EncodedStream& stream) {
         this->impl->listener = &this->sink;
@@ -2157,35 +2158,52 @@ TEST(PlayerChunkPieces, CorrectedFramesFadeOverTheWholePiece) {
     }
 }
 
-// Audio that swings from one end of its range to the other every frame fades between them without
-// wrapping.
-TEST(PlayerChunkPieces, AFullScaleSwingFadesWithoutWrapping) {
+// Audio that alternates between two levels every frame shows each fade's rounding: to the nearest
+// step the bit depth holds, as cutting off would shift quiet audio down, and without wrapping at
+// full scale.
+TEST(PlayerChunkPieces, AFadeRoundsToTheNearestStepWithoutWrapping) {
     constexpr size_t FRAMES = 400;
-    constexpr double FULL_SCALE = 2147483648.0;
     for (const uint8_t bit_depth : {8, 16, 24, 32}) {
-        SCOPED_TRACE(static_cast<int>(bit_depth));
-        SyncContext context;
-        context.current_stream_info = AudioStreamInfo(bit_depth, 1, PIECE_RATE);
-        const size_t sample_bytes = bit_depth / 8;
-        context.bytes_per_frame = sample_bytes;
-        ASSERT_TRUE(context.decode_buffer.allocate(DECODE_BUFFER_CAPACITY,
-                                                   MemoryLocation::PREFER_INTERNAL));
-        uint8_t* in = context.decode_buffer.get_buffer_end();
-        for (size_t i = 0; i < FRAMES; ++i) {
-            pack_q31_as_audio_sample(i % 2 == 0 ? INT32_MAX : INT32_MIN, in + i * sample_bytes,
-                                     sample_bytes);
-        }
-        context.decode_buffer.increase_buffer_length(FRAMES * sample_bytes);
+        const int64_t top = (int64_t{1} << (bit_depth - 1)) - 1;
+        const std::pair<int64_t, int64_t> level_pairs[] = {{0, 1}, {top, -top - 1}};
+        for (const auto& levels : level_pairs) {
+            for (const int asked : {1, -1}) {
+                SCOPED_TRACE(testing::Message() << static_cast<int>(bit_depth) << " bits, up to "
+                                                << levels.first << ", " << asked);
+                SyncContext context;
+                context.current_stream_info = AudioStreamInfo(bit_depth, 1, PIECE_RATE);
+                const size_t sample_bytes = bit_depth / 8;
+                context.bytes_per_frame = sample_bytes;
+                ASSERT_TRUE(context.decode_buffer.allocate(DECODE_BUFFER_CAPACITY,
+                                                           MemoryLocation::PREFER_INTERNAL));
+                const int32_t step = static_cast<int32_t>(int64_t{1} << (32 - bit_depth));
+                uint8_t* in = context.decode_buffer.get_buffer_end();
+                for (size_t i = 0; i < FRAMES; ++i) {
+                    const int64_t level = i % 2 == 0 ? levels.first : levels.second;
+                    pack_q31_as_audio_sample(static_cast<int32_t>(level * step),
+                                             in + i * sample_bytes, sample_bytes);
+                }
+                context.decode_buffer.increase_buffer_length(FRAMES * sample_bytes);
 
-        ASSERT_EQ(SyncTask::adjust_length(context, 1), 1);
-        const uint8_t* out = context.decode_buffer.get_buffer_start();
-        for (size_t i = 0; i < FRAMES; ++i) {
-            const double t = static_cast<double>(i) / FRAMES;
-            const double swing = 1.0 - 2.0 * t * t * (3.0 - 2.0 * t);
-            const double level = unpack_audio_sample_to_q31(out + i * sample_bytes, sample_bytes);
-            ASSERT_NEAR(level / FULL_SCALE, i % 2 == 0 ? swing : -swing,
-                        3e-4 + std::ldexp(1.0, 2 - bit_depth))
-                << "frame " << i;
+                ASSERT_EQ(SyncTask::adjust_length(context, asked), asked);
+                const size_t out_frames = FRAMES + asked;
+                const uint8_t* out = context.decode_buffer.get_buffer_start();
+                const auto swing = static_cast<double>(levels.second - levels.first);
+                // For the 15-bit weight, and the few units of 2^31 the mix is good to
+                const double slack = 3e-4 * std::abs(swing) + 7.0 / step;
+                for (size_t i = 0; i < out_frames; ++i) {
+                    const double t = static_cast<double>(i) / (out_frames - 1);
+                    // At the end the fade is over, on the frame of the other level.
+                    const double faded = t * t * (3.0 - 2.0 * t);
+                    const double expected =
+                        static_cast<double>(levels.first) + swing * (i % 2 == 0 ? faded : 1 - faded);
+                    const double level =
+                        static_cast<double>(
+                            unpack_audio_sample_to_q31(out + i * sample_bytes, sample_bytes)) /
+                        step;
+                    ASSERT_NEAR(level, expected, 0.5 + slack) << "frame " << i;
+                }
+            }
         }
     }
 }

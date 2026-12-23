@@ -35,11 +35,11 @@ void CorrectionRate::judge(int64_t error_us, double drift_ppm, uint32_t sample_r
     this->error_us_ =
         static_cast<double>(error_us - std::clamp(error_us, -dead_band_us, dead_band_us));
     this->drift_ppm_ = drift_ppm;
-    // A seek, an underrun or a clock step can move the error past zero with no hard sync; the speed
-    // that closed the old one would then widen it.
-    if (this->closing_ppm_ * this->error_us_ <= 0.0) {
-        this->closing_ppm_ = 0.0;
-    }
+    // A seek, an underrun or a clock step can shrink the error or move it past zero with no hard
+    // sync. Critically damped, a speed up to this closes what is left without overshooting.
+    const double limit_ppm = CLOSING_FREQUENCY * this->error_us_;
+    this->closing_ppm_ =
+        std::clamp(this->closing_ppm_, std::min(0.0, limit_ppm), std::max(0.0, limit_ppm));
 }
 
 int32_t CorrectionRate::advance(uint32_t frames, uint32_t sample_rate) {

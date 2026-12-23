@@ -99,7 +99,7 @@ static SS_ALWAYS_INLINE inline int32_t fade_weight(uint32_t position) {
 }
 
 /// @brief Mixes `next` into `first` by `weight_q31` in one high-word multiply
-/// @return The mix, to within 7 of the 2^31 full scale. It cannot wrap, and at 16 and 24 bits it is
+/// @return The mix, to within 7 of the 2^31 full scale. It cannot wrap, and up to 24 bits it is
 /// never outside the two.
 static SS_ALWAYS_INLINE inline int32_t mix_q31(int32_t first, int32_t next, int32_t weight_q31) {
     // Half the way from one to the other, and even, so rounding down cannot carry it past `next`'s
@@ -123,6 +123,9 @@ struct FadeRun {
 /// caller, as the loop runs for every sample of a piece.
 template <size_t SAMPLE_BYTES>
 static SS_NOINLINE void fade_frames(uint8_t* start, size_t channels, const FadeRun& run) {
+    // Half of the least a sample holds, so that packing rounds: cut off, a fade would shift quiet
+    // audio down.
+    constexpr auto HALF_STEP = static_cast<int32_t>((1U << (32 - 8 * SAMPLE_BYTES)) >> 1);
     const size_t frame_bytes = channels * SAMPLE_BYTES;
     const uint64_t step = run.step;
     const size_t count = run.count;
@@ -144,7 +147,8 @@ static SS_NOINLINE void fade_frames(uint8_t* start, size_t channels, const FadeR
         for (size_t offset = 0; offset < frame_bytes; offset += SAMPLE_BYTES) {
             pack_q31_as_audio_sample(
                 mix_q31(unpack_audio_sample_to_q31(first + offset, SAMPLE_BYTES),
-                        unpack_audio_sample_to_q31(next + offset, SAMPLE_BYTES), weight_q31),
+                        unpack_audio_sample_to_q31(next + offset, SAMPLE_BYTES), weight_q31) +
+                    HALF_STEP,
                 out + offset, SAMPLE_BYTES);
         }
     }

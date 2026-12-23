@@ -39,8 +39,8 @@ namespace sendspin {
  */
 class CorrectionRate {
 public:
-    /// @brief Takes a chunk's error, to close from here on. The speed built up so far is kept only
-    /// if it closes this error too.
+    /// @brief Takes a chunk's error, to close from here on. The speed built up so far is kept as
+    /// far as it closes this error without overshooting.
     /// @param error_us When the chunk is due, less when it would play. About a frame of it is left
     ///        alone, the least a correction can close.
     /// @param drift_ppm How fast the output falls behind the server.
