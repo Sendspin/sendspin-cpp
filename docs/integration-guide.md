@@ -993,10 +993,11 @@ observes pairing via `SendspinClientListener` callbacks:
    if the application needs to track that.
 
 A server can also end an attempt with a `server/activate` in place of the next pairing message
-(`pairing.md` "Entering and leaving pairing"), and so does its connection closing for another reason. Neither
-`on_paired` nor `on_pairing_aborted` fires then, but `on_clear_pairing_code` /
-`on_close_pairing_window` still withdraw any prompt the attempt showed; a pairing window the
-operator opened stays open.
+(`pairing.md` "Entering and leaving pairing"), and an attempt also ends when its connection closes
+without an abort, such as a loss, `disconnect()` or `stop()`. Neither `on_paired` nor
+`on_pairing_aborted` fires then, but `on_clear_pairing_code` / `on_close_pairing_window` still
+withdraw any prompt the attempt showed. A pairing window the operator opened stays open, except
+across `stop()`.
 
 #### Pairing PSK
 

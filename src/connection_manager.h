@@ -464,8 +464,8 @@ public:
     /// @brief Opens a fresh pairing window (SendspinClient::confirm_pairing_window(), the operator
     /// gesture), replacing any open one with new counts. If a gated attempt is already under way,
     /// the window binds to it; else if one is waiting in AWAIT_PAIRING_WINDOW, the window admits it
-    /// immediately; otherwise it stands open for WINDOW_LIFETIME_US (5 minutes) awaiting a
-    /// pairing activate.
+    /// immediately, unless its connection is mid re-handshake; otherwise it stands open for
+    /// WINDOW_LIFETIME_US (5 minutes) awaiting a pairing activate.
     void open_pairing_window();
 
     /// @brief Closes the pairing window (SendspinClient::cancel_pairing_window()).

@@ -101,10 +101,11 @@ public:
 
     /// @brief Called when a server begins a pairing exchange
     ///
-    /// server_id is the base64url public key of the server entering pairing. Fires once per
-    /// attempt whatever the method; the exchange ends at on_paired or on_pairing_aborted, or at
-    /// neither when the server cancels it with a server/activate (pairing.md "Entering and leaving
-    /// pairing") or its connection closes for another reason.
+    /// server_id is the base64url public key of the server entering pairing. Fires at most
+    /// once per pairing server/activate, whatever the method; the exchange ends at on_paired or
+    /// on_pairing_aborted, or at neither when the server cancels it with a server/activate
+    /// (pairing.md "Entering and leaving pairing") or its connection closes without an abort, such
+    /// as a loss, disconnect() or stop().
     virtual void on_pairing_attempt(std::string_view /*server_id*/) {}
 
     /// @brief Called when a pairing exchange completes and a long-term record is stored
@@ -870,8 +871,8 @@ private:
     /// tick goodbyes every peer within a bound), then closes every transport and stops the
     /// server, joining the transport threads. The shared first half of stop() and the
     /// destructor's teardown.
-    /// @return The pairing prompts the dropped connections left showing; stop() dismisses them
-    ///         after cleanup_connection_state(), the destructor dispatches nothing.
+    /// @return The pairing prompts the dropped connections left showing, for stop() to dismiss;
+    ///         the destructor dispatches nothing.
     PairingUiSnapshot close_transports();
 
     /// @brief Asks the artwork and visualizer threads to exit without joining them, so their

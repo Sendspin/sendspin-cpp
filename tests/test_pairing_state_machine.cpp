@@ -1891,6 +1891,30 @@ TEST_F(PairingStateMachineTest, CodePairingAttemptsAreGestureGated) {
     }
 }
 
+// connection.md "Re-handshake" bars every new application message until the next server/activate, so
+// a gesture made there starts nothing: the window stands open, and the pairing activate that ends
+// the re-handshake starts its attempt without a further gesture.
+TEST_F(PairingStateMachineTest, AGestureDuringARehandshakeWaitsForTheNextActivate) {
+    FakeConnection* conn =
+        this->inject_current_connection("server-rekey", SendspinPairMethod::DYNAMIC_PAIRING_CODE);
+    this->enter_pairing(conn);
+    this->pump();
+    this->leave_as_after_rehandshake(conn);
+    const size_t sent_before = conn->sent_text_.size();
+
+    this->make_gesture();
+    EXPECT_EQ(conn->sent_text_.size(), sent_before);
+    EXPECT_GT(this->window_deadline(), 0);
+    EXPECT_EQ(this->window_connection(), nullptr);
+
+    this->post_activate({SendspinActivity::PAIRING}, std::nullopt,
+                        SendspinPairMethod::DYNAMIC_PAIRING_CODE,
+                        SendspinPairingCodeFormat::DIGITS);
+    ASSERT_EQ(conn->sent_text_.size(), sent_before + 1);
+    EXPECT_EQ(last_frame_type(conn->sent_text_), "client/pair-init");
+    EXPECT_EQ(this->window_connection(), conn);
+}
+
 // A pairing window opened by the operator BEFORE the pairing activate arrives is standing
 // state: a gated attempt arriving within its lifetime proceeds without a further gesture
 // (and without a client/pair-pending).
@@ -3301,9 +3325,11 @@ TEST_F(PairingStateMachineTest, OnlyAStartedAttemptShieldsItsConnectionFromDispl
 // A teardown wipes the pending notes, and the listener still hears the end of exactly the attempts
 // and prompts it heard begin: an attempt it never heard of ends silently with its connection, and
 // one it did hear of is not lost to a later teardown in the same main-loop gap. A completed pairing
-// is always heard of, since its record is stored. Each row runs with
-// no drain between its steps; the events are those of the one drain that follows. SUCCEEDED and
-// FAILED rows name the server, so an outcome of the wrong attempt fails.
+// is always heard of, since its record is stored. Each row runs with no drain between its steps; the
+// events are those of the one drain that follows. SUCCEEDED and FAILED rows name the server, so an
+// outcome of the wrong attempt fails. The steps call ConnectionManager's window and shutdown methods
+// through SendspinClient::connection_manager_ (private): the client's own calls take effect in a
+// tick, and pump() drains with each one.
 TEST_F(PairingStateMachineTest, ATeardownKeepsTheEndOfWhatTheListenerSawBegin) {
     using Events = std::vector<std::pair<PairingEventKind, std::string>>;
     struct Row {
@@ -3318,7 +3344,7 @@ TEST_F(PairingStateMachineTest, ATeardownKeepsTheEndOfWhatTheListenerSawBegin) {
     };
     const auto lost = [this](FakeConnection* conn) { this->simulate_connection_lost(conn); };
     // The fixture's protocol task is stopped, so the shutdown pass of its final tick
-    // (ConnectionManager::shutdown(), private) runs here, ahead of stop().
+    // (ConnectionManager::shutdown()) runs here, ahead of stop().
     const auto stopped = [this](FakeConnection*) {
         this->client_->connection_manager_->shutdown();
         this->client_->stop();
@@ -3338,6 +3364,17 @@ TEST_F(PairingStateMachineTest, ATeardownKeepsTheEndOfWhatTheListenerSawBegin) {
              playback_takes_over(conn);
          },
          aborted},
+        {"unseen, paired and lost, then an unseen second peer lost", SendspinPairMethod::PAIRING_PSK,
+         false,
+         [&](FakeConnection* conn) {
+             ASSERT_NO_FATAL_FAILURE(this->apply_pair_finalize_ack(conn));
+             lost(conn);
+             const auto second = pairing_newcomer("server-b");
+             ASSERT_NO_FATAL_FAILURE(this->arbitrate(second));
+             ASSERT_EQ(this->current_connection(), second.get());
+             lost(second.get());
+         },
+         {{PairingEventKind::STARTED, "server-a"}, {PairingEventKind::SUCCEEDED, "server-a"}}},
         {"unseen, held by a gesture, paired, then lost", SendspinPairMethod::PAIRING_PSK, false,
          [&](FakeConnection* conn) {
              this->client_->connection_manager_->open_pairing_window();

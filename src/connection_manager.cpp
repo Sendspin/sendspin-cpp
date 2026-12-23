@@ -1728,6 +1728,8 @@ NurseryEntry* ConnectionManager::promote_or_arbitrate_nursery_entry(NurseryEntry
                 continue;
             }
             SendspinConnection* displaced = this->admitted_[i].conn.get();
+            // connection.md "Multiple servers (server-initiated)": a started attempt is never
+            // displaced, so only one still waiting for the gesture is left for a pair/abort to end.
             if (displaced->pairing_session().step ==
                 SendspinConnection::PairingStep::AWAIT_PAIRING_WINDOW) {
                 this->abort_pairing_attempt(displaced, PairAbortReason::CONCURRENT_ATTEMPT,

@@ -902,10 +902,12 @@ void ConnectionManager::open_pairing_window() {
             return;
         }
     }
-    // Otherwise the gesture starts the first attempt it finds waiting.
+    // Otherwise the gesture starts the first attempt it finds waiting. During a re-handshake, which
+    // clears is_pairing_in_progress(), connection.md "Re-handshake" bars the client/pair-init: the
+    // window stands open for the server/activate that ends it.
     for (const auto& entry : this->admitted_) {
         SendspinConnection* conn = entry.conn.get();
-        if (conn != nullptr &&
+        if (conn != nullptr && conn->is_pairing_in_progress() &&
             conn->pairing_session().step == SendspinConnection::PairingStep::AWAIT_PAIRING_WINDOW) {
             SS_LOGI(TAG, "Pairing window opened: starting the waiting %s attempt for server_id=%s",
                     to_cstr(conn->pairing_session().method), conn->get_server_id().c_str());
