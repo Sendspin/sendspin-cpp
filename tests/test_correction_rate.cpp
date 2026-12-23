@@ -113,6 +113,27 @@ TEST(CorrectionRate, AnErrorClosesWithoutASuddenChangeOfSpeed) {
     }
 }
 
+// roles/player/v1.md "Sync accuracy": an error that jumps while another is being closed, as after a
+// seek or an underrun that needs no hard sync, only shrinks from there, whichever side it is on.
+TEST(CorrectionRate, AnErrorThatJumpsIsNotWidenedByTheOldCorrection) {
+    constexpr double FRAME_US = 1e6 / 48000;
+    for (const double jumped_us : {-4900.0, -450.0, 0.0, 450.0, 4900.0}) {
+        SCOPED_TRACE(jumped_us);
+        CorrectionRate rate;
+        // Long enough to close it at about full speed.
+        EXPECT_GT(frames_over(rate, 2.0, 4900, 0.0, 48000), 10);
+        double error_us = jumped_us;
+        for (uint32_t piece = 0; piece < 10 * PIECES_PER_S; ++piece) {
+            rate.judge(std::llround(error_us), 0.0, 48000);
+            const int32_t due = rate.advance(48000 / PIECES_PER_S, 48000);
+            rate.applied(due);
+            error_us -= due * FRAME_US;
+            ASSERT_LE(std::abs(error_us), std::abs(jumped_us) + FRAME_US) << "piece " << piece;
+        }
+        EXPECT_LE(std::abs(error_us), 1000.0);
+    }
+}
+
 // A hard sync closes the error itself, so what was left of it and its speed go; a frame partly due
 // stays due.
 TEST(CorrectionRate, AHardSyncStopsTheCorrection) {

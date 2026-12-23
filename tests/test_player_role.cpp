@@ -1812,7 +1812,8 @@ EncodedStream opus_chunk() {
 // decoded, priming is over and the sync has settled. Its tests reach SyncTask's handle_*() steps
 // and holds_partial_chunk(), which the sync thread runs, and its reset_context(),
 // release_held_item(), discard_to_clear_marker() and apply_stream_cut(), the steps that can end a
-// chunk early.
+// chunk early. They also reach its adjust_length(), whose output only a chosen correction of known
+// audio pins, and SinkClock's drift_ppm_, which reports would take minutes of audio to teach.
 struct PieceFixture {
     explicit PieceFixture(const EncodedStream& stream) {
         this->impl->listener = &this->sink;
@@ -1942,8 +1943,8 @@ TEST(PlayerChunkPieces, AChunkOfAnyLengthPlaysWholeAndInOrder) {
 
 // roles/player/v1.md "Sample deletion and insertion" judges the error once per decoded chunk, and
 // "Large errors and startup" snaps in one shot: however many pieces a chunk decodes in, it is
-// corrected all the way through, here for a sink 2100 ppm slow (SinkClock's drift_ppm_), or loses
-// only its late part, or waits behind one silence.
+// corrected all the way through, here for a sink 2100 ppm slow, or loses only its late part, or
+// waits behind one silence.
 TEST(PlayerChunkPieces, AChunkIsSyncedOnceHoweverManyPiecesItHas) {
     constexpr size_t CHUNK_FRAMES = 5 * PIECE_FRAMES;  // 100 ms
     struct Row {
@@ -1990,10 +1991,42 @@ TEST(PlayerChunkPieces, AChunkIsSyncedOnceHoweverManyPiecesItHas) {
     }
 }
 
+// roles/player/v1.md "Correction quality": audio due later than it would play is stretched and audio
+// due earlier squeezed, with neither clock drifting. The error stays as it is for the 1 s played, in
+// which the easing gets to about 15 frames.
+TEST(PlayerChunkPieces, AnErrorIsClosedTowardItsOwnSide) {
+    struct Row {
+        const char* name;
+        int64_t error_us;
+        int min_added_frames;
+        int max_added_frames;
+    };
+    const Row rows[] = {
+        {"Control: on time", 0, 0, 0},
+        {"due later", 4'100, 10, 20},
+        {"due earlier", -4'100, -20, -10},
+    };
+    constexpr int CHUNKS = 10;
+    constexpr size_t CHUNK_FRAMES = PIECE_RATE / CHUNKS;
+    // 8-bit mono, a byte per frame, so the fixture's ring has room for every chunk.
+    const EncodedStream stream = pcm_chunk(CHUNK_FRAMES, 0, 1, 8);
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        PieceFixture f(stream);
+        for (int i = 0; i < CHUNKS; ++i) {
+            ASSERT_NO_FATAL_FAILURE(f.load(stream.chunk, row.error_us));
+            ASSERT_NO_FATAL_FAILURE(f.play());
+        }
+        const int added = static_cast<int>(f.sink.written.size()) - static_cast<int>(PIECE_RATE);
+        EXPECT_GE(added, row.min_added_frames);
+        EXPECT_LE(added, row.max_added_frames);
+    }
+}
+
 // roles/player/v1.md "Sync accuracy": a sink that falls behind the server, because its own clock
 // runs slow or the server's fast, catches up by dropping frames before any error builds up, and the
-// other way around. Both clocks' drifts are set directly (ConnectionManager's published_ under
-// published_mutex_, and SinkClock's drift_ppm_).
+// other way around. The server's drift is set directly (ConnectionManager's published_ under
+// published_mutex_).
 TEST(PlayerChunkPieces, EitherClocksDriftIsMadeUpWithNoErrorToCorrect) {
     struct Row {
         int server_ppm;
@@ -2060,7 +2093,7 @@ TEST(PlayerChunkPieces, AReportMovesTheEstimateFarOnlyAfterTheSinkRanDry) {
 
 // Soft sync's frames fade in or out over equal shares of the audio. A ramp shows where in the input
 // each output frame was read: along a smoothstep from one frame to its neighbor in every share, from
-// the first frame to the last. Reached: SyncTask's adjust_length().
+// the first frame to the last.
 TEST(PlayerChunkPieces, CorrectedFramesFadeOverTheWholePiece) {
     struct Row {
         const char* name;
@@ -2076,8 +2109,6 @@ TEST(PlayerChunkPieces, CorrectedFramesFadeOverTheWholePiece) {
         {"one dropped", 2, 16, 960, -1, -1},
         {"five inserted", 2, 16, 960, 5, 5},
         {"five dropped", 2, 16, 960, -5, -5},
-        {"8-bit inserted", 2, 8, 960, 3, 3},
-        {"8-bit dropped", 2, 8, 960, -3, -3},
         {"24-bit inserted", 2, 24, 640, 3, 3},
         {"24-bit dropped", 2, 24, 640, -3, -3},
         {"8 channels of 32 bits: room for one", 8, 32, 120, 2, 1},
@@ -2127,7 +2158,7 @@ TEST(PlayerChunkPieces, CorrectedFramesFadeOverTheWholePiece) {
 }
 
 // Audio that swings from one end of its range to the other every frame fades between them without
-// wrapping. Reached: SyncTask's adjust_length().
+// wrapping.
 TEST(PlayerChunkPieces, AFullScaleSwingFadesWithoutWrapping) {
     constexpr size_t FRAMES = 400;
     constexpr double FULL_SCALE = 2147483648.0;

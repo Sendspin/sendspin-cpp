@@ -155,7 +155,7 @@ Notes per task:
   6,240 + 384 = 6,624.
 - sync task: the larger of micro-opus's fixed- and floating-point builds. With `quant_partition()`'s
   other four levels, 4,448 + 576 + 384 = 5,408. The listener's `on_audio_output()` runs on this
-  task and is not counted; the rest of the stack, 800 bytes, is for it.
+  task and is not counted; the rest of the stack, 784 bytes, is for it.
 - source, PCM: the task sends nothing itself and logs nothing. The `std::thread` entry frames
   above `thread_entry()` are not counted and come out of the rounding slack. 1,168 + 384 = 1,552,
   rounded up.
