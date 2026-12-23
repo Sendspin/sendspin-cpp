@@ -1418,7 +1418,7 @@ TEST(PlayerHardSync, AStarvedEstimateIsFlooredAtNow) {
 
 // A chunk is skipped undecoded (SyncTask::chunk_is_unplayably_late()) only when it is later than
 // its own length, predicted from the previous chunk or MAX_AUDIO_CHUNK_MS until one has decoded;
-// a less late chunk is decoded.
+// a less late chunk is decoded, and so is a shorter one that soft sync may still close.
 TEST(PlayerHardSync, OnlyAChunkLaterThanItsOwnLengthIsSkipped) {
     constexpr int64_t PLAYTIME = 1'000'000'000;
     constexpr int64_t TYPICAL_CHUNK_US = 25'000;
@@ -1437,6 +1437,8 @@ TEST(PlayerHardSync, OnlyAChunkLaterThanItsOwnLengthIsSkipped) {
         {"behind by exactly its own length", PLAYTIME - 25'000, TYPICAL_CHUNK_US, false},
         {"behind by just over its own length", PLAYTIME - 26'000, TYPICAL_CHUNK_US, true},
         {"behind by a long underrun", PLAYTIME - 20'000'000, TYPICAL_CHUNK_US, true},
+        {"a short chunk within reach of soft sync", PLAYTIME - 14'000, 10'000, false},
+        {"a short chunk past it", PLAYTIME - 14'001, 10'000, true},
         {"No estimate yet: behind by more than a typical chunk", PLAYTIME - 100'000, NO_ESTIMATE,
          false},
         {"No estimate yet: behind by exactly the longest chunk", PLAYTIME - 150'000, NO_ESTIMATE,
@@ -2003,6 +2005,7 @@ TEST(PlayerChunkPieces, ALargerErrorIsSoftSyncedOnlyInSteadyState) {
         HARD_SYNC,
         UNDERRUN,
         SKIPPED_CHUNK,
+        FAILED_CHUNK,
         ONE_FAR_REPORT,
         SINK_LATENCY,
         SEEK,
@@ -2028,11 +2031,13 @@ TEST(PlayerChunkPieces, ALargerErrorIsSoftSyncedOnlyInSteadyState) {
         {"after a hard sync", Disturbance::HARD_SYNC, STEADY_US, -8'000, -384},
         {"after an underrun", Disturbance::UNDERRUN, STEADY_US, -8'000, -384},
         {"after a chunk too late to decode", Disturbance::SKIPPED_CHUNK, STEADY_US, -8'000, -384},
+        {"after a chunk that fails to decode", Disturbance::FAILED_CHUNK, STEADY_US, -8'000, -384},
         {"after the sink's latency changed", Disturbance::SINK_LATENCY, STEADY_US, -8'000, -384},
         {"Control: after one far report", Disturbance::ONE_FAR_REPORT, STEADY_US, -8'000, 0},
         {"after a seek", Disturbance::SEEK, STEADY_US, -8'000, -384},
         {"after a change of the output delay", Disturbance::OUTPUT_DELAY, STEADY_US, -8'000, -384},
-        {"long after one", Disturbance::OUTPUT_DELAY_LONG_AGO, STEADY_US, -8'000, 0},
+        {"Control: long after a change of the output delay", Disturbance::OUTPUT_DELAY_LONG_AGO,
+         STEADY_US, -8'000, 0},
         {"in the next stream", Disturbance::NEW_STREAM, STEADY_US, -8'000, -384},
     };
     const EncodedStream stream = pcm_chunk(PIECE_FRAMES);
@@ -2061,6 +2066,15 @@ TEST(PlayerChunkPieces, ALargerErrorIsSoftSyncedOnlyInSteadyState) {
                 f.context.new_audio_client_playtime = PieceFixture::DUE_US + 100'000;
                 ASSERT_EQ(f.task.decode_chunk(f.context), DecodeResult::SKIPPED);
                 break;
+            case Disturbance::FAILED_CHUNK: {
+                std::vector<uint8_t> part_of_a_frame = stream.chunk;
+                part_of_a_frame.pop_back();
+                f.receive(part_of_a_frame);
+                f.context.encoded_item = f.task.take_item(0);
+                f.context.new_audio_client_playtime = 0;
+                ASSERT_EQ(f.task.decode_chunk(f.context), DecodeResult::FAILED);
+                break;
+            }
             case Disturbance::ONE_FAR_REPORT:
             case Disturbance::SINK_LATENCY: {
                 // 10 ms played at a time, then on 10 ms later than the reports before said.
@@ -2102,8 +2116,8 @@ TEST(PlayerChunkPieces, ALargerErrorIsSoftSyncedOnlyInSteadyState) {
     }
 }
 
-// roles/player/v1.md "Large errors and startup": a snap goes on until the error is within 0.5 ms,
-// and only then is what is left soft-synced.
+// roles/player/v1.md "Large errors and startup" snaps to the correct position: until the error is
+// within the 0.5 ms "Sync accuracy" aims for, and only then is what is left soft-synced.
 TEST(PlayerChunkPieces, ASnapSettlesTighterThanItStarts) {
     const EncodedStream stream = pcm_chunk(PIECE_FRAMES);
     for (const bool settling : {false, true}) {

@@ -40,9 +40,8 @@ namespace sendspin {
 static constexpr int64_t HARD_SYNC_THRESHOLD_US = 5000;
 static constexpr int64_t HARD_SYNC_SETTLE_THRESHOLD_US =
     500;  // Tighter threshold used while settling after a hard sync
-/// @brief Used in steady state instead of HARD_SYNC_THRESHOLD_US: CorrectionRate brings it within
-/// 1 ms in the 10 s roles/player/v1.md "Correction quality" allows, with little to spare
-static constexpr int64_t HARD_SYNC_STEADY_THRESHOLD_US = 14000;
+/// @brief Used in steady state instead of HARD_SYNC_THRESHOLD_US
+static constexpr int64_t HARD_SYNC_STEADY_THRESHOLD_US = CorrectionRate::MAX_ERROR_US;
 /// @brief How much undisturbed audio makes a steady state, from roles/player/v1.md "Correction
 /// quality"
 static constexpr int64_t STEADY_STATE_AFTER_US = 10LL * US_PER_SECOND;
@@ -422,7 +421,7 @@ SyncTaskState SyncTask::handle_load_chunk(SyncContext& sync_context) {
         return SyncTaskState::LOAD_CHUNK;
     }
     if (!this->load_next_chunk(sync_context)) {
-        // Bridge underflows with silence only while aligning (startup/post-seek). In steady state
+        // Bridge underflows with silence only while aligning (startup/post-seek). Outside alignment
         // an empty buffer means the stream is winding down; stuffing silence would pile up in the
         // sink and delay a rapid restart (and a real underrun is better surfaced as an error than
         // masked).
@@ -591,7 +590,8 @@ bool SyncTask::chunk_is_unplayably_late(int64_t client_timestamp, int64_t expect
     const int64_t duration_us = expected_duration_us > 0
                                     ? expected_duration_us
                                     : static_cast<int64_t>(MAX_AUDIO_CHUNK_MS) * US_PER_MS;
-    return client_timestamp + duration_us < playtime_us;
+    // A shorter chunk may still be soft-synced.
+    return client_timestamp + std::max(duration_us, HARD_SYNC_STEADY_THRESHOLD_US) < playtime_us;
 }
 
 void SyncTask::send_pending_silence(SyncContext& sync_context) {
@@ -859,6 +859,7 @@ DecodeResult SyncTask::decode_piece(SyncContext& sync_context) {
         SS_LOGE(TAG, "Failed to decode audio chunk");
         this->inbound_.return_item(sync_context.encoded_item);
         sync_context.encoded_item = nullptr;
+        sync_context.undisturbed_us = 0;
         return DecodeResult::FAILED;
     }
 
