@@ -618,7 +618,7 @@ TEST(ConnectionLifecycle, FullNurseryOfLivePeersRejectsNewcomer) {
     FakeEncryptedServer late(server_url(REJECT_TEST_PORT), std::string(NOISE_SUITE_CHACHAPOLY),
                              late_identity, bundle.peer.record.psk_id, bundle.peer.psk);
     pump_until(client, [&] { return late.closed(); });
-    EXPECT_EQ(late.goodbye_reason().value_or(""), "another_server")
+    EXPECT_EQ(late.goodbye_reason().value_or(""), "concurrent_attempt")
         << "a newcomer rejected at accept must still be told why";
     EXPECT_FALSE(client.is_connected())
         << "a rejected newcomer must not become the current connection";

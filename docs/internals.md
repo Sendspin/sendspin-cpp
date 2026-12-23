@@ -446,7 +446,7 @@ Every role this client drives has at most one owner among the admitted connectio
 2. Once `server/hello` arrives, the nursery scan sends `client/hello` (messaging.md "Client -> Server: client/hello").
 3. The connection is operational once both hellos are exchanged and its first `server/activate` arrives, in either order relative to the hellos. That activate is checked for admissibility against the connection's PSK category when it is processed, and a rejected one closes the connection.
 4. The activation handler admits a connection the activation makes operational before it returns (the nursery scan covers a hello that completes after the activation), arbitrating against the admitted connections it conflicts with, mainly by highest activity (playback over pairing over none); `should_admit_connection()` in `src/admission.h` has the full rules.
-5. A losing newcomer is released with a goodbye; a displaced incumbent is dropped, and the roles no remaining connection owns are torn down.
+5. A losing newcomer is released with a goodbye; a displaced incumbent is dropped, and the roles no remaining connection owns are torn down. Only a started pairing attempt shields its connection from displacement (`has_started_pairing_attempt()`).
 
 Because the activation is applied before the connection's next message is parsed, the role traffic a server sends right behind its `server/activate` finds the connection admitted and owning its roles. The first `client/state` goes out from the admission itself; it opens the server's binary traffic for the roles, so it is never sent to a connection that is not admitted yet.
 

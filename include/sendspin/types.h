@@ -35,7 +35,7 @@ enum class SendspinGoodbyeReason : uint8_t {
     USER_REQUEST,        // User explicitly requested disconnect
     UNAUTHORIZED,        // Session not permitted its activities or roles, or its record revoked
     PAIRING_REQUIRED,    // Server requested playback but client requires pairing first
-    CONCURRENT_ATTEMPT,  // Incoming connection rejected because another is already admitted
+    CONCURRENT_ATTEMPT,  // Incoming connection rejected in favor of the ones already open
     UNPAIRED,            // Server unpaired this device via server/unpair
 };
 
@@ -89,7 +89,7 @@ enum class MemoryLocation : uint8_t {
 /// Carried by SendspinClientListener::on_pairing_aborted().
 enum class SendspinPairAbortReason : uint8_t {
     ATTEMPT_TIMEOUT,        // Server did not complete the exchange in time.
-    CONCURRENT_ATTEMPT,     // Another pairing attempt is already in progress.
+    CONCURRENT_ATTEMPT,     // Another pairing attempt or connection took precedence.
     METHOD_NOT_SUPPORTED,   // The selected pairing method or emission format is not available.
     PAIRING_CODE_MISMATCH,  // PAKE key confirmation failed.
     USER_CANCELLED,         // User or application cancelled the pairing.

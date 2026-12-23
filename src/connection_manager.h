@@ -769,7 +769,8 @@ private:
     /// Erases the entry from the nursery unconditionally (it never returns to the nursery). The
     /// incoming side is always operational; an incumbent may be in its re-proving window, where
     /// its activities are still rank-correct, so arbitration on them stays valid. On the winning
-    /// outcome, notifies the client, publishes state, and records playback activity.
+    /// outcome, drops the displaced connections, ending an attempt that waits for the gesture with
+    /// a pair/abort, notifies the client, publishes state, and records playback activity.
     /// Runs inside the protocol tick, whose ConnectionSnapshot keeps the connection alive when a
     /// step here drops it.
     /// @param it Valid iterator into nursery_ whose connection satisfies is_operational().

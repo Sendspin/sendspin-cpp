@@ -1684,7 +1684,7 @@ The capture buffer and an encoder's chunk scratch are allocated by the first `st
 | Value | Description |
 |---|---|
 | `ATTEMPT_TIMEOUT` | Pairing timed out waiting for the next step |
-| `CONCURRENT_ATTEMPT` | The server rejected pairing because another pairing is in progress |
+| `CONCURRENT_ATTEMPT` | Another server's connection displaced this one while its attempt was waiting for the gesture, or the server ended the attempt with this reason |
 | `METHOD_NOT_SUPPORTED` | The proposed pairing method is not supported by the client |
 | `PAIRING_CODE_MISMATCH` | The pairing code entered does not match the one this client emitted |
 | `USER_CANCELLED` | The pairing was cancelled by the user: by the server, or locally by `cancel_pairing_window()` while an attempt was waiting for the gesture |
@@ -1764,7 +1764,7 @@ These represent commands the server can send to the player. The player advertise
 | `USER_REQUEST` | User requested disconnect |
 | `UNAUTHORIZED` | Server declared activities or roles the session does not permit, or its pairing record was revoked |
 | `PAIRING_REQUIRED` | Server requested playback but the client requires pairing first |
-| `CONCURRENT_ATTEMPT` | Incoming connection rejected because another is already admitted. Distinct from the same-named `SendspinPairAbortReason`, which is specific to pairing |
+| `CONCURRENT_ATTEMPT` | Incoming connection rejected because the admitted one keeps its place, or because too many others are still being set up. Distinct from the same-named `SendspinPairAbortReason`, which is specific to pairing |
 | `UNPAIRED` | Server unpaired this device via `server/unpair` |
 
 ### SendspinPlaybackState

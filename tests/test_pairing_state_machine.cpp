@@ -3173,6 +3173,85 @@ TEST_F(PairingStateMachineTest, FinalizedPairingIsNotEvictedByRankZeroLastPlayba
         << "a finalized pairing must stop blocking a higher-ranked incoming connection";
 }
 
+// connection.md "Multiple servers (server-initiated)" shields a pairing attempt in progress, which
+// pairing.md "Entering and leaving pairing" runs from client/pair-init to success or pair/abort. A
+// playback newcomer outranks a pairing-only incumbent, so the shield alone decides each row. Drives
+// ConnectionManager::promote_or_arbitrate_nursery_entry() (private) with the newcomer in nursery_.
+TEST_F(PairingStateMachineTest, OnlyAStartedAttemptShieldsItsConnectionFromDisplacement) {
+    struct Row {
+        const char* name;
+        SendspinPairMethod method;
+        std::function<void(FakeConnection*)> after_enter;
+        bool displaced;
+        std::optional<std::string> pair_abort;           // last one the incumbent was sent
+        std::optional<SendspinPairAbortReason> failure;  // the one on_pairing_aborted, if any
+        int prompts_dismissed;
+    };
+    const auto nothing = [](FakeConnection*) {};
+    const Row rows[] = {
+        {"waiting for the gesture", SendspinPairMethod::DYNAMIC_PAIRING_CODE, nothing, true,
+         "concurrent_attempt", SendspinPairAbortReason::CONCURRENT_ATTEMPT, 1},
+        {"aborted, still declaring pairing", SendspinPairMethod::DYNAMIC_PAIRING_CODE,
+         [this](FakeConnection*) {
+             this->client_->cancel_pairing_window();
+             this->pump();
+         },
+         true, "user_cancelled", SendspinPairAbortReason::USER_CANCELLED, 1},
+        // connection.md "Re-handshake" bars a pair/abort until the next server/activate; the
+        // goodbye goes out as on any drop.
+        {"waiting, then re-handshaking", SendspinPairMethod::DYNAMIC_PAIRING_CODE,
+         [this](FakeConnection* conn) { this->leave_as_after_rehandshake(conn); }, true,
+         std::nullopt, std::nullopt, 1},
+        // Its pairing succeeded, so the listener must not hear it aborted.
+        {"finalized, awaiting the re-handshake", SendspinPairMethod::PAIRING_PSK,
+         [this](FakeConnection* conn) { this->deliver_pair_finalize_ack(conn); }, true,
+         std::nullopt, std::nullopt, 0},
+        {"Control: started by the gesture", SendspinPairMethod::DYNAMIC_PAIRING_CODE,
+         [this](FakeConnection*) { this->make_gesture(); }, false, std::nullopt, std::nullopt, 0},
+        {"Control: started, then re-handshaking", SendspinPairMethod::DYNAMIC_PAIRING_CODE,
+         [this](FakeConnection* conn) {
+             this->make_gesture();
+             this->leave_as_after_rehandshake(conn);
+         },
+         false, std::nullopt, std::nullopt, 0},
+        {"Control: started without a gesture", SendspinPairMethod::PAIRING_PSK, nothing, false,
+         std::nullopt, std::nullopt, 0},
+    };
+
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        this->build_client();
+        this->listener_.events_.clear();
+        FakeConnection* incumbent = this->inject_current_connection("server-pairing", row.method);
+        this->enter_pairing(incumbent);
+        this->pump();
+        row.after_enter(incumbent);
+
+        auto newcomer = std::make_shared<FakeConnection>();
+        newcomer->set_noise_handshake_result(id_text("server-playback"), PskCategory::SENTINEL,
+                                             /*psk_id=*/IdText{});
+        newcomer->apply_server_activate({SendspinActivity::PLAYBACK}, std::nullopt, std::nullopt,
+                                        std::nullopt);
+        auto& mgr = *this->client_->connection_manager_;
+        mgr.nursery_.push_back(NurseryEntry{.conn = newcomer});
+        mgr.promote_or_arbitrate_nursery_entry(mgr.nursery_.begin());
+        this->client_->loop();
+
+        EXPECT_EQ(this->current_connection(),
+                  row.displaced ? static_cast<SendspinConnection*>(newcomer.get()) : incumbent);
+        EXPECT_EQ(incumbent->last_disconnect_reason_,
+                  row.displaced ? std::optional(SendspinGoodbyeReason::ANOTHER_SERVER)
+                                : std::nullopt);
+        EXPECT_EQ(newcomer->last_disconnect_reason_,
+                  row.displaced ? std::nullopt
+                                : std::optional(SendspinGoodbyeReason::CONCURRENT_ATTEMPT));
+        EXPECT_EQ(last_pair_abort_reason(incumbent->sent_text_), row.pair_abort.value_or(""));
+        EXPECT_EQ(this->listener_.count(PairingEventKind::FAILED), row.failure.has_value() ? 1 : 0);
+        EXPECT_EQ(this->listener_.last_failed_reason(), row.failure);
+        EXPECT_EQ(this->listener_.count(PairingEventKind::CLOSE_WINDOW), row.prompts_dismissed);
+    }
+}
+
 // ============================================================================
 // note_last_played_server() same-value dedup guard
 // ============================================================================

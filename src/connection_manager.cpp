@@ -387,7 +387,9 @@ void ConnectionManager::accept(std::shared_ptr<SendspinConnection> conn) {
     }
     if (inbound_count >= NURSERY_CAPACITY) {
         SS_LOGW(TAG, "Nursery full of live connections, rejecting new connection");
-        this->release_connection(std::move(conn), SendspinGoodbyeReason::ANOTHER_SERVER);
+        // connection.md "Multiple servers (server-initiated)": past the cap on provisional
+        // connections a newcomer is rejected as if it were lower priority.
+        this->release_connection(std::move(conn), SendspinGoodbyeReason::CONCURRENT_ATTEMPT);
         return;
     }
 
@@ -1382,9 +1384,8 @@ uint32_t ConnectionManager::scan_admitted(int64_t now_us) {
         // leaving pairing" bounds an attempt with a timeout "on expiry it sends pair/abort"; the
         // re-handshake rule is the narrower MUST NOT, and the wait it imposes is bounded by
         // REPROVE_TIMEOUT_US.
-        const int64_t attempt_deadline_us = conn->pairing_session().attempt_deadline_us;
-        if (attempt_deadline_us != 0 && !conn->is_pairing_finalized() &&
-            conn->first_activate_received()) {
+        if (conn->has_started_pairing_attempt() && conn->first_activate_received()) {
+            const int64_t attempt_deadline_us = conn->pairing_session().attempt_deadline_us;
             if (now_us >= attempt_deadline_us) {
                 SS_LOGW(TAG, "Pairing attempt timed out for server_id=%s; aborting",
                         conn->get_server_id().c_str());
@@ -1646,10 +1647,9 @@ bool ConnectionManager::should_switch_to_new_server(const SendspinConnection* ad
     // may be null (nothing to displace); the pure function's has_admitted=false path always
     // admits.
     const bool has_admitted = admitted != nullptr;
-    // An incumbent whose pair-finalize was acked still reports the pre-finalize [PAIRING] set,
-    // so tell rule 2 the pairing is no longer in flight rather than rewriting the activities
-    // (see admission.h).
-    const bool pairing_in_flight = !has_admitted || !admitted->is_pairing_finalized();
+    // An incumbent declares PAIRING before its attempt starts and after it ends, so rule 2 is told
+    // whether one is in flight rather than the activities being rewritten (see admission.h).
+    const bool pairing_in_flight = has_admitted && admitted->has_started_pairing_attempt();
     return should_admit_connection(
         /*incoming_activities=*/new_conn->get_activities(),
         /*incoming_server_id=*/new_conn->get_server_id().view(),
@@ -1727,9 +1727,19 @@ NurseryEntry* ConnectionManager::promote_or_arbitrate_nursery_entry(NurseryEntry
         }
         SS_LOGI(TAG, "Admission arbitration: switch to new server");
         for (size_t i = 0; i < MAX_ADMITTED; ++i) {
-            if ((conflicts & (1U << i)) != 0) {
-                this->drop_connection(this->admitted_[i].conn.get(),
-                                      SendspinGoodbyeReason::ANOTHER_SERVER);
+            if ((conflicts & (1U << i)) == 0) {
+                continue;
+            }
+            SendspinConnection* displaced = this->admitted_[i].conn.get();
+            if (displaced->is_pairing_in_progress() && !displaced->is_pairing_finalized()) {
+                // Its attempt still waits for the gesture, since a started one is never displaced:
+                // the server gets the pair/abort and the listener hears the attempt end.
+                this->abort_pairing_attempt(displaced, PairAbortReason::CONCURRENT_ATTEMPT,
+                                            PairingDropAction::CLOSE_WITH_GOODBYE,
+                                            SendspinPairAbortReason::CONCURRENT_ATTEMPT,
+                                            SendspinGoodbyeReason::ANOTHER_SERVER);
+            } else {
+                this->drop_connection(displaced, SendspinGoodbyeReason::ANOTHER_SERVER);
             }
         }
     }

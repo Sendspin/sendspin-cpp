@@ -2660,7 +2660,8 @@ TEST(ClientLifecycle, AnAcceptBehindADisconnectFindsTheNurserySlotsItFreed) {
         const std::vector<std::string> newcomer_events =
             row.admitted
                 ? std::vector<std::string>{"init"}
-                : std::vector<std::string>{goodbye_event(SendspinGoodbyeReason::ANOTHER_SERVER)};
+                : std::vector<std::string>{
+                      goodbye_event(SendspinGoodbyeReason::CONCURRENT_ATTEMPT)};
         EXPECT_EQ(newcomer->events, newcomer_events);
         for (const auto& occupant : occupants) {
             EXPECT_EQ(occupant->events, row.disconnect ? std::vector<std::string>{user_goodbye}
