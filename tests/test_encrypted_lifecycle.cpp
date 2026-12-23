@@ -148,6 +148,7 @@ constexpr uint16_t UNPAIRED_DELAY_RECORD_TEST_PORT = 19206;
 constexpr uint16_t PAIRING_WITHDRAWS_DELAY_TEST_PORT = 19207;
 constexpr uint16_t CLOCK_GATE_LOST_REPLY_TEST_PORT = 19208;
 constexpr uint16_t CLOCK_GATE_ALL_REPLIES_TEST_PORT = 19209;
+constexpr uint16_t PAIRED_THEN_CLOSED_TEST_PORT = 19210;
 constexpr uint16_t CLIENT_NAME_ADJUSTABLE_TEST_PORT = 19130;
 constexpr uint16_t CLIENT_NAME_FIXED_TEST_PORT = 19131;
 constexpr uint16_t CLIENT_NAME_AT_CAP_TEST_PORT = 19132;
@@ -645,6 +646,50 @@ TEST(EncryptedLifecycle, HelloCutsNameAndDeviceInfoToTheirLimit) {
 
     client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
     pump_for(client, 100);
+}
+
+// A server may close the connection it paired on as soon as the client holds the record, before the
+// main loop has run: the application is told of the pairing all the same.
+TEST(EncryptedLifecycle, APairingIsReportedThoughItsConnectionClosedAtOnce) {
+    TestNetworkProvider network;
+    PairingCapturePersistenceProvider persistence;
+    std::array<uint8_t, 32> pairing_psk_bytes{};
+    pairing_psk_bytes.fill(0xD7);
+
+    SendspinClientConfig config;
+    config.name = "Paired Then Closed Test Client";
+    config.server_port = PAIRED_THEN_CLOSED_TEST_PORT;
+    config.pairing_psk = SendspinPsk(pairing_psk_bytes);
+    RecordingClientListener listener;
+    SendspinClient client(config);
+    client.set_listener(&listener);
+    client.set_network_provider(&network);
+    client.set_persistence_provider(&persistence);
+    ASSERT_TRUE(client.start());
+
+    const Identity server_identity = Identity::generate().value();
+    FakeEncryptedServerOptions options;
+    options.first_activities_json = R"(["pairing"])";
+    options.first_roles_json = R"([])";
+    options.first_pairing_method = "pairing_psk";
+    options.psk_category = "pr";
+    std::optional<FakeEncryptedServer> server;
+    server.emplace(server_url(PAIRED_THEN_CLOSED_TEST_PORT), std::string(NOISE_SUITE_CHACHAPOLY),
+                   server_identity, psk_id_for(pairing_psk_bytes), pairing_psk_bytes, options);
+    // The main loop does not run from here until the connection is gone, so the pairing's notes
+    // are still pending when its teardown runs. The client answers the rekey onto the new PSK only
+    // once it holds the record, and the server activates on that answer.
+    wait_until([&] { return server->learned_psk_id().has_value(); });
+    ASSERT_TRUE(server->trigger_rehandshake(server->learned_psk_id().value(),
+                                            server->learned_psk().value()));
+    wait_until([&] { return server->activate_count() >= 2; });
+    server.reset();
+    wait_until([&] { return !client.is_connected(); });
+
+    pump_for(client, 500);
+    EXPECT_EQ(listener.pairing_started_server_id(), server_identity.peer_id());
+    EXPECT_EQ(listener.pairing_succeeded_server_id(), server_identity.peer_id());
+    EXPECT_TRUE(persistence.committed_record().has_value());
 }
 
 // Full pairing-PSK flow end to end: the operator has already transferred a Pairing PSK to the

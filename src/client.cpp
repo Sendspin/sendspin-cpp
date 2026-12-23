@@ -156,19 +156,34 @@ constexpr bool is_coalesced_note(PairingNoteType type) {
 /// earlier drain: a CLEAR_PAIRING_CODE with no DISPLAY_PAIRING_CODE pending ahead of it, a
 /// CLOSE_PAIRING_WINDOW with no OPEN_PAIRING_WINDOW pending ahead of it. A prompt still pending is
 /// never shown, so the dismissals behind it go with it. The output hold's notes are all kept: the
-/// pairing window they follow outlives any connection. Runs under the Inbox mutex: a pure data
-/// operation.
-void retain_delivered_dismissals(std::vector<PairingNote>& notes) {
+/// pairing window they follow outlives any connection. A PAIRING_SUCCEEDED stays too, with the
+/// PAIRING_STARTED of its exchange: the record it reports outlives the connection. Runs under the
+/// Inbox mutex: a pure data operation.
+void retain_notes_past_teardown(std::vector<PairingNote>& notes) {
+    const auto succeeds_from = [&notes](size_t index) {
+        return std::any_of(notes.begin() + static_cast<std::ptrdiff_t>(index), notes.end(),
+                           [&](const PairingNote& later) {
+                               return later.type == PairingNoteType::PAIRING_SUCCEEDED &&
+                                      later.text.view() == notes[index].text.view();
+                           });
+    };
     bool code_pending = false;
     bool window_pending = false;
     size_t kept = 0;
-    for (const PairingNote& note : notes) {
-        const PairingNoteType type = note.type;
+    for (size_t i = 0; i < notes.size(); ++i) {
+        const PairingNoteType type = notes[i].type;
         code_pending |= type == PairingNoteType::DISPLAY_PAIRING_CODE;
         window_pending |= type == PairingNoteType::OPEN_PAIRING_WINDOW;
-        if ((type == PairingNoteType::CLEAR_PAIRING_CODE && !code_pending) ||
-            (type == PairingNoteType::CLOSE_PAIRING_WINDOW && !window_pending) ||
-            type == PairingNoteType::HOLD_OUTPUT || type == PairingNoteType::RELEASE_OUTPUT) {
+        if (type == PairingNoteType::PAIRING_SUCCEEDED ||
+            (type == PairingNoteType::PAIRING_STARTED && succeeds_from(i))) {
+            if (kept != i) {
+                notes[kept] = notes[i];
+            }
+            ++kept;
+        } else if ((type == PairingNoteType::CLEAR_PAIRING_CODE && !code_pending) ||
+                   (type == PairingNoteType::CLOSE_PAIRING_WINDOW && !window_pending) ||
+                   type == PairingNoteType::HOLD_OUTPUT ||
+                   type == PairingNoteType::RELEASE_OUTPUT) {
             // Payload-free, so rebuilt rather than moved (possibly onto itself).
             notes[kept++] = PairingNote{.type = type};
         }
@@ -1517,8 +1532,9 @@ void SendspinClient::cleanup_connection_state(uint16_t teardown_roles) {
         this->event_state_->group_slot.reset();
         this->event_state_->time_sync_slot.reset();
 
-        // Also wipes the not-yet-dispatched pairing listener notifications, except a dismissal
-        // whose prompt was already delivered (see retain_delivered_dismissals()): a teardown
+        // Also wipes the not-yet-dispatched pairing listener notifications, except a pairing that
+        // succeeded, as a server may close the connection it paired on at once, and a dismissal
+        // whose prompt was already delivered (see retain_notes_past_teardown()): a teardown
         // queues the dismissals for the connection it drops itself, but one queued by an earlier
         // drop that no drain has delivered yet must survive this one. Callers that need another
         // notification to survive teardown (e.g. handle_pair_abort's on_pairing_aborted) must
@@ -1527,7 +1543,7 @@ void SendspinClient::cleanup_connection_state(uint16_t teardown_roles) {
         // An edit, not a merge: it touches only notes already pending, and one that leaves none
         // behind clears the topic bit instead of waking the drain for nothing.
         this->event_state_->pairing_slot.edit([](std::vector<PairingNote>& current) {
-            retain_delivered_dismissals(current);
+            retain_notes_past_teardown(current);
             return !current.empty();
         });
     }
