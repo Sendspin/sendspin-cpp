@@ -39,7 +39,13 @@ namespace sendspin {
 static constexpr int64_t HARD_SYNC_THRESHOLD_US = 5000;
 static constexpr int64_t HARD_SYNC_SETTLE_THRESHOLD_US =
     500;  // Tighter threshold used while settling after a hard sync
+/// @brief An error soft sync does not close, so what is left of the sink's jitter is not chased
 static constexpr int64_t SOFT_SYNC_THRESHOLD_US = 100;
+/// @brief Time constant (s) of soft sync's pull on an error
+static constexpr double CORRECTION_TIME_S = 2.0;
+/// @brief Fastest soft sync, under the 0.5% roles/player/v1.md "Correction quality" allows
+static constexpr double MAX_CORRECTION_PPM = 4500.0;
+static constexpr double PPM = 1e-6;
 
 static constexpr size_t SYNC_TASK_STACK_SIZE = 6192;  // Bounded in tools/stack_usage/README.md
 
@@ -331,8 +337,11 @@ SyncTaskState SyncTask::handle_load_chunk(SyncContext& sync_context) {
             // so the chunk is synced again and drops its late part now, not at the next chunk.
             sync_context.release_chunk = false;
         }
-        return sync_context.release_chunk ? SyncTaskState::TRANSFER_AUDIO
-                                          : SyncTaskState::SYNCHRONIZE_AUDIO;
+        if (!sync_context.release_chunk) {
+            return SyncTaskState::SYNCHRONIZE_AUDIO;
+        }
+        correct_piece(sync_context);
+        return SyncTaskState::TRANSFER_AUDIO;
     }
     if (!this->player_impl_->client->is_time_synced()) {
         // Wait for the time filter to receive its first measurement before processing audio chunks.
@@ -364,8 +373,12 @@ SyncTaskState SyncTask::handle_load_chunk(SyncContext& sync_context) {
 SyncTaskState SyncTask::handle_synchronize_audio(SyncContext& sync_context) {
     // roles/player/v1.md "Large errors and startup": recovery from an underrun snaps to the chunk's
     // timestamp, so measure from now rather than from where the last audio ended.
-    sync_context.new_audio_client_playtime =
+    const int64_t playtime =
         starved_playtime_floor(sync_context.new_audio_client_playtime, platform_time_us());
+    if (playtime != sync_context.new_audio_client_playtime) {
+        sync_context.sink_clock.restart(playtime);
+        sync_context.new_audio_client_playtime = playtime;
+    }
 
     // Predicted error: positive means chunk should play later than our current buffer endpoint
     int64_t raw_error = sync_context.decoded_timestamp - sync_context.new_audio_client_playtime;
@@ -389,6 +402,8 @@ SyncTaskState SyncTask::handle_synchronize_audio(SyncContext& sync_context) {
         }
     }
 
+    // A hard sync leaves soft sync nothing to do until the next chunk.
+    sync_context.correction_ppm = 0.0;
     if (raw_error > active_threshold) {
         // Buffer will run out before this chunk is supposed to play - insert silence to fill the
         // gap
@@ -438,8 +453,7 @@ SyncTaskState SyncTask::handle_synchronize_audio(SyncContext& sync_context) {
         }
         sync_context.release_chunk = true;
     } else {
-        // Within tolerance - exit hard sync mode and use sample insertion/deletion for fine
-        // corrections
+        // Within tolerance - exit hard sync mode and correct the rest gradually
         sync_context.hard_syncing = false;
 
         // First in-tolerance alignment completes alignment and ends a loss of sync.
@@ -449,17 +463,9 @@ SyncTaskState SyncTask::handle_synchronize_audio(SyncContext& sync_context) {
             SS_LOGI(TAG, "Regained sync");
         }
 
-        if (raw_error > SOFT_SYNC_THRESHOLD_US) {
-            // Slightly behind: add one interpolated frame between the last two decoded frames
-            // Playtime estimate is advanced by transfer_audio() when the extra frame is sent
-            this->soft_sync_insert_frame(sync_context);
-        } else if (raw_error < -SOFT_SYNC_THRESHOLD_US) {
-            // Slightly ahead: remove first frame, blend into second
-            // Playtime estimate naturally reflects the removed frame: transfer_audio() sends
-            // fewer bytes
-            this->soft_sync_drop_frame(sync_context);
-        }
-        // else: Dead zone - pass decoded audio through directly
+        sync_context.correction_ppm =
+            correction_ppm_for(raw_error, sync_context.sink_clock.drift_ppm());
+        correct_piece(sync_context);
         sync_context.release_chunk = true;
     }
     return SyncTaskState::TRANSFER_AUDIO;
@@ -479,6 +485,8 @@ SyncTaskState SyncTask::handle_transfer_audio(SyncContext& sync_context) {
 void SyncTask::track_sent_audio(SyncContext& sync_context, size_t bytes_sent) {
     uint32_t frames_sent = sync_context.current_stream_info.bytes_to_frames(bytes_sent);
     sync_context.queued_audio.add(sync_context.current_stream_info.get_sample_rate(), frames_sent);
+    sync_context.sink_clock.add_written(frames_sent,
+                                        sync_context.current_stream_info.get_sample_rate());
     sync_context.new_audio_client_playtime +=
         sync_context.current_stream_info.frames_to_microseconds(frames_sent);
 }
@@ -618,68 +626,82 @@ bool SyncTask::load_next_chunk(SyncContext& sync_context) {
     return true;
 }
 
-int32_t SyncTask::soft_sync_drop_frame(SyncContext& sync_context) {
-    // Small sync adjustment after getting slightly ahead.
-    // Removes the first frame in the chunk to get in sync. The second frame is replaced with the
-    // average of it and the removed frame to minimize audible glitches.
-
-    const uint32_t num_channels = sync_context.current_stream_info.get_channels();
-    const uint32_t bytes_per_sample = sync_context.bytes_per_frame / num_channels;
-
-    if (sync_context.decode_buffer.available() >= 2 * sync_context.bytes_per_frame) {
-        uint8_t* first_frame = sync_context.decode_buffer.get_buffer_start();
-        uint8_t* second_frame = first_frame + sync_context.bytes_per_frame;
-        for (uint32_t chan = 0; chan < num_channels; ++chan) {
-            const size_t chan_offset =
-                static_cast<size_t>(chan) * static_cast<size_t>(bytes_per_sample);
-            const int32_t first_sample =
-                unpack_audio_sample_to_q31(first_frame + chan_offset, bytes_per_sample);
-            const int32_t second_sample =
-                unpack_audio_sample_to_q31(second_frame + chan_offset, bytes_per_sample);
-            const int32_t blended_sample = first_sample / 2 + second_sample / 2;
-            pack_q31_as_audio_sample(blended_sample, second_frame + chan_offset, bytes_per_sample);
-        }
-
-        sync_context.decode_buffer.decrease_buffer_length(sync_context.bytes_per_frame);
-        return -1;
+double SyncTask::correction_ppm_for(int64_t error_us, double drift_ppm) {
+    double excess_us = 0.0;
+    if (error_us > SOFT_SYNC_THRESHOLD_US) {
+        excess_us = static_cast<double>(error_us - SOFT_SYNC_THRESHOLD_US);
+    } else if (error_us < -SOFT_SYNC_THRESHOLD_US) {
+        excess_us = static_cast<double>(error_us + SOFT_SYNC_THRESHOLD_US);
     }
-    return 0;
+    // Microseconds per second are parts per million. A sink that falls behind makes audio play
+    // later by itself, so its drift is made up by dropping.
+    return std::clamp(excess_us / CORRECTION_TIME_S - drift_ppm, -MAX_CORRECTION_PPM,
+                      MAX_CORRECTION_PPM);
 }
 
-int32_t SyncTask::soft_sync_insert_frame(SyncContext& sync_context) {
-    // Small sync adjustment after getting slightly behind.
-    // Adds one new frame to get in sync. The new frame is inserted between the last two frames of
-    // the chunk and set to the average of those two frames to minimize audible glitches. The
-    // original last frame is moved into the spare frame the decode buffer reserves past the decoded
-    // data, so no second buffer is needed.
+void SyncTask::correct_piece(SyncContext& sync_context) {
+    const uint32_t frames =
+        sync_context.current_stream_info.bytes_to_frames(sync_context.decode_buffer.available());
+    sync_context.correction_frames += frames * sync_context.correction_ppm * PPM;
+    const auto whole = static_cast<int32_t>(sync_context.correction_frames);
+    if (whole != 0) {
+        sync_context.correction_frames -= adjust_length(sync_context, whole);
+    }
+}
 
-    if ((sync_context.decode_buffer.available() < 2 * sync_context.bytes_per_frame) ||
-        (sync_context.decode_buffer.free() < sync_context.bytes_per_frame)) {
+int32_t SyncTask::adjust_length(SyncContext& sync_context, int32_t frames) {
+    TransferBuffer& buffer = sync_context.decode_buffer;
+    const size_t frame_bytes = sync_context.bytes_per_frame;
+    const size_t total = buffer.available() / frame_bytes;
+    const bool insert = frames > 0;
+    // Each needs two frames of its own to blend.
+    size_t count = std::min<size_t>(std::abs(frames), total / 2);
+    if (insert) {
+        count = std::min(count, buffer.free() / frame_bytes);
+    }
+    if (count == 0) {
         return 0;
     }
 
-    const uint32_t num_channels = sync_context.current_stream_info.get_channels();
-    const uint32_t bytes_per_sample = sync_context.bytes_per_frame / num_channels;
+    const uint32_t channels = sync_context.current_stream_info.get_channels();
+    const size_t sample_bytes = frame_bytes / channels;
+    const auto blend = [&](const uint8_t* first, const uint8_t* second, uint8_t* out) {
+        for (size_t offset = 0; offset < frame_bytes; offset += sample_bytes) {
+            const int32_t average = unpack_audio_sample_to_q31(first + offset, sample_bytes) / 2 +
+                                    unpack_audio_sample_to_q31(second + offset, sample_bytes) / 2;
+            pack_q31_as_audio_sample(average, out + offset, sample_bytes);
+        }
+    };
 
-    uint8_t* last_frame =
-        sync_context.decode_buffer.get_buffer_end() - sync_context.bytes_per_frame;
-    uint8_t* second_last_frame = last_frame - sync_context.bytes_per_frame;
-    uint8_t* spare_frame = sync_context.decode_buffer.get_buffer_end();
-
-    // Move the original last frame into the spare slot, then blend the new frame into its old slot.
-    std::memcpy(spare_frame, last_frame, sync_context.bytes_per_frame);
-    for (uint32_t chan = 0; chan < num_channels; ++chan) {
-        const size_t chan_offset =
-            static_cast<size_t>(chan) * static_cast<size_t>(bytes_per_sample);
-        const int32_t second_last_sample =
-            unpack_audio_sample_to_q31(second_last_frame + chan_offset, bytes_per_sample);
-        const int32_t last_sample =
-            unpack_audio_sample_to_q31(last_frame + chan_offset, bytes_per_sample);
-        const int32_t blended_sample = second_last_sample / 2 + last_sample / 2;
-        pack_q31_as_audio_sample(blended_sample, last_frame + chan_offset, bytes_per_sample);
+    // Back to front, so each run of frames moves toward the end over space already vacated.
+    uint8_t* start = buffer.get_buffer_start();
+    const auto frame = [&](size_t index) { return start + index * frame_bytes; };
+    const auto move_back = [&](size_t from, size_t to, size_t by) {
+        std::memmove(frame(from + by), frame(from), (to - from) * frame_bytes);
+    };
+    size_t end = total;
+    for (size_t i = count; i-- > 0;) {
+        // The middle of the i-th of `count` equal parts, never its last frame
+        const size_t at = (2 * i + 1) * total / (2 * count);
+        if (insert) {
+            // The new frame goes ahead of `at`, with i more still to go ahead of it.
+            move_back(at, end, i + 1);
+            blend(frame(at - 1), frame(at + i + 1), frame(at + i));
+            end = at;
+        } else {
+            // `at - 1` goes, with count - 1 - i already gone after it.
+            blend(frame(at - 1), frame(at), frame(at));
+            move_back(at, end, count - 1 - i);
+            end = at - 1;
+        }
     }
-    sync_context.decode_buffer.increase_buffer_length(sync_context.bytes_per_frame);
-    return 1;
+    if (insert) {
+        buffer.increase_buffer_length(count * frame_bytes);
+        return static_cast<int32_t>(count);
+    }
+    move_back(0, end, count);
+    buffer.decrease_buffer_length(count * frame_bytes);
+    return -static_cast<int32_t>(count);
 }
 
 DecodeResult SyncTask::decode_chunk(SyncContext& sync_context) {
@@ -987,6 +1009,8 @@ void SyncTask::reset_context(SyncContext& sync_context) {
     sync_context.decoded_server_timestamp = 0;
     sync_context.pending_cut_us = INT64_MAX;
     sync_context.new_audio_client_playtime = 0;
+    sync_context.sink_clock.restart(0);
+    sync_context.correction_frames = 0.0;
     sync_context.last_chunk_duration_us = 0;
     sync_context.queued_audio.clear();
     sync_context.current_stream_info = AudioStreamInfo{};
@@ -1027,8 +1051,9 @@ void SyncTask::process_playback_progress(SyncContext& sync_context) {
                     frames_played, queued_frames);
         }
 
-        sync_context.new_audio_client_playtime =
-            playback_progress.finish_timestamp + sync_context.queued_audio.duration_us();
+        sync_context.sink_clock.report(playback_progress.finish_timestamp,
+                                       sync_context.queued_audio.duration_us());
+        sync_context.new_audio_client_playtime = sync_context.sink_clock.playtime_us();
     }
 }
 

@@ -24,6 +24,7 @@
 /// adopt_client_state(), connection_manager_ (its install_admitted()) and
 /// process_binary_message().
 
+#include "audio_utils.h"
 #include "connection.h"
 #include "connection_manager.h"
 #include "encoded_chunk_helpers.h"
@@ -1725,18 +1726,19 @@ TEST(PlayerAudioOutput, AudioQueuedBeforeARateChangeKeepsItsOwnDuration) {
     struct Report {
         const char* name;
         uint32_t frames_played;
+        int64_t finish_us;
         int64_t queued_us;
     };
     const Report reports[] = {
-        {"half the old audio played", 480, 10'000 + 10'000},
-        {"the rest of it and half the new audio", 960, 5'000},
-        {"more than is queued", 1000, 0},
+        {"half the old audio played", 480, FINISH, 10'000 + 10'000},
+        {"the rest of it and half the new audio", 960, FINISH + 15'000, 5'000},
+        {"more than is queued", 1000, FINISH + 30'000, 0},
     };
     for (const Report& report : reports) {
         SCOPED_TRACE(report.name);
-        task.notify_audio_played(report.frames_played, FINISH);
+        task.notify_audio_played(report.frames_played, report.finish_us);
         task.process_playback_progress(context);
-        EXPECT_EQ(context.new_audio_client_playtime, FINISH + report.queued_us);
+        EXPECT_EQ(context.new_audio_client_playtime, report.finish_us + report.queued_us);
     }
 }
 
@@ -1937,22 +1939,23 @@ TEST(PlayerChunkPieces, AChunkOfAnyLengthPlaysWholeAndInOrder) {
     }
 }
 
-// roles/player/v1.md "Sample deletion and insertion" corrects once per decoded chunk, and "Large
-// errors and startup" snaps in one shot: however many pieces a chunk decodes in, it loses or gains
-// one frame, or only its late part, or waits behind one silence.
-TEST(PlayerChunkPieces, AChunkIsCorrectedOnceHoweverManyPiecesItHas) {
+// roles/player/v1.md "Sample deletion and insertion" judges the error once per decoded chunk, and
+// "Large errors and startup" snaps in one shot: however many pieces a chunk decodes in, it gains or
+// loses frames at one rate, half the error beyond 100 us each second, or loses only its late part,
+// or waits behind one silence.
+TEST(PlayerChunkPieces, AChunkIsCorrectedAtOneRateHoweverManyPiecesItHas) {
     constexpr size_t CHUNK_FRAMES = 5 * PIECE_FRAMES;  // 100 ms
     struct Row {
         const char* name;
         int64_t error_us;       // Positive when the chunk is due after the audio before it ends
         size_t silence_frames;  // Written ahead of the chunk
         size_t skipped_frames;  // Of the chunk's start, never written
-        int added_frames;       // Of soft sync, added or removed
+        int added_frames;       // By soft sync, negative when dropped
     };
     const Row rows[] = {
         {"Control: on time", 0, 0, 0, 0},
-        {"due slightly later", 200, 0, 0, 1},
-        {"due slightly earlier", -200, 0, 0, -1},
+        {"due later", 4'100, 0, 0, 9},  // 2000 ppm of 4800 frames
+        {"due earlier", -4'100, 0, 0, -9},
         {"early by more than a piece", 50'000, 2400, 0, 0},
         {"late by half a piece", -10'000, 0, 480, 0},
         {"late by exactly a piece", -20'000, 0, 960, 0},
@@ -1962,9 +1965,10 @@ TEST(PlayerChunkPieces, AChunkIsCorrectedOnceHoweverManyPiecesItHas) {
     for (const Row& row : rows) {
         SCOPED_TRACE(row.name);
         PieceFixture f(stream);
-        // One chunk already played, so nothing of it may carry over.
-        ASSERT_NO_FATAL_FAILURE(f.load(stream.chunk));
+        // One chunk already played and corrected, whose rate must not carry over to a hard sync.
+        ASSERT_NO_FATAL_FAILURE(f.load(stream.chunk, 4'100));
         ASSERT_NO_FATAL_FAILURE(f.play());
+        f.context.correction_frames = 0.0;
         f.sink.written.clear();
         ASSERT_NO_FATAL_FAILURE(f.load(stream.chunk, row.error_us));
         ASSERT_NO_FATAL_FAILURE(f.play());
@@ -1984,6 +1988,117 @@ TEST(PlayerChunkPieces, AChunkIsCorrectedOnceHoweverManyPiecesItHas) {
                                    stream.pcm.begin() + static_cast<std::ptrdiff_t>(skipped),
                                    stream.pcm.end()));
         }
+    }
+}
+
+// The playtime estimate smooths the sink's reports, but starts over when the sink runs dry: the next
+// chunk is then due from now, and the report after it is believed. Reached: SyncTask's
+// process_playback_progress() and track_sent_audio(), which feed the estimate.
+TEST(PlayerChunkPieces, AReportMovesTheEstimateFarOnlyAfterTheSinkRanDry) {
+    constexpr int64_t OFF_US = 3000;
+    for (const bool dry : {false, true}) {
+        SCOPED_TRACE(dry ? "the sink ran dry" : "Control: it kept playing");
+        PieceFixture f(pcm_chunk(PIECE_FRAMES));
+        SyncContext& context = f.context;
+        // A second written, then 10 ms written and played at a time with a far-ahead clock.
+        f.task.track_sent_audio(context, PIECE_RATE * PIECE_FRAME_BYTES);
+        int64_t finish = platform_time_us() + 60'000'000;
+        for (int i = 0; i < 20; ++i) {
+            finish += 10'000;
+            f.task.track_sent_audio(context, 480 * PIECE_FRAME_BYTES);
+            f.task.notify_audio_played(480, finish);
+            f.task.process_playback_progress(context);
+        }
+        const int64_t settled = context.new_audio_client_playtime;
+        EXPECT_NEAR(static_cast<double>(settled), static_cast<double>(finish + 1'000'000), 1.0);
+        if (dry) {
+            context.new_audio_client_playtime = 0;
+            context.decoded_timestamp = platform_time_us();
+            f.task.handle_synchronize_audio(context);
+        }
+        f.task.notify_audio_played(480, finish + 10'000 + OFF_US);
+        f.task.process_playback_progress(context);
+        const int64_t moved = context.new_audio_client_playtime - settled;
+        if (dry) {
+            EXPECT_NEAR(static_cast<double>(moved), OFF_US, 1.0);
+        } else {
+            EXPECT_LT(moved, OFF_US / 3);
+        }
+    }
+}
+
+// Soft sync's frames are spread evenly through the audio, each blended with its neighbor, and every
+// other frame stays as it was, in order. Reached: SyncTask::adjust_length().
+TEST(PlayerChunkPieces, CorrectedFramesAreSpreadAndTheRestUntouched) {
+    struct Row {
+        const char* name;
+        uint8_t channels;
+        uint8_t bit_depth;
+        size_t frames;
+        int asked;
+        int done;
+    };
+    const Row rows[] = {
+        {"Control: none", 2, 16, 960, 0, 0},
+        {"one inserted", 2, 16, 960, 1, 1},
+        {"one dropped", 2, 16, 960, -1, -1},
+        {"five inserted", 2, 16, 960, 5, 5},
+        {"five dropped", 2, 16, 960, -5, -5},
+        {"24-bit inserted", 2, 24, 640, 3, 3},
+        {"24-bit dropped", 2, 24, 640, -3, -3},
+        {"8 channels of 32 bits: room for one", 8, 32, 120, 2, 1},
+        {"8 channels of 32 bits dropped", 8, 32, 120, -2, -2},
+        {"two frames take one", 2, 16, 2, 5, 1},
+        {"two frames lose one", 2, 16, 2, -5, -1},
+        {"a single frame is left alone", 2, 16, 1, 1, 0},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        SyncContext context;
+        context.current_stream_info = AudioStreamInfo(row.bit_depth, row.channels, PIECE_RATE);
+        const size_t sample_bytes = row.bit_depth / 8;
+        const size_t frame_bytes = sample_bytes * row.channels;
+        context.bytes_per_frame = frame_bytes;
+        ASSERT_TRUE(context.decode_buffer.allocate(DECODE_BUFFER_CAPACITY,
+                                                   MemoryLocation::PREFER_INTERNAL));
+        const std::vector<uint8_t> pcm = test::varied_pcm(row.frames * frame_bytes);
+        std::memcpy(context.decode_buffer.get_buffer_end(), pcm.data(), pcm.size());
+        context.decode_buffer.increase_buffer_length(pcm.size());
+
+        ASSERT_EQ(SyncTask::adjust_length(context, row.asked), row.done);
+        ASSERT_EQ(context.decode_buffer.available(), (row.frames + row.done) * frame_bytes);
+
+        // Walks the output beside the input: a frame that is not the input's next is the average
+        // of the two around the correction.
+        const uint8_t* out = context.decode_buffer.get_buffer_start();
+        const size_t out_frames = row.frames + row.done;
+        const size_t part = row.done == 0 ? 0 : row.frames / std::abs(row.done);
+        size_t in = 0;
+        size_t last = 0;
+        int corrections = 0;
+        for (size_t i = 0; i < out_frames; ++i) {
+            const uint8_t* got = out + i * frame_bytes;
+            if (std::memcmp(got, pcm.data() + in * frame_bytes, frame_bytes) == 0) {
+                ++in;
+                continue;
+            }
+            const size_t first = row.done > 0 ? in - 1 : in;
+            ASSERT_LT(first + 1, row.frames);
+            for (size_t offset = 0; offset < frame_bytes; offset += sample_bytes) {
+                const uint8_t* a = pcm.data() + first * frame_bytes + offset;
+                const int64_t average = (int64_t{unpack_audio_sample_to_q31(a, sample_bytes)} +
+                                         unpack_audio_sample_to_q31(a + frame_bytes, sample_bytes)) /
+                                        2;
+                EXPECT_NEAR(unpack_audio_sample_to_q31(got + offset, sample_bytes), average,
+                            1LL << (32 - row.bit_depth));
+            }
+            in += row.done > 0 ? 0 : 2;
+            EXPECT_GE(i + 1, last + part / 2) << "corrections are bunched together";
+            last = i;
+            ++corrections;
+        }
+        EXPECT_EQ(in, row.frames);
+        EXPECT_EQ(corrections, std::abs(row.done));
     }
 }
 

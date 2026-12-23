@@ -97,6 +97,8 @@ Each `test_*.cpp` file covers one unit of cross-platform logic:
   inbound ring hand-off: a chunk decoded in place, per-role quotas, the stream/clear marker,
   and the recall after a teardown; and the sync task's steps: hard sync, the format of each
   write, a stream/clear with from_timestamp, and chunks decoded and written piece by piece.
+- `test_sink_clock.cpp`: `SinkClock` and the soft sync it steers against a simulated audio output:
+  its jitter, drift, latency changes and restarts.
 - `test_controller_role.cpp`: the controller role's `Impl` filling its public state, every
   field and the supported-commands list, from a parsed one.
 - `test_decoder.cpp`: `SendspinDecoder` chunk decoding per codec, resumed when the output runs out
