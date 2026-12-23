@@ -1455,6 +1455,14 @@ ClientStateMessage SendspinClient::build_client_state() const {
     return state_msg;
 }
 
+#ifdef SENDSPIN_ENABLE_PLAYER
+double SendspinClient::server_drift_ppm() const {
+    // See ConnectionManager::clock().
+    const std::optional<TimeTransform> clock = this->connection_manager_->clock();
+    return clock.has_value() ? clock->drift * 1e6 : 0.0;
+}
+#endif
+
 #ifdef SENDSPIN_ENABLE_CONTROLLER
 bool SendspinClient::send_controller_command(const ClientCommandControllerObject& cmd,
                                              uint16_t generation) {

@@ -37,6 +37,7 @@ add_executable(sendspin_tests
     test_protocol_task.cpp
     test_inbox.cpp
     test_player_role.cpp
+    test_sink_clock.cpp
     test_controller_role.cpp
     test_enum_set.cpp
     test_inline_text.cpp
@@ -90,6 +91,10 @@ set_source_files_properties(test_client_lifecycle.cpp PROPERTIES COMPILE_OPTIONS
 # test_role_deactivation.cpp compiles with -fno-access-control and names the private members it
 # reaches, and why, in its comments.
 set_source_files_properties(test_role_deactivation.cpp PROPERTIES COMPILE_OPTIONS -fno-access-control)
+
+# test_sink_clock.cpp compiles with -fno-access-control and names the private members it reaches,
+# and why, in its comments.
+set_source_files_properties(test_sink_clock.cpp PROPERTIES COMPILE_OPTIONS -fno-access-control)
 
 # test_player_role.cpp compiles with -fno-access-control and names the private members it reaches,
 # and why, in its comments.

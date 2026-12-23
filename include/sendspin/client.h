@@ -326,6 +326,9 @@ class SendspinClient {
 #ifdef SENDSPIN_ENABLE_CONTROLLER
     friend class ControllerRole;
 #endif
+#ifdef SENDSPIN_ENABLE_PLAYER
+    friend class SyncTask;
+#endif
 
 public:
     explicit SendspinClient(SendspinClientConfig config);
@@ -768,6 +771,13 @@ public:
     void release_high_performance();
 
 private:
+#ifdef SENDSPIN_ENABLE_PLAYER
+    /// @brief How fast the server's clock gains on this one, in parts per million, as
+    /// get_client_time() applies it: 0 with no active connection or no significant drift. Private
+    /// to the sync task (a friend), which makes it up. Any thread.
+    double server_drift_ppm() const;
+#endif
+
 #ifdef SENDSPIN_ENABLE_CONTROLLER
     /// @brief Queues a controller command for the protocol task, which formats it as a
     /// client/command and sends it to the admitted connection that owns the controller role

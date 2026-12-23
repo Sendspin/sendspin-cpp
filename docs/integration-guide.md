@@ -362,7 +362,7 @@ player.notify_audio_played(frames_played, current_timestamp_us);
 ```
 
 - `frames_played`: Number of audio frames (not bytes) just played
-- `timestamp`: Client timestamp in microseconds when the audio will finish playing (e.g., from `SendspinClient::now_us()`)
+- `timestamp`: Client timestamp in microseconds when the audio will finish playing (e.g., from `SendspinClient::now_us()`). Take it from the output's own timing where it has one: the library averages out jitter, but a timestamp that is late on average, such as one read from a position the driver updates only every few milliseconds, makes audio play that much early.
 
 This method is thread-safe and is expected to be called from an audio callback thread.
 

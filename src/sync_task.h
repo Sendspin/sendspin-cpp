@@ -27,6 +27,7 @@
 #include "platform/shadow_slot.h"
 #include "protocol_messages.h"
 #include "sendspin/player_role.h"
+#include "sink_clock.h"
 #include "transfer_buffer.h"
 
 #include <atomic>
@@ -98,7 +99,8 @@ enum class DecodeResult : uint8_t {
 };
 
 /// @brief Size of the decode buffer: the decoder's room for a piece of a chunk, and past it one
-/// spare frame of the widest listed format (MAX_AUDIO_CHANNELS of 32 bits) for soft sync to insert
+/// spare frame of the widest listed format (MAX_AUDIO_CHANNELS of 32 bits), or several of a
+/// narrower one, for soft sync to insert
 static constexpr size_t DECODE_BUFFER_CAPACITY =
     DECODE_BUFFER_BYTES + static_cast<size_t>(MAX_AUDIO_CHANNELS) * sizeof(int32_t);
 
@@ -109,6 +111,7 @@ struct SyncContext {
     TransferBuffer decode_buffer;         // One piece of decoded audio on its way to the sink,
                                           // DECODE_BUFFER_CAPACITY bytes
     QueuedAudio queued_audio;             // Written to the sink, not yet reported played
+    SinkClock sink_clock;  // Smooths the sink's reports; its drift is kept across streams
 
     // Pointer fields
     std::unique_ptr<SendspinDecoder> decoder;
@@ -132,7 +135,10 @@ struct SyncContext {
     /// The latest stream/clear's from_timestamp until the first chunk at or after it decodes,
     /// INT64_MAX otherwise (apply_stream_cut(), decode_chunk())
     int64_t pending_cut_us{INT64_MAX};
+    /// When the next audio written plays (SinkClock::playtime_us())
     int64_t new_audio_client_playtime{0};
+    double correction_ppm{0.0};     // Soft sync's rate for the current chunk (correction_ppm_for())
+    double correction_frames{0.0};  // Part of a frame soft sync still owes, positive to insert
     /// How much audio the previous chunk of this stream decoded to, the predicted length of the
     /// next one; 0 until one has decoded.
     int64_t last_chunk_duration_us{0};
@@ -153,7 +159,7 @@ struct SyncContext {
     bool hard_syncing{true};  // Starts true so initial sync uses tight settle threshold
     bool initial_decode{false};
     bool release_chunk{false};  // The chunk last loaded is synced: its audio may go to the sink,
-                                // and its later pieces follow without another correction,
+                                // and its later pieces follow at its correction_ppm,
                                 // until the sink runs dry
     bool aligning{true};  // True during initial-sync alignment (both priming phases) and post-seek
                           // re-alignment; cleared on first in-tolerance sync. Hard syncs while
@@ -301,8 +307,8 @@ protected:
     /// @brief Handles the TRANSFER_AUDIO state: sends buffered audio to the sink
     SyncTaskState handle_transfer_audio(SyncContext& sync_context);
 
-    /// @brief Updates queued_audio and new_audio_client_playtime after sending audio to the
-    /// speaker. These two must always be updated together to keep the playtime estimate consistent.
+    /// @brief Counts audio the sink took in queued_audio, sink_clock and new_audio_client_playtime,
+    /// which must always be updated together to keep the playtime estimate consistent.
     void track_sent_audio(SyncContext& sync_context, size_t bytes_sent);
 
     /// @brief Hands `length` bytes of PCM at `data` to the listener's on_audio_output() with their
@@ -344,14 +350,25 @@ protected:
     /// (InboundConsumer::take()). Sync thread.
     void* take_item(uint32_t timeout_ms);
 
-    /// @brief Removes the first decoded frame, blending it into the second to minimize glitches
-    /// Returns -1 if a frame was removed, 0 if preconditions not met.
-    int32_t soft_sync_drop_frame(SyncContext& sync_context);
+    /// @brief The rate soft sync corrects at: the drift's opposite, plus what closes `error_us`
+    /// beyond about a frame in a few CORRECTION_TIME_S
+    /// @param error_us When a chunk is due, less when it would play.
+    /// @param drift_ppm How fast the sink falls behind the server: SinkClock::drift_ppm() plus
+    ///        SendspinClient::server_drift_ppm().
+    /// @param sample_rate The stream's, for the duration of a frame.
+    /// @return Frames to insert per million, negative to drop, within MAX_CORRECTION_PPM.
+    static double correction_ppm_for(int64_t error_us, double drift_ppm, uint32_t sample_rate);
 
-    /// @brief Adds one interpolated frame between the last two decoded frames (average of the two),
-    /// moving the original last frame into the decode buffer's reserved spare frame
-    /// Returns 1 if a frame was added, 0 if preconditions not met.
-    int32_t soft_sync_insert_frame(SyncContext& sync_context);
+    /// @brief Corrects the decoded piece at the chunk's `correction_ppm`, in whole frames; the rest
+    /// stays in `correction_frames` for the next piece
+    static void correct_piece(SyncContext& sync_context);
+
+    /// @brief Inserts (positive) or drops `frames` frames, spread evenly through the decoded audio.
+    /// Each is blended with its neighbor: an inserted one is the average of the two around it, and
+    /// a dropped one is averaged into the next.
+    /// @return The frames inserted or dropped: fewer than asked when the audio is too short to
+    ///         spread them, or the decode buffer has no room.
+    static int32_t adjust_length(SyncContext& sync_context, int32_t frames);
 
     /// @brief Processes the item just loaded: a codec header, a stream/clear marker, or a chunk,
     /// whose first piece it decodes
