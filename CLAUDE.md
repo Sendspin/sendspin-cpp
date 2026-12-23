@@ -23,6 +23,7 @@ The library provides `SendspinClient` as the main public API. It handles the ful
 - `SourceTask` (`source_task.h`): assembles the capture ring's writes into timestamped chunks, encoded through the `SourceEncoder` seam (`source_encoder.h`: the PCM passthrough, `FlacSourceEncoder` in `source_encoder_flac.h`, or `OpusSourceEncoder` in `source_encoder_opus.h` when built with `SENDSPIN_ENABLE_OPUS`) into the source's outbound ring for the protocol task to send
 - `SyncTask` (`sync_task.h`): decodes encoded audio from its item list in place, synchronizes to server timestamps, writes PCM via audio write callback
 - `SinkClock` (`sink_clock.h`): Kalman filter over the audio output's playback reports; estimates when the next audio written plays and how fast the output drifts, for the sync task to steer by
+- `CorrectionRate` (`correction_rate.h`): turns the sync error and the drift into whole frames for soft sync to insert or drop, easing the change of speed
 - `SendspinConnection` (`connection.h`): abstract WebSocket connection base
 - `SendspinServerConnection` / `SendspinClientConnection`: platform-specific WebSocket transports (ESP uses `esp_websocket_client`/`esp_http_server`, host uses IXWebSocket)
 - `NoiseHandshake` (`noise_handshake.h`): drives the Noise KKpsk2 handshake frames and resolves the PSK through `RecordStore`

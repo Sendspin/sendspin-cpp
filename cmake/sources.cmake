@@ -59,6 +59,7 @@ function(sendspin_get_sources BASE_DIR)
     set(SENDSPIN_PLAYER_SOURCES
         ${BASE_DIR}/src/player_role.cpp
         ${BASE_DIR}/src/decoder.cpp
+        ${BASE_DIR}/src/correction_rate.cpp
         ${BASE_DIR}/src/sink_clock.cpp
         ${BASE_DIR}/src/sync_task.cpp
 

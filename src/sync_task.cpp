@@ -16,6 +16,7 @@
 
 #include "audio_utils.h"
 #include "constants.h"
+#include "platform/compiler.h"
 #include "platform/logging.h"
 #include "platform/thread.h"
 #include "platform/time.h"
@@ -39,14 +40,11 @@ namespace sendspin {
 static constexpr int64_t HARD_SYNC_THRESHOLD_US = 5000;
 static constexpr int64_t HARD_SYNC_SETTLE_THRESHOLD_US =
     500;  // Tighter threshold used while settling after a hard sync
-/// @brief What the error soft sync leaves alone exceeds a frame's duration by. A frame is the least
-/// it can correct, so within one it would add and drop frames in turn.
-static constexpr int64_t SOFT_SYNC_MARGIN_US = 5;
-/// @brief Time constant (s) of soft sync's pull on an error
-static constexpr double CORRECTION_TIME_S = 2.0;
-/// @brief Fastest soft sync, under the 0.5% roles/player/v1.md "Correction quality" allows
-static constexpr double MAX_CORRECTION_PPM = 4500.0;
-static constexpr double PPM = 1e-6;
+
+/// @brief Fraction bits of a position in a run of fades, and of the weights of a fade's two frames
+static constexpr uint32_t FADE_POSITION_BITS = 30;
+static constexpr uint32_t FADE_WEIGHT_BITS = 15;
+static constexpr int32_t FADE_ONE = 1 << FADE_WEIGHT_BITS;
 
 static constexpr size_t SYNC_TASK_STACK_SIZE = 6192;  // Bounded in tools/stack_usage/README.md
 
@@ -89,6 +87,72 @@ static_assert(SILENCE_SCRATCH_BYTES >= DECODE_BUFFER_CAPACITY - DECODE_BUFFER_BY
 /// the ESP32 flash shares the SPI bus with PSRAM, so a flash read here would contend with that
 /// flood. .bss costs no heap and no flash; it is reserved and zeroed once at startup.
 static uint8_t silence_scratch[SILENCE_SCRATCH_BYTES] = {};
+
+/// @brief How far a fade has gone from one frame to the next at `position`, of which it takes the
+/// fraction: a smoothstep, 3t^2 - 2t^3, close to a raised cosine
+/// @return Weight of the next frame, below FADE_ONE; the first has the rest.
+static SS_ALWAYS_INLINE inline int32_t fade_weight(uint32_t position) {
+    constexpr uint32_t ONE = FADE_ONE;
+    const uint32_t t = (position >> (FADE_POSITION_BITS - FADE_WEIGHT_BITS)) & (ONE - 1);
+    const uint32_t squared = (t * t) >> FADE_WEIGHT_BITS;
+    return static_cast<int32_t>((squared * (3 * ONE - 2 * t)) >> FADE_WEIGHT_BITS);
+}
+
+/// @brief Mixes `next` into `first` by `weight_q31` in one high-word multiply
+/// @return The mix, to within 7 of the 2^31 full scale. It cannot wrap, and up to 24 bits it is
+/// never outside the two.
+static SS_ALWAYS_INLINE inline int32_t mix_q31(int32_t first, int32_t next, int32_t weight_q31) {
+    // Half the way from one to the other, and even, so rounding down cannot carry it past `next`'s
+    // end of the range
+    const int32_t half = ((next >> 2) - (first >> 2)) * 2;
+    const auto quarter = static_cast<uint32_t>((static_cast<int64_t>(half) * weight_q31) >> 32);
+    // Unsigned, as the way alone can be longer than an int32_t holds
+    return static_cast<int32_t>(static_cast<uint32_t>(first) + quarter * 4);
+}
+
+/// @brief Corrections to fade through a piece, for fade_frames()
+struct FadeRun {
+    size_t count;       // Frames inserted or dropped
+    size_t out_frames;  // Frames left after it
+    uint64_t step;      // Fades gone through per output frame
+    bool insert;
+};
+
+/// @brief Fades the frames at `start` through `run` in place, an insert growing toward the end and
+/// a drop leaving its first `count` frames unused. Built per sample size, and apart from its
+/// caller, as the loop runs for every sample of a piece.
+template <size_t SAMPLE_BYTES>
+static SS_NOINLINE void fade_frames(uint8_t* start, size_t channels, const FadeRun& run) {
+    // Half of the least a sample holds, so that packing rounds: cut off, a fade would shift quiet
+    // audio down.
+    constexpr auto HALF_STEP = static_cast<int32_t>((1U << (32 - 8 * SAMPLE_BYTES)) >> 1);
+    const size_t frame_bytes = channels * SAMPLE_BYTES;
+    const uint64_t step = run.step;
+    const size_t count = run.count;
+    const bool insert = run.insert;
+    uint64_t position = step * (run.out_frames - 1);
+    uint8_t* const begin = start + (insert ? 0 : count) * frame_bytes;
+    // Back to front, so no frame is written over before it is read.
+    for (uint8_t* out = begin + run.out_frames * frame_bytes; out != begin; position -= step) {
+        out -= frame_bytes;
+        // From the frame `faded` corrections put here to the one the next puts here
+        const auto faded = static_cast<size_t>(position >> FADE_POSITION_BITS);
+        const uint8_t* first = out - (insert ? faded : count - faded) * frame_bytes;
+        const int32_t weight = fade_weight(static_cast<uint32_t>(position));
+        const uint8_t* next = first;
+        if (weight != 0) {  // At 0 the next frame may be outside the audio
+            next = insert ? first - frame_bytes : first + frame_bytes;
+        }
+        const int32_t weight_q31 = weight << (31 - FADE_WEIGHT_BITS);
+        for (size_t offset = 0; offset < frame_bytes; offset += SAMPLE_BYTES) {
+            pack_q31_as_audio_sample(
+                mix_q31(unpack_audio_sample_to_q31(first + offset, SAMPLE_BYTES),
+                        unpack_audio_sample_to_q31(next + offset, SAMPLE_BYTES), weight_q31) +
+                    HALF_STEP,
+                out + offset, SAMPLE_BYTES);
+        }
+    }
+}
 
 /// @brief Byte count for `duration_ms` of silence, rounded down to whole frames so per-write chunks
 /// and track_sent_audio() accounting stay on frame boundaries (the ms->bytes result need not
@@ -401,10 +465,9 @@ SyncTaskState SyncTask::handle_synchronize_audio(SyncContext& sync_context) {
             sync_context.sync_lost = true;
             SS_LOGW(TAG, "Lost sync (%" PRId64 "us off)", raw_error);
         }
+        sync_context.correction.hold();
     }
 
-    // A hard sync leaves soft sync nothing to do until the next chunk.
-    sync_context.correction_ppm = 0.0;
     if (raw_error > active_threshold) {
         // Buffer will run out before this chunk is supposed to play - insert silence to fill the
         // gap
@@ -464,7 +527,7 @@ SyncTaskState SyncTask::handle_synchronize_audio(SyncContext& sync_context) {
             SS_LOGI(TAG, "Regained sync");
         }
 
-        sync_context.correction_ppm = correction_ppm_for(
+        sync_context.correction.judge(
             raw_error,
             sync_context.sink_clock.drift_ppm() + this->player_impl_->client->server_drift_ppm(),
             sync_context.current_stream_info.get_sample_rate());
@@ -629,23 +692,12 @@ bool SyncTask::load_next_chunk(SyncContext& sync_context) {
     return true;
 }
 
-double SyncTask::correction_ppm_for(int64_t error_us, double drift_ppm, uint32_t sample_rate) {
-    const int64_t dead_band_us =
-        AudioStreamInfo::frames_to_microseconds(1, sample_rate) + SOFT_SYNC_MARGIN_US;
-    const int64_t excess_us = error_us - std::clamp(error_us, -dead_band_us, dead_band_us);
-    // Microseconds per second are parts per million. A sink that falls behind the server makes
-    // audio play later by itself, so its drift is made up by dropping.
-    return std::clamp(static_cast<double>(excess_us) / CORRECTION_TIME_S - drift_ppm,
-                      -MAX_CORRECTION_PPM, MAX_CORRECTION_PPM);
-}
-
 void SyncTask::correct_piece(SyncContext& sync_context) {
-    const uint32_t frames =
-        sync_context.current_stream_info.bytes_to_frames(sync_context.decode_buffer.available());
-    sync_context.correction_frames += frames * sync_context.correction_ppm * PPM;
-    const auto whole = static_cast<int32_t>(sync_context.correction_frames);
-    if (whole != 0) {
-        sync_context.correction_frames -= adjust_length(sync_context, whole);
+    const AudioStreamInfo& info = sync_context.current_stream_info;
+    const int32_t due = sync_context.correction.advance(
+        info.bytes_to_frames(sync_context.decode_buffer.available()), info.get_sample_rate());
+    if (due != 0) {
+        sync_context.correction.applied(adjust_length(sync_context, due));
     }
 }
 
@@ -653,9 +705,12 @@ int32_t SyncTask::adjust_length(SyncContext& sync_context, int32_t frames) {
     TransferBuffer& buffer = sync_context.decode_buffer;
     const size_t frame_bytes = sync_context.bytes_per_frame;
     const size_t total = buffer.available() / frame_bytes;
+    if (total == 0) {
+        return 0;
+    }
     const bool insert = frames > 0;
-    // Each needs two frames of its own to blend.
-    size_t count = std::min<size_t>(std::abs(frames), total / 2);
+    // The first and last frames stay, and each fade needs a frame besides.
+    size_t count = std::min<size_t>(std::abs(frames), (total - 1) / 2);
     if (insert) {
         count = std::min(count, buffer.free() / frame_bytes);
     }
@@ -663,43 +718,31 @@ int32_t SyncTask::adjust_length(SyncContext& sync_context, int32_t frames) {
         return 0;
     }
 
-    const uint32_t channels = sync_context.current_stream_info.get_channels();
-    const size_t sample_bytes = frame_bytes / channels;
-    const auto blend = [&](const uint8_t* first, const uint8_t* second, uint8_t* out) {
-        for (size_t offset = 0; offset < frame_bytes; offset += sample_bytes) {
-            const int32_t average = unpack_audio_sample_to_q31(first + offset, sample_bytes) / 2 +
-                                    unpack_audio_sample_to_q31(second + offset, sample_bytes) / 2;
-            pack_q31_as_audio_sample(average, out + offset, sample_bytes);
-        }
-    };
-
-    // Back to front, so each run of frames moves toward the end over space already vacated.
+    const size_t out_frames = insert ? total + count : total - count;
+    // Fades gone through per output frame. Rounded up, so the last frame ends the last fade.
+    const uint64_t step =
+        ((static_cast<uint64_t>(count) << FADE_POSITION_BITS) + out_frames - 2) / (out_frames - 1);
     uint8_t* start = buffer.get_buffer_start();
-    const auto frame = [&](size_t index) { return start + index * frame_bytes; };
-    const auto move_back = [&](size_t from, size_t to, size_t by) {
-        std::memmove(frame(from + by), frame(from), (to - from) * frame_bytes);
-    };
-    size_t end = total;
-    for (size_t i = count; i-- > 0;) {
-        // The middle of the i-th of `count` equal parts, never its last frame
-        const size_t at = (2 * i + 1) * total / (2 * count);
-        if (insert) {
-            // The new frame goes ahead of `at`, with i more still to go ahead of it.
-            move_back(at, end, i + 1);
-            blend(frame(at - 1), frame(at + i + 1), frame(at + i));
-            end = at;
-        } else {
-            // `at - 1` goes, with count - 1 - i already gone after it.
-            blend(frame(at - 1), frame(at), frame(at));
-            move_back(at, end, count - 1 - i);
-            end = at - 1;
-        }
+    const FadeRun run{.count = count, .out_frames = out_frames, .step = step, .insert = insert};
+    const size_t channels = sync_context.current_stream_info.get_channels();
+    switch (frame_bytes / channels) {
+        case 1:
+            fade_frames<1>(start, channels, run);
+            break;
+        case 2:
+            fade_frames<2>(start, channels, run);
+            break;
+        case 3:
+            fade_frames<3>(start, channels, run);
+            break;
+        default:
+            fade_frames<4>(start, channels, run);
+            break;
     }
     if (insert) {
         buffer.increase_buffer_length(count * frame_bytes);
         return static_cast<int32_t>(count);
     }
-    move_back(0, end, count);
     buffer.decrease_buffer_length(count * frame_bytes);
     return -static_cast<int32_t>(count);
 }
@@ -1010,7 +1053,7 @@ void SyncTask::reset_context(SyncContext& sync_context) {
     sync_context.pending_cut_us = INT64_MAX;
     sync_context.new_audio_client_playtime = 0;
     sync_context.sink_clock.restart(0);
-    sync_context.correction_frames = 0.0;
+    sync_context.correction.reset();
     sync_context.last_chunk_duration_us = 0;
     sync_context.queued_audio.clear();
     sync_context.current_stream_info = AudioStreamInfo{};

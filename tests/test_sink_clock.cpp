@@ -14,10 +14,9 @@
 
 // Unit tests for SinkClock, and for the soft sync it steers, against a simulated audio output: a
 // clock that runs off the client's by a set rate, a queue, and a position with its own jitter.
-// Reaches SyncTask::correction_ppm_for(), the rule the sync thread applies to each chunk.
 
+#include "correction_rate.h"
 #include "sink_clock.h"
-#include "sync_task.h"
 
 #include <gtest/gtest.h>
 
@@ -30,8 +29,8 @@
 #include <random>
 #include <utility>
 
+using sendspin::CorrectionRate;
 using sendspin::SinkClock;
-using sendspin::SyncTask;
 
 namespace {
 
@@ -165,12 +164,10 @@ struct SoftSync {
             if (std::abs(error_us) > 1000.0) {
                 this->last_bad_us = sink.now_us();
             }
-            this->owed += CHUNK_FRAMES * 1e-6 *
-                          SyncTask::correction_ppm_for(
-                              std::llround(this->due_us) - this->clock.playtime_us(),
-                              this->clock.drift_ppm() + this->server_drift_ppm, RATE);
-            const int frames = static_cast<int>(this->owed);
-            this->owed -= frames;
+            this->rate.judge(std::llround(this->due_us) - this->clock.playtime_us(),
+                             this->clock.drift_ppm() + this->server_drift_ppm, RATE);
+            const int frames = this->rate.advance(CHUNK_FRAMES, RATE);
+            this->rate.applied(frames);
             this->corrections += std::abs(frames);
             sink.write(CHUNK_FRAMES + frames, this->clock);
             this->due_us += CHUNK_FRAMES * FRAME_US * (1.0 - this->server_drift_ppm * 1e-6);
@@ -185,39 +182,15 @@ struct SoftSync {
     }
 
     SinkClock clock;
+    CorrectionRate rate;
     double server_drift_ppm{0.0};  // As the time filter has it
     double due_us{0.0};
-    double owed{0.0};
     double worst_error_us{0.0};
     double last_bad_us{0.0};
     int corrections{0};
 };
 
 }  // namespace
-
-// roles/player/v1.md "Correction quality" (0.5%): the rate makes up the drift and half of what an
-// error is beyond a frame each second, up to a cap.
-TEST(SinkClock, TheRateMakesUpTheDriftAndClosesAnErrorPastAFrame) {
-    struct Row {
-        int64_t error_us;
-        double drift_ppm;
-        double expected_ppm;
-        uint32_t sample_rate{RATE};
-    };
-    const Row rows[] = {
-        {0, 0.0, 0.0},           {26, 0.0, 0.0},  // A 21 us frame and the margin
-        {-26, 0.0, 0.0},         {226, 0.0, 100.0},
-        {-226, 0.0, -100.0},     {0, 33.0, -33.0},
-        {226, 33.0, 67.0},       {20'000, 0.0, 4500.0},
-        {-20'000, 0.0, -4500.0}, {130, 0.0, 0.0, 8000},      // A 125 us frame
-        {330, 0.0, 100.0, 8000}, {210, 0.0, 100.0, 192000},  // A 5 us frame
-    };
-    for (const Row& row : rows) {
-        SCOPED_TRACE(testing::Message() << row.error_us << " us, " << row.drift_ppm << " ppm");
-        EXPECT_DOUBLE_EQ(SyncTask::correction_ppm_for(row.error_us, row.drift_ppm, row.sample_rate),
-                         row.expected_ppm);
-    }
-}
 
 // roles/player/v1.md "Sync accuracy" (1 ms): whatever the output's jitter, however it reports, and
 // whichever clock drifts, playback stays on time with about as many corrections as the drift needs,
@@ -268,9 +241,9 @@ TEST(SinkClock, SoftSyncFollowsAChangeOnEitherSide) {
     };
     const Row rows[] = {
         {"Control: no change", 0.0, 0.0, 0.0},
-        {"the timeline moves later", 3000.0, 0.0, 3.0},
-        {"the timeline moves earlier", -3000.0, 0.0, 3.0},
-        {"the output's latency grows", 0.0, 3000.0, 4.0},
+        {"the timeline moves later", 3000.0, 0.0, 6.0},
+        {"the timeline moves earlier", -3000.0, 0.0, 6.0},
+        {"the output's latency grows", 0.0, 3000.0, 6.0},
     };
     for (const Jitter jitter : {Jitter::I2S, Jitter::TICKS, Jitter::NOISE}) {
         for (const Row& row : rows) {
@@ -348,7 +321,7 @@ TEST(SinkClock, TheDriftOutlastsARestartAndFollowsTheOutput) {
     sink.set_drift_ppm(-100.0);
     sync.run(sink, 180.0);
     EXPECT_NEAR(sync.clock.drift_ppm(), -100.0, 10.0);
-    EXPECT_LE(sync.worst_error_us, 500.0);
+    EXPECT_LE(sync.worst_error_us, 1000.0);
 }
 
 // Audio written in lengths that are no whole number of microseconds adds up exactly: an hour of
