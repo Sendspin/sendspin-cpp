@@ -45,6 +45,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -1940,10 +1941,10 @@ TEST(PlayerChunkPieces, AChunkOfAnyLengthPlaysWholeAndInOrder) {
 }
 
 // roles/player/v1.md "Sample deletion and insertion" judges the error once per decoded chunk, and
-// "Large errors and startup" snaps in one shot: however many pieces a chunk decodes in, it gains or
-// loses frames at one rate, half the error beyond 26 us each second, or loses only its late part,
-// or waits behind one silence.
-TEST(PlayerChunkPieces, AChunkIsCorrectedAtOneRateHoweverManyPiecesItHas) {
+// "Large errors and startup" snaps in one shot: however many pieces a chunk decodes in, it is
+// corrected all the way through, here for a sink 2100 ppm slow (SinkClock's drift_ppm_), or loses
+// only its late part, or waits behind one silence.
+TEST(PlayerChunkPieces, AChunkIsSyncedOnceHoweverManyPiecesItHas) {
     constexpr size_t CHUNK_FRAMES = 5 * PIECE_FRAMES;  // 100 ms
     struct Row {
         const char* name;
@@ -1953,22 +1954,20 @@ TEST(PlayerChunkPieces, AChunkIsCorrectedAtOneRateHoweverManyPiecesItHas) {
         int added_frames;       // By soft sync, negative when dropped
     };
     const Row rows[] = {
-        {"Control: on time", 0, 0, 0, 0},
-        {"due later", 4'100, 0, 0, 9},  // 2037 ppm of 4800 frames
-        {"due earlier", -4'100, 0, 0, -9},
-        {"early by more than a piece", 50'000, 2400, 0, 0},
+        {"on time", 0, 0, 0, -10},
+        {"early by more than a piece", 50'000, 2400, 0, -10},
         {"late by half a piece", -10'000, 0, 480, 0},
-        {"late by exactly a piece", -20'000, 0, 960, 0},
+        {"late by exactly a piece", -20'000, 0, 960, -8},  // The next is on time
         {"late by a piece and a half", -30'000, 0, 1440, 0},
     };
     const EncodedStream stream = pcm_chunk(CHUNK_FRAMES);
     for (const Row& row : rows) {
         SCOPED_TRACE(row.name);
         PieceFixture f(stream);
+        f.context.sink_clock.drift_ppm_ = 2100.0;
         // One chunk already played and corrected, whose rate must not carry over to a hard sync.
-        ASSERT_NO_FATAL_FAILURE(f.load(stream.chunk, 4'100));
+        ASSERT_NO_FATAL_FAILURE(f.load(stream.chunk));
         ASSERT_NO_FATAL_FAILURE(f.play());
-        f.context.correction_frames = 0.0;
         f.sink.written.clear();
         ASSERT_NO_FATAL_FAILURE(f.load(stream.chunk, row.error_us));
         ASSERT_NO_FATAL_FAILURE(f.play());
@@ -2059,9 +2058,10 @@ TEST(PlayerChunkPieces, AReportMovesTheEstimateFarOnlyAfterTheSinkRanDry) {
     }
 }
 
-// Soft sync's frames are spread evenly through the audio, each blended with its neighbor, and every
-// other frame stays as it was, in order. Reached: SyncTask::adjust_length().
-TEST(PlayerChunkPieces, CorrectedFramesAreSpreadAndTheRestUntouched) {
+// Soft sync's frames fade in or out over equal shares of the audio. A ramp shows where in the input
+// each output frame was read: along a smoothstep from one frame to its neighbor in every share, from
+// the first frame to the last. Reached: SyncTask's adjust_length().
+TEST(PlayerChunkPieces, CorrectedFramesFadeOverTheWholePiece) {
     struct Row {
         const char* name;
         uint8_t channels;
@@ -2076,61 +2076,86 @@ TEST(PlayerChunkPieces, CorrectedFramesAreSpreadAndTheRestUntouched) {
         {"one dropped", 2, 16, 960, -1, -1},
         {"five inserted", 2, 16, 960, 5, 5},
         {"five dropped", 2, 16, 960, -5, -5},
+        {"8-bit inserted", 2, 8, 960, 3, 3},
+        {"8-bit dropped", 2, 8, 960, -3, -3},
         {"24-bit inserted", 2, 24, 640, 3, 3},
         {"24-bit dropped", 2, 24, 640, -3, -3},
         {"8 channels of 32 bits: room for one", 8, 32, 120, 2, 1},
         {"8 channels of 32 bits dropped", 8, 32, 120, -2, -2},
-        {"two frames take one", 2, 16, 2, 5, 1},
-        {"two frames lose one", 2, 16, 2, -5, -1},
-        {"a single frame is left alone", 2, 16, 1, 1, 0},
+        {"three frames take one", 2, 16, 3, 5, 1},
+        {"three frames lose one", 2, 16, 3, -5, -1},
+        {"two frames are left alone", 2, 16, 2, -1, 0},
+        {"nothing decoded", 2, 16, 0, 1, 0},
     };
     for (const Row& row : rows) {
         SCOPED_TRACE(row.name);
         SyncContext context;
         context.current_stream_info = AudioStreamInfo(row.bit_depth, row.channels, PIECE_RATE);
         const size_t sample_bytes = row.bit_depth / 8;
-        const size_t frame_bytes = sample_bytes * row.channels;
-        context.bytes_per_frame = frame_bytes;
+        context.bytes_per_frame = sample_bytes * row.channels;
         ASSERT_TRUE(context.decode_buffer.allocate(DECODE_BUFFER_CAPACITY,
                                                    MemoryLocation::PREFER_INTERNAL));
-        const std::vector<uint8_t> pcm = test::varied_pcm(row.frames * frame_bytes);
-        std::memcpy(context.decode_buffer.get_buffer_end(), pcm.data(), pcm.size());
-        context.decode_buffer.increase_buffer_length(pcm.size());
+        // Rises by 32 16-bit steps a frame, falling in every other channel.
+        constexpr int32_t RISE = 1 << 21;
+        uint8_t* in = context.decode_buffer.get_buffer_end();
+        for (size_t i = 0; i < row.frames * row.channels; ++i) {
+            const auto level = static_cast<int32_t>(i / row.channels) * RISE;
+            pack_q31_as_audio_sample(i % 2 == 0 ? level : -level, in + i * sample_bytes,
+                                     sample_bytes);
+        }
+        context.decode_buffer.increase_buffer_length(row.frames * context.bytes_per_frame);
 
         ASSERT_EQ(SyncTask::adjust_length(context, row.asked), row.done);
-        ASSERT_EQ(context.decode_buffer.available(), (row.frames + row.done) * frame_bytes);
-
-        // Walks the output beside the input: a frame that is not the input's next is the average
-        // of the two around the correction.
-        const uint8_t* out = context.decode_buffer.get_buffer_start();
         const size_t out_frames = row.frames + row.done;
-        const size_t part = row.done == 0 ? 0 : row.frames / std::abs(row.done);
-        size_t in = 0;
-        size_t last = 0;
-        int corrections = 0;
-        for (size_t i = 0; i < out_frames; ++i) {
-            const uint8_t* got = out + i * frame_bytes;
-            if (std::memcmp(got, pcm.data() + in * frame_bytes, frame_bytes) == 0) {
-                ++in;
-                continue;
-            }
-            const size_t first = row.done > 0 ? in - 1 : in;
-            ASSERT_LT(first + 1, row.frames);
-            for (size_t offset = 0; offset < frame_bytes; offset += sample_bytes) {
-                const uint8_t* a = pcm.data() + first * frame_bytes + offset;
-                const int64_t average = (int64_t{unpack_audio_sample_to_q31(a, sample_bytes)} +
-                                         unpack_audio_sample_to_q31(a + frame_bytes, sample_bytes)) /
-                                        2;
-                EXPECT_NEAR(unpack_audio_sample_to_q31(got + offset, sample_bytes), average,
-                            1LL << (32 - row.bit_depth));
-            }
-            in += row.done > 0 ? 0 : 2;
-            EXPECT_GE(i + 1, last + part / 2) << "corrections are bunched together";
-            last = i;
-            ++corrections;
+        ASSERT_EQ(context.decode_buffer.available(), out_frames * context.bytes_per_frame);
+
+        const uint8_t* out = context.decode_buffer.get_buffer_start();
+        const double precision = static_cast<double>(1LL << (32 - row.bit_depth)) / RISE;
+        for (size_t i = 0; i < out_frames * row.channels; ++i) {
+            const size_t frame = i / row.channels;
+            const double level = unpack_audio_sample_to_q31(out + i * sample_bytes, sample_bytes);
+            const double read_at = (i % 2 == 0 ? level : -level) / RISE;
+            const double position =
+                static_cast<double>(frame) * std::abs(row.done) / (out_frames - 1);
+            const double faded = std::floor(position);
+            const double t = position - faded;
+            const double shift = faded + t * t * (3.0 - 2.0 * t);
+            ASSERT_NEAR(read_at, frame + (row.done > 0 ? -shift : shift), precision + 1e-3)
+                << "frame " << frame;
         }
-        EXPECT_EQ(in, row.frames);
-        EXPECT_EQ(corrections, std::abs(row.done));
+    }
+}
+
+// Audio that swings from one end of its range to the other every frame fades between them without
+// wrapping. Reached: SyncTask's adjust_length().
+TEST(PlayerChunkPieces, AFullScaleSwingFadesWithoutWrapping) {
+    constexpr size_t FRAMES = 400;
+    constexpr double FULL_SCALE = 2147483648.0;
+    for (const uint8_t bit_depth : {8, 16, 24, 32}) {
+        SCOPED_TRACE(static_cast<int>(bit_depth));
+        SyncContext context;
+        context.current_stream_info = AudioStreamInfo(bit_depth, 1, PIECE_RATE);
+        const size_t sample_bytes = bit_depth / 8;
+        context.bytes_per_frame = sample_bytes;
+        ASSERT_TRUE(context.decode_buffer.allocate(DECODE_BUFFER_CAPACITY,
+                                                   MemoryLocation::PREFER_INTERNAL));
+        uint8_t* in = context.decode_buffer.get_buffer_end();
+        for (size_t i = 0; i < FRAMES; ++i) {
+            pack_q31_as_audio_sample(i % 2 == 0 ? INT32_MAX : INT32_MIN, in + i * sample_bytes,
+                                     sample_bytes);
+        }
+        context.decode_buffer.increase_buffer_length(FRAMES * sample_bytes);
+
+        ASSERT_EQ(SyncTask::adjust_length(context, 1), 1);
+        const uint8_t* out = context.decode_buffer.get_buffer_start();
+        for (size_t i = 0; i < FRAMES; ++i) {
+            const double t = static_cast<double>(i) / FRAMES;
+            const double swing = 1.0 - 2.0 * t * t * (3.0 - 2.0 * t);
+            const double level = unpack_audio_sample_to_q31(out + i * sample_bytes, sample_bytes);
+            ASSERT_NEAR(level / FULL_SCALE, i % 2 == 0 ? swing : -swing,
+                        3e-4 + std::ldexp(1.0, 2 - bit_depth))
+                << "frame " << i;
+        }
     }
 }
 
