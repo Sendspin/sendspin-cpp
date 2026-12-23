@@ -492,8 +492,8 @@ TEST(ConnectionLifecycle, SlowOutboundSurvivesUpgradeTier) {
 
 // An in-flight outbound connect_to() must not count against the inbound nursery capacity: with
 // one inbound peer holding a slot and an outbound attempt stalled mid-upgrade, a real server
-// connecting inbound must still be admitted and establish, not be rejected with ANOTHER_SERVER
-// for up to the outbound's 30 s establish budget.
+// connecting inbound must still be admitted and establish, not be rejected with
+// CONCURRENT_ATTEMPT for up to the outbound's 30 s establish budget.
 TEST(ConnectionLifecycle, InFlightOutboundDoesNotBlockInboundAdmission) {
     // A listener that accepts TCP (via the backlog) but never reads or replies: connect_to()
     // through it succeeds at the TCP layer and then stalls awaiting the WebSocket upgrade,

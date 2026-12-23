@@ -1083,9 +1083,8 @@ bool ConnectionManager::shutdown_pending() const {
 void ConnectionManager::shutdown() {
     this->shutdown_done_ = true;
 
-    // A code or pairing-window prompt still showing must be dismissed once the client has reset
-    // its state; the flags live on the connections, so capture them before they go (see
-    // PairingUiSnapshot). stop() queues the dismissal after its own cleanup.
+    // A code or pairing-window prompt still showing must be dismissed, which stop() does; the
+    // flags live on the connections, so capture them before they go (see PairingUiSnapshot).
     PairingUiSnapshot ui{false, false};
     InlineVector<std::shared_ptr<SendspinConnection>, MAX_OPEN_CONNECTIONS> to_goodbye;
     for (auto& entry : this->admitted_) {
@@ -1614,9 +1613,8 @@ void ConnectionManager::drop_connection(SendspinConnection* conn,
         // remaining admitted connection owns. The slot stays empty; the next nursery
         // establishment is admitted into it.
         //
-        // Snapshot before cleanup_connection_state() clears the queued pairing notes (see
-        // PairingUiSnapshot), then queue the note_* calls after it.
-        const PairingUiSnapshot ui = snapshot_pairing_ui(conn);
+        // The dismissals are queued ahead of the teardown (see retain_delivered_endings()).
+        this->client_->note_pairing_ui_dismissals(snapshot_pairing_ui(conn));
         std::shared_ptr<SendspinConnection> dropped = this->vacate_admitted(*entry);
         // Ahead of the slot refresh below: the teardown commands the stream to end before the
         // published clock stops being this connection's (see docs/internals.md "Time Filter
@@ -1625,7 +1623,6 @@ void ConnectionManager::drop_connection(SendspinConnection* conn,
             static_cast<uint16_t>(ALL_ROLES_MASK & ~this->roles_owned_by_others(nullptr)));
         this->refresh_published_state();
         this->release_connection(std::move(dropped), goodbye);
-        this->client_->note_pairing_ui_dismissals(ui);
         return;
     }
 
@@ -1633,7 +1630,7 @@ void ConnectionManager::drop_connection(SendspinConnection* conn,
         // Dropping an unproven connection: no client-state cleanup (it was never admitted). A
         // code session only ever exists on an admitted connection, so no prompt can be showing
         // here; the dismissal is kept for symmetry with the other drop paths and costs two bool
-        // reads. Snapshot before release for the same reason as the admitted path above.
+        // reads. Snapshot before the release, which may destroy the connection.
         const PairingUiSnapshot ui = snapshot_pairing_ui(conn);
         this->release_nursery_entry(it, goodbye);
         this->client_->note_pairing_ui_dismissals(ui);
@@ -1731,9 +1728,8 @@ NurseryEntry* ConnectionManager::promote_or_arbitrate_nursery_entry(NurseryEntry
                 continue;
             }
             SendspinConnection* displaced = this->admitted_[i].conn.get();
-            if (displaced->is_pairing_in_progress() && !displaced->is_pairing_finalized()) {
-                // Its attempt still waits for the gesture, since a started one is never displaced:
-                // the server gets the pair/abort and the listener hears the attempt end.
+            if (displaced->pairing_session().step ==
+                SendspinConnection::PairingStep::AWAIT_PAIRING_WINDOW) {
                 this->abort_pairing_attempt(displaced, PairAbortReason::CONCURRENT_ATTEMPT,
                                             PairingDropAction::CLOSE_WITH_GOODBYE,
                                             SendspinPairAbortReason::CONCURRENT_ATTEMPT,

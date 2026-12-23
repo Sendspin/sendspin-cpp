@@ -196,7 +196,7 @@ void ConnectionManager::handle_enter_pairing(SendspinConnection* conn) {
     conn->clear_pairing_state();
     this->client_->note_pairing_ui_dismissals(ui);
 
-    // An attempt is in flight from here until it finalizes or aborts: pairing messages are only
+    // Pairing is in progress from here until it finalizes or aborts: pairing messages are only
     // routed while it is (pairing.md "Entering and leaving pairing"). Playback is untouched.
     conn->set_pairing_in_progress(true);
     // Queued before any other note of the attempt, so the queue-order drain delivers it ahead of
@@ -377,15 +377,18 @@ void ConnectionManager::abort_pairing_attempt(SendspinConnection* conn,
     // Snapshot before clear_pairing_state()/drop_connection() clear it (see PairingUiSnapshot).
     const PairingUiSnapshot ui = snapshot_pairing_ui(conn);
 
-    if (wire_abort_reason.has_value()) {
+    // A re-handshake clears is_pairing_in_progress() while the session stands, and connection.md
+    // "Re-handshake" bars a pair/abort until the next server/activate.
+    if (wire_abort_reason.has_value() && conn->is_pairing_in_progress()) {
         JsonDocument json = make_json_document(this->json_arena());
         build_pair_abort_message(wire_abort_reason.value(), json);
         conn->send_json(json);
     }
 
-    // On the admitted path drop_connection() -> cleanup_connection_state() clears the queued
-    // pairing notes, so the note_* calls below must come after it.
     conn->clear_pairing_state();
+    // Queued ahead of the drop's teardown (see retain_delivered_endings()).
+    this->client_->note_pairing_failed(server_id.view(), public_reason);
+    this->client_->note_pairing_ui_dismissals(ui);
     if (drop_action != PairingDropAction::KEEP_OPEN) {
         const std::optional<SendspinGoodbyeReason> drop_goodbye_reason =
             drop_action == PairingDropAction::CLOSE_WITH_GOODBYE
@@ -393,10 +396,6 @@ void ConnectionManager::abort_pairing_attempt(SendspinConnection* conn,
                 : std::nullopt;
         this->drop_connection(conn, drop_goodbye_reason);
     }
-
-    // Queued after any drop_connection() so they survive to be dispatched on the main loop.
-    this->client_->note_pairing_failed(server_id.view(), public_reason);
-    this->client_->note_pairing_ui_dismissals(ui);
 }
 
 // ============================================================================

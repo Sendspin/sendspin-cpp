@@ -104,7 +104,7 @@ public:
     /// server_id is the base64url public key of the server entering pairing. Fires once per
     /// attempt whatever the method; the exchange ends at on_paired or on_pairing_aborted, or at
     /// neither when the server cancels it with a server/activate (pairing.md "Entering and leaving
-    /// pairing").
+    /// pairing") or its connection closes for another reason.
     virtual void on_pairing_attempt(std::string_view /*server_id*/) {}
 
     /// @brief Called when a pairing exchange completes and a long-term record is stored
@@ -814,8 +814,8 @@ private:
     void for_each_role(Visit&& visit) const;
 
     /// @brief The protocol-task half of a teardown: when `teardown_roles` covers every role, wipes
-    /// the event ring, the pending group and time-sync slots, and the pairing notes other than a
-    /// dismissal already owed; and runs cleanup() on each role in
+    /// the event ring, the pending group and time-sync slots, and the pairing notes that end
+    /// nothing the listener was told of; and runs cleanup() on each role in
     /// `teardown_roles`, each of which queues its stamped clear for the main loop. Protocol task,
     /// or the main loop in stop() once every other thread is joined. Each role's main-loop half
     /// runs in drain_inbox() before anything stamped with the new generation is acted on

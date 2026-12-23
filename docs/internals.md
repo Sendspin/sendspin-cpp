@@ -266,7 +266,7 @@ The main loop delivers the events in ring order, `streaming_active` pairing `on_
 
 When a connection leaves the admitted array, `detach_inbound()` runs first. It detaches the connection's `InboundGate`: its transport drops what it receives from then on, and the protocol task checks the flag before processing each of the connection's messages. Every handler runs on the protocol task, so none of the connection's messages is mid-dispatch while it is dropped. Items a stream role holds for the torn-down stream go back to the ring in the role's own teardown, below.
 
-`cleanup_connection_state()` then tears down the roles no remaining admitted connection owns, on the protocol task. When that is every role it also resets the inbox ring and the group and time-sync slots, and drops the pending pairing notes other than a dismissal whose prompt an earlier drain delivered and the output hold's notes. Each role's teardown is split in two halves, with a `TeardownTracker` (`src/teardown_tracker.h`) on each role recording which teardowns the main loop has caught up with:
+`cleanup_connection_state()` then tears down the roles no remaining admitted connection owns, on the protocol task. When that is every role it also resets the inbox ring and the group and time-sync slots, and drops the pending pairing notes other than the outcome of an attempt, or the dismissal of a prompt, whose start an earlier drain delivered, a completed pairing's start and success, and the output hold's notes. A drop queues its own notes ahead of the teardown. Each role's teardown is split in two halves, with a `TeardownTracker` (`src/teardown_tracker.h`) on each role recording which teardowns the main loop has caught up with:
 
 - The protocol-task half, the role's `cleanup()`, bumps its `cleanup_generation`, resets its Inbox slots, signals its thread, and pushes its `*_CLEARED` event stamped with the new generation. Everything the role queues from then on, events and slot payloads alike, carries the new generation. A teardown runs on the protocol task between two handlers, or from `stop()` once that task is joined, so a role handler loads the generation once at entry, runs whole under it and does not check it: the stamp is for the main loop and the role threads, which take what the handler queued on either side of a later teardown.
 - The main-loop half, the role's `complete_teardown()`, resets what only the main loop touches (the player's held stream events and playback high-performance hold, the controller, metadata and color state, artwork's held displays) and delivers the role's clear: the controller, metadata and color clear callbacks, artwork's `on_image_clear()` for every channel, the visualizer's STREAM_END, which it queues in `held_events` for the drain to fire once the drain thread has passed the teardown's boundary, and the player's STREAM_END, which it queues in `awaiting_sync_idle_events` for the drain to fire once the sync task reads idle. `catch_up_teardown()` runs it once per teardown generation: at the head of every drain, from the event drain before the main loop acts on an event stamped with a newer generation, and from each role drain before it applies a slot payload. A role drain takes (metadata and color: peeks at) its slot first and only then catches up to the role's current generation, so a payload the next connection wrote right after the teardown is applied after the clear, never wiped by it, and a payload from the torn-down connection, stamped with the older generation, is dropped instead of applied after its clear. The controller's supported-commands mask carries the same stamp, so `send_command()` reads a torn-down connection's mask as empty, and the command it queues carries the stamp it passed under, so a teardown between the check and the protocol task's drain drops the command there.
@@ -405,7 +405,7 @@ The server may start a new handshake inside the transport at any time (connectio
 
 ### Pairing
 
-A `server/activate` declaring the `pairing` activity starts a pairing attempt on the protocol task, alongside any playback (pairing.md "Entering and leaving pairing"). For the Pairing PSK method:
+A `server/activate` declaring the `pairing` activity enters pairing on the protocol task, alongside any playback (pairing.md "Entering and leaving pairing"). For the Pairing PSK method:
 
 ```api
 Server -> Client: server/activate (activities=["pairing"], method=pairing_psk)
@@ -446,7 +446,7 @@ Every role this client drives has at most one owner among the admitted connectio
 2. Once `server/hello` arrives, the nursery scan sends `client/hello` (messaging.md "Client -> Server: client/hello").
 3. The connection is operational once both hellos are exchanged and its first `server/activate` arrives, in either order relative to the hellos. That activate is checked for admissibility against the connection's PSK category when it is processed, and a rejected one closes the connection.
 4. The activation handler admits a connection the activation makes operational before it returns (the nursery scan covers a hello that completes after the activation), arbitrating against the admitted connections it conflicts with, mainly by highest activity (playback over pairing over none); `should_admit_connection()` in `src/admission.h` has the full rules.
-5. A losing newcomer is released with a goodbye; a displaced incumbent is dropped, and the roles no remaining connection owns are torn down. Only a started pairing attempt shields its connection from displacement (`has_started_pairing_attempt()`).
+5. A losing newcomer is released with a goodbye; a displaced incumbent is dropped, and the roles no remaining connection owns are torn down.
 
 Because the activation is applied before the connection's next message is parsed, the role traffic a server sends right behind its `server/activate` finds the connection admitted and owning its roles. The first `client/state` goes out from the admission itself; it opens the server's binary traffic for the roles, so it is never sent to a connection that is not admitted yet.
 
@@ -483,9 +483,9 @@ Each getter reads the slot once, so a caller that checks `is_time_synced()` and 
    connecting stays parked); then drop any command still queued and any request still posted
 5. Join all role threads; each then returns its items to the ring, and the emptied inbound ring
    is released; the source destroys its outbound ring, every item back since step 4
-6. cleanup_connection_state() for every role (the protocol-task halves run here, on the main
-   loop), then queue the pairing-UI dismissals the step 3 snapshot calls for, and behind them
-   the release of an output hold the shutdown pass ended
+6. Queue the pairing-UI dismissals the step 3 snapshot calls for, and behind them the release
+   of an output hold the shutdown pass ended, then cleanup_connection_state() for every role
+   (the protocol-task halves run here, on the main loop)
 7. drain_inbox() runs each role's main-loop half (its clear; the player's on_stream_end(), the
    source's on_streaming_stopped()), the high-performance releases the shutdown pass queued,
    the owed provider writes, and the pairing notes step 6 queued, each exactly once: a dismissal step 6 queues beside one an

@@ -152,25 +152,37 @@ constexpr bool is_coalesced_note(PairingNoteType type) {
            type == PairingNoteType::CLOSE_PAIRING_WINDOW;
 }
 
-/// @brief Drops every pending note except a dismissal whose prompt reached the listener in an
-/// earlier drain: a CLEAR_PAIRING_CODE with no DISPLAY_PAIRING_CODE pending ahead of it, a
-/// CLOSE_PAIRING_WINDOW with no OPEN_PAIRING_WINDOW pending ahead of it. A prompt still pending is
-/// never shown, so the dismissals behind it go with it. The output hold's notes are all kept: the
-/// pairing window they follow outlives any connection. Runs under the Inbox mutex: a pure data
-/// operation.
-void retain_delivered_dismissals(std::vector<PairingNote>& notes) {
+/// @brief Drops every pending note except one that ends something the listener was told of in an
+/// earlier drain: an outcome with no PAIRING_STARTED pending ahead of it, a CLEAR_PAIRING_CODE with
+/// no DISPLAY_PAIRING_CODE pending ahead of it, a CLOSE_PAIRING_WINDOW with no OPEN_PAIRING_WINDOW
+/// pending ahead of it. A start or prompt still pending is never delivered, so what ends it goes
+/// with it, except that a success keeps its start: its record is stored whatever becomes of the
+/// connection. The output hold's notes are all kept: the pairing window they follow outlives any
+/// connection. Runs under the Inbox mutex: a pure data operation.
+void retain_delivered_endings(std::vector<PairingNote>& notes) {
+    std::optional<PairingNote> pending_start;  // A copy: a kept note may take its slot
     bool code_pending = false;
     bool window_pending = false;
     size_t kept = 0;
     for (const PairingNote& note : notes) {
         const PairingNoteType type = note.type;
+        if (type == PairingNoteType::PAIRING_STARTED) {
+            pending_start = note;
+        } else if (type == PairingNoteType::PAIRING_SUCCEEDED && pending_start.has_value()) {
+            // The start was not kept, so its slot leaves room for both up to this note's.
+            notes[kept++] = *pending_start;
+            pending_start.reset();
+        }
         code_pending |= type == PairingNoteType::DISPLAY_PAIRING_CODE;
         window_pending |= type == PairingNoteType::OPEN_PAIRING_WINDOW;
-        if ((type == PairingNoteType::CLEAR_PAIRING_CODE && !code_pending) ||
+        const bool is_outcome =
+            type == PairingNoteType::PAIRING_SUCCEEDED || type == PairingNoteType::PAIRING_FAILED;
+        if ((is_outcome && !pending_start.has_value()) ||
+            (type == PairingNoteType::CLEAR_PAIRING_CODE && !code_pending) ||
             (type == PairingNoteType::CLOSE_PAIRING_WINDOW && !window_pending) ||
             type == PairingNoteType::HOLD_OUTPUT || type == PairingNoteType::RELEASE_OUTPUT) {
-            // Payload-free, so rebuilt rather than moved (possibly onto itself).
-            notes[kept++] = PairingNote{.type = type};
+            // Possibly onto itself, which the memberwise copy allows.
+            notes[kept++] = note;
         }
     }
     notes.resize(kept);
@@ -696,6 +708,11 @@ void SendspinClient::stop() {
     this->stop_role_threads();
     this->release_inbound_ring();
 
+    // A pairing attempt cut short by the stop leaves its code or pairing-window prompt showing.
+    // Queued ahead of the cleanup (see retain_delivered_endings()), for the drain below to
+    // deliver. One an earlier drop left pending coalesces with it into one callback.
+    this->note_pairing_ui_dismissals(pairing_ui);
+
     // 6. Reset per-connection and role state exactly as a lost connection does, here on the main
     //    loop since every other thread is joined. With every producer gone, the state this
     //    leaves behind is the state a restart begins from. The group slot is reset too, so the
@@ -706,12 +723,6 @@ void SendspinClient::stop() {
     this->event_state_->group_state = {};
     this->event_state_->server_slot.reset();
     this->event_state_->server_information.reset();
-
-    // A pairing attempt cut short by the stop leaves its code or pairing-window prompt showing.
-    // Queue the dismissals now, after cleanup_connection_state() dropped the pending notes, so the
-    // drain below delivers them (same ordering rule as the ConnectionManager drop paths). One an
-    // earlier drop left pending survived that cleanup; the two coalesce into one callback.
-    this->note_pairing_ui_dismissals(pairing_ui);
 
     // 7. Deliver what the teardown owes, now rather than on a loop() tick that is not coming:
     //    each role's main-loop half (its clear callback, the player's on_stream_end()), the
@@ -1517,17 +1528,13 @@ void SendspinClient::cleanup_connection_state(uint16_t teardown_roles) {
         this->event_state_->group_slot.reset();
         this->event_state_->time_sync_slot.reset();
 
-        // Also wipes the not-yet-dispatched pairing listener notifications, except a dismissal
-        // whose prompt was already delivered (see retain_delivered_dismissals()): a teardown
-        // queues the dismissals for the connection it drops itself, but one queued by an earlier
-        // drop that no drain has delivered yet must survive this one. Callers that need another
-        // notification to survive teardown (e.g. handle_pair_abort's on_pairing_aborted) must
-        // call the corresponding note_*() after cleanup_connection_state() returns; see the
-        // ConnectionManager pairing handlers.
+        // Also wipes the not-yet-dispatched pairing listener notifications, except those that end
+        // an attempt or a prompt already delivered (see retain_delivered_endings()): a caller
+        // queues the outcome and the dismissals of the connection it drops before this runs.
         // An edit, not a merge: it touches only notes already pending, and one that leaves none
         // behind clears the topic bit instead of waking the drain for nothing.
         this->event_state_->pairing_slot.edit([](std::vector<PairingNote>& current) {
-            retain_delivered_dismissals(current);
+            retain_delivered_endings(current);
             return !current.empty();
         });
     }

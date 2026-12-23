@@ -3758,7 +3758,8 @@ public:
 // it, and a dismissal the teardown's own path queues again beside a surviving one is delivered
 // once. A later prompt pending behind a shown prompt's dismissal takes only its own dismissals
 // with it. The output hold's notes always survive: the pairing window they follow outlives the
-// connection. The notes (note_display_pairing_code(), note_open_pairing_window(),
+// connection. The outcomes of attempts are covered in test_pairing_state_machine.cpp. The notes
+// (note_display_pairing_code(), note_open_pairing_window(),
 // note_clear_pairing_code(), note_close_pairing_window(), note_hold_output(),
 // note_release_output()) are queued and the teardown
 // (cleanup_connection_state()) run directly, as the protocol task's handlers do, because no public
@@ -3783,7 +3784,7 @@ TEST(ClientLifecycle, AFullTeardownKeepsTheDismissalsOfShownPrompts) {
         {"Control: no teardown", Pending::DISMISSALS, false, false, 0, 1, 0},
         {"dismissals of shown prompts survive the teardown", Pending::DISMISSALS, true, false, 0,
          1, 0},
-        {"a dismissal queued again after the teardown is delivered once", Pending::DISMISSALS,
+        {"a dismissal a second drop queues again is delivered once", Pending::DISMISSALS,
          true, true, 0, 1, 0},
         {"a prompt and its dismissal both pending are dropped together",
          Pending::PROMPTS_AND_DISMISSALS, true, false, 0, 0, 0},
@@ -3828,6 +3829,7 @@ TEST(ClientLifecycle, AFullTeardownKeepsTheDismissalsOfShownPrompts) {
         if (row.requeue) {
             client.note_clear_pairing_code();
             client.note_close_pairing_window();
+            client.cleanup_connection_state(ALL_ROLES_MASK);
         }
         client.loop();
 
