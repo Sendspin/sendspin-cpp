@@ -454,23 +454,22 @@ SyncTaskState SyncTask::handle_synchronize_audio(SyncContext& sync_context) {
     // Predicted error: positive means chunk should play later than our current buffer endpoint
     int64_t raw_error = sync_context.decoded_timestamp - sync_context.new_audio_client_playtime;
 
-    // Past this playback has lost sync. In steady state a jump would be heard, so more is left to
-    // soft sync.
-    const int64_t loss_threshold = sync_context.undisturbed_us < STEADY_STATE_AFTER_US
-                                       ? HARD_SYNC_THRESHOLD_US
-                                       : HARD_SYNC_STEADY_THRESHOLD_US;
+    // In steady state a jump would be heard, so more is left to soft sync.
+    const int64_t settled_threshold = sync_context.undisturbed_us < STEADY_STATE_AFTER_US
+                                          ? HARD_SYNC_THRESHOLD_US
+                                          : HARD_SYNC_STEADY_THRESHOLD_US;
     // Tighter while settling after a hard sync, or during initial sync, to end up well aligned
     const int64_t active_threshold =
-        sync_context.hard_syncing ? HARD_SYNC_SETTLE_THRESHOLD_US : loss_threshold;
+        sync_context.hard_syncing ? HARD_SYNC_SETTLE_THRESHOLD_US : settled_threshold;
 
     if ((raw_error > active_threshold) || (raw_error < -active_threshold)) {
         // A hard sync is needed. While aligning (initial-sync priming/alignment or post-seek
         // re-alignment) hard syncs are expected. Otherwise this is an unexpected loss of sync
         // (e.g. buffer underrun): log it once and keep filling with silence until we re-align.
         // Settling on the first chunk past a stream/clear's from_timestamp is outside alignment,
-        // so there only an error past loss_threshold is a loss.
+        // so there only an error past HARD_SYNC_THRESHOLD_US is a loss.
         if (!sync_context.aligning && !sync_context.sync_lost &&
-            ((raw_error > loss_threshold) || (raw_error < -loss_threshold))) {
+            ((raw_error > HARD_SYNC_THRESHOLD_US) || (raw_error < -HARD_SYNC_THRESHOLD_US))) {
             sync_context.sync_lost = true;
             SS_LOGW(TAG, "Lost sync (%" PRId64 "us off)", raw_error);
         }
