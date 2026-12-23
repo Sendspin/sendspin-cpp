@@ -856,7 +856,7 @@ TEST(Allocations, AcceptToAdmissionAndPerMessagePaths) {
     };
     // The first grows the main loop's held stream event list, which keeps its capacity for later
     // streams, outside its window: that opens as the main loop reports the stream started and
-    // holds the sync task's first codec header, which sets up the decode buffer and FLAC decoder.
+    // holds the sync task's first codec header, which sets up the FLAC decoder.
     play_flac_stream(Measure::SYNC_TASK_HEADER);
     // The second closes as the main loop reports the stream started.
     play_flac_stream(Measure::STREAM_START);

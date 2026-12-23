@@ -167,7 +167,8 @@ struct InboundItemHeader {
     /// the current clock with widen_time_stamp_us().
     uint32_t receive_time_us;
     /// Ring-stored bytes charged to holder's quota, 0 for an uncharged item; released by
-    /// InboundRing::return_item(), or while linked by InboundItemList::release_charges().
+    /// InboundRing::return_item() or release_charge(), or while linked by
+    /// InboundItemList::release_charges().
     uint32_t charge;
     /// Teardown generation the consumer's role was at when the item was appended; a consumer
     /// discards an item whose stamp no longer matches its role's generation.
@@ -436,6 +437,11 @@ public:
     /// holder's return (the consumer, or the protocol task returning an item it did not hand
     /// over or recalled). Any thread.
     void return_item(void* item);
+
+    /// @brief Releases the quota charge of a taken item its holder keeps for longer, so the
+    /// quota counts only what waits behind it; return_item() then releases nothing. The holder's
+    /// consumer thread.
+    void release_charge(void* item);
 
     /// @brief Registers the list whose mutex counts the returns of a LOCAL item assigned to
     /// `holder`; nullptr unregisters it. InboundItemList::create() registers it before any item
@@ -737,6 +743,11 @@ public:
     /// protocol task for an item hand() refuses over quota.
     void return_item(void* item) const {
         this->ring()->return_item(item);
+    }
+
+    /// @brief InboundRing::release_charge() on an item taken from this list. Consumer thread.
+    void release_charge(void* item) const {
+        this->ring()->release_charge(item);
     }
 
     /// @brief Hands a received message over, charged to the quota: its ring item in place
