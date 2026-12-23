@@ -221,11 +221,15 @@ void InboundRing::return_item(void* item) {
         }
         return;
     }
-    if (header->charge != 0) {
-        this->quota(header->holder).release(header->charge);
-        header->charge = 0;
-    }
+    this->release_charge(item);
     this->ring_.return_item(item);
+}
+
+void InboundRing::release_charge(void* item) {
+    InboundItemHeader* header = inbound_item_header(item);
+    if (header->charge != 0) {
+        this->quota(header->holder).release(std::exchange(header->charge, 0));
+    }
 }
 
 // ============================================================================

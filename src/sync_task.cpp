@@ -325,6 +325,12 @@ SyncTaskState SyncTask::handle_load_chunk(SyncContext& sync_context) {
         if (this->decode_piece(sync_context) != DecodeResult::SUCCESS) {
             return SyncTaskState::LOAD_CHUNK;
         }
+        const int64_t playtime = sync_context.new_audio_client_playtime;
+        if (starved_playtime_floor(playtime, platform_time_us()) != playtime) {
+            // roles/player/v1.md "Large errors and startup": the sink ran dry since the last piece,
+            // so the chunk is synced again and drops its late part now, not at the next chunk.
+            sync_context.release_chunk = false;
+        }
         return sync_context.release_chunk ? SyncTaskState::TRANSFER_AUDIO
                                           : SyncTaskState::SYNCHRONIZE_AUDIO;
     }
@@ -732,6 +738,9 @@ DecodeResult SyncTask::decode_chunk(SyncContext& sync_context) {
         sync_context.chunk_input_used = 0;
         sync_context.chunk_frames_decoded = 0;
         sync_context.release_chunk = false;
+        // The quota covers chunks waiting to decode. The server may refill the whole advertised
+        // buffer at a seek or a stream/end, before this task lets go of the chunk in hand.
+        this->inbound_.release_charge(sync_context.encoded_item);
         const DecodeResult decoded = this->decode_piece(sync_context);
         if (decoded != DecodeResult::SUCCESS) {
             return decoded;

@@ -153,7 +153,8 @@ struct SyncContext {
     bool hard_syncing{true};  // Starts true so initial sync uses tight settle threshold
     bool initial_decode{false};
     bool release_chunk{false};  // The chunk last loaded is synced: its audio may go to the sink,
-                                // and its later pieces follow without another correction
+                                // and its later pieces follow without another correction,
+                                // until the sink runs dry
     bool aligning{true};  // True during initial-sync alignment (both priming phases) and post-seek
                           // re-alignment; cleared on first in-tolerance sync. Hard syncs while
                           // aligning are expected and are not a loss of sync.

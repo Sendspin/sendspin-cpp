@@ -95,12 +95,12 @@ Each `test_*.cpp` file covers one unit of cross-platform logic:
 - `test_player_role.cpp`: the player's `client/state` timing parameters and the
   supported-format validation, driven through the role's `Impl` without a server, and its
   inbound ring hand-off: a chunk decoded in place, per-role quotas, the stream/clear marker,
-  and the recall after a teardown.
+  and the recall after a teardown; and the sync task's steps: hard sync, the format of each
+  write, a stream/clear with from_timestamp, and chunks decoded and written piece by piece.
 - `test_controller_role.cpp`: the controller role's `Impl` filling its public state, every
   field and the supported-commands list, from a parsed one.
-- `test_decoder.cpp`: `SendspinDecoder` chunk decoding per codec (multi-frame FLAC, PCM at the
-  spec maximum, an Opus packet longer than the output, Opus errors) and the sync task's whole-chunk
-  decode.
+- `test_decoder.cpp`: `SendspinDecoder` chunk decoding per codec, resumed when the output runs out
+  of room (multi-frame FLAC, PCM, an Opus packet longer than the output), and its errors.
 - `test_visualizer_role.cpp`: `decode_visualizer_message()` and the visualizer role's negotiation
   and dispatch, the stream each `stream/start` reports and the starts that fold into a later one,
   the held events a teardown overtakes, the spectrum bins `start()` reserves, a frame handed to
