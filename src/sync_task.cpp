@@ -39,9 +39,9 @@ namespace sendspin {
 static constexpr int64_t HARD_SYNC_THRESHOLD_US = 5000;
 static constexpr int64_t HARD_SYNC_SETTLE_THRESHOLD_US =
     500;  // Tighter threshold used while settling after a hard sync
-/// @brief An error soft sync does not close: about a frame, the least it can correct, so with next
-/// to no drift it does not add and drop frames in turn over what is left of the clocks' noise
-static constexpr int64_t SOFT_SYNC_THRESHOLD_US = 25;
+/// @brief What the error soft sync leaves alone exceeds a frame's duration by. A frame is the least
+/// it can correct, so within one it would add and drop frames in turn.
+static constexpr int64_t SOFT_SYNC_MARGIN_US = 5;
 /// @brief Time constant (s) of soft sync's pull on an error
 static constexpr double CORRECTION_TIME_S = 2.0;
 /// @brief Fastest soft sync, under the 0.5% roles/player/v1.md "Correction quality" allows
@@ -464,9 +464,10 @@ SyncTaskState SyncTask::handle_synchronize_audio(SyncContext& sync_context) {
             SS_LOGI(TAG, "Regained sync");
         }
 
-        sync_context.correction_ppm =
-            correction_ppm_for(raw_error, sync_context.sink_clock.drift_ppm() +
-                                              this->player_impl_->client->server_drift_ppm());
+        sync_context.correction_ppm = correction_ppm_for(
+            raw_error,
+            sync_context.sink_clock.drift_ppm() + this->player_impl_->client->server_drift_ppm(),
+            sync_context.current_stream_info.get_sample_rate());
         correct_piece(sync_context);
         sync_context.release_chunk = true;
     }
@@ -628,9 +629,10 @@ bool SyncTask::load_next_chunk(SyncContext& sync_context) {
     return true;
 }
 
-double SyncTask::correction_ppm_for(int64_t error_us, double drift_ppm) {
-    const int64_t excess_us =
-        error_us - std::clamp(error_us, -SOFT_SYNC_THRESHOLD_US, SOFT_SYNC_THRESHOLD_US);
+double SyncTask::correction_ppm_for(int64_t error_us, double drift_ppm, uint32_t sample_rate) {
+    const int64_t dead_band_us =
+        AudioStreamInfo::frames_to_microseconds(1, sample_rate) + SOFT_SYNC_MARGIN_US;
+    const int64_t excess_us = error_us - std::clamp(error_us, -dead_band_us, dead_band_us);
     // Microseconds per second are parts per million. A sink that falls behind the server makes
     // audio play later by itself, so its drift is made up by dropping.
     return std::clamp(static_cast<double>(excess_us) / CORRECTION_TIME_S - drift_ppm,

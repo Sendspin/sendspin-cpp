@@ -52,10 +52,6 @@ void SinkClock::add_written(uint32_t frames, uint32_t sample_rate) {
 }
 
 void SinkClock::report(int64_t finish_us, int64_t queued_us) {
-    if (queued_us == 0) {
-        this->restart(finish_us);
-        return;
-    }
     const double measured_us = static_cast<double>(finish_us + queued_us) - this->written_us_;
     if (!this->seeded_) {
         this->seed(measured_us, finish_us);
@@ -81,11 +77,11 @@ void SinkClock::report(int64_t finish_us, int64_t queued_us) {
         }
         this->outliers_.offset_sum_us += measured_us;
         ++this->outliers_.count;
-        // An estimate about as young as the run has no better claim than it: an output's first
+        // An estimate only just made has no better claim than this report: an output's first
         // reports can be off while it starts.
-        if (std::abs(error_us) > MAX_JITTER_US ||
-            finish_us - this->outliers_.first_us >= OUTLIER_RUN_US ||
-            finish_us - this->seeded_us_ < OUTLIER_RUN_US) {
+        if (std::abs(error_us) > MAX_JITTER_US || finish_us - this->seeded_us_ < OUTLIER_RUN_US) {
+            this->seed(measured_us, finish_us);
+        } else if (finish_us - this->outliers_.first_us >= OUTLIER_RUN_US) {
             this->seed(this->outliers_.offset_sum_us / this->outliers_.count, finish_us);
         }
         return;

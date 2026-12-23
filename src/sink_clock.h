@@ -49,8 +49,8 @@ public:
 
     /// @brief Takes a playback report
     /// @param finish_us Client time the played audio finishes at.
-    /// @param queued_us Duration of the audio written and not yet reported played. 0 means the
-    ///        output ran out, so what it does next is learned anew.
+    /// @param queued_us Duration of the audio written and not yet reported played, 0 for an output
+    ///        that reports each write as it takes it.
     void report(int64_t finish_us, int64_t queued_us);
 
     /// @brief Client time the next audio written plays at

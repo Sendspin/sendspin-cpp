@@ -1941,7 +1941,7 @@ TEST(PlayerChunkPieces, AChunkOfAnyLengthPlaysWholeAndInOrder) {
 
 // roles/player/v1.md "Sample deletion and insertion" judges the error once per decoded chunk, and
 // "Large errors and startup" snaps in one shot: however many pieces a chunk decodes in, it gains or
-// loses frames at one rate, half the error beyond 25 us each second, or loses only its late part,
+// loses frames at one rate, half the error beyond 26 us each second, or loses only its late part,
 // or waits behind one silence.
 TEST(PlayerChunkPieces, AChunkIsCorrectedAtOneRateHoweverManyPiecesItHas) {
     constexpr size_t CHUNK_FRAMES = 5 * PIECE_FRAMES;  // 100 ms

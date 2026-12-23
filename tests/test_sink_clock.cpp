@@ -41,16 +41,22 @@ constexpr uint32_t CHUNK_FRAMES = 1200;  // 25 ms
 constexpr double START_US = 1e12;        // Eleven days of uptime
 
 enum class Jitter : uint8_t {
-    I2S,      // 15 us, an interrupt's timestamp
-    TICKS,    // The position moves every 4 ms, so a report is up to that late
-    NOISE,    // 1 ms, random
+    I2S,    // 15 us, an interrupt's timestamp
+    TICKS,  // The position moves every 4 ms, so a report is up to that late
+    NOISE,  // 1 ms, random
+};
+
+enum class Reports : uint8_t {
+    AS_PLAYED,   // Every 15 ms, the frames that have finished
+    AS_WRITTEN,  // Within the write, its frames with a finish time ahead: nothing is ever queued
 };
 
 // An audio output holding `queue_us` of audio, fed one chunk at a time.
 class SimulatedSink {
 public:
-    SimulatedSink(Jitter jitter, double drift_ppm, double queue_us)
-        : jitter_(jitter), drift_ppm_(drift_ppm), queue_us_(queue_us) {}
+    SimulatedSink(Jitter jitter, double drift_ppm, double queue_us,
+                  Reports reports = Reports::AS_PLAYED)
+        : jitter_(jitter), reports_(reports), drift_ppm_(drift_ppm), queue_us_(queue_us) {}
 
     // What a report is off by on average: no filter can tell it from the output's own delay.
     double bias_us() const {
@@ -82,6 +88,11 @@ public:
             this->queue_.push_back({this->playtime_us_, block});
             this->queued_frames_ += block;
             left -= block;
+        }
+        if (this->reports_ == Reports::AS_WRITTEN) {
+            clock.report(std::llround(this->playtime_us_ + this->jitter_us()), 0);
+            this->now_us_ = std::max(this->now_us_, this->playtime_us_ - this->queue_us_);
+            return;
         }
         // Blocks the writer until the queue has room again, reporting as it plays.
         this->play_until(this->playtime_us_ - this->queue_us_, clock);
@@ -122,7 +133,9 @@ private:
             case Jitter::I2S:
                 return 15.0 * this->normal();
             case Jitter::TICKS:
-                return std::fmod(this->next_report_us_, 4000.0);
+                return this->reports_ == Reports::AS_WRITTEN
+                           ? 4000.0 * this->uniform()
+                           : std::fmod(this->next_report_us_, 4000.0);
             default:
                 return 1000.0 * this->normal();
         }
@@ -131,6 +144,7 @@ private:
     std::deque<Block> queue_;
     std::mt19937 random_{1};
     Jitter jitter_;
+    Reports reports_;
     double drift_ppm_;
     double queue_us_;
     double playtime_us_{START_US};
@@ -154,7 +168,7 @@ struct SoftSync {
             this->owed += CHUNK_FRAMES * 1e-6 *
                           SyncTask::correction_ppm_for(
                               std::llround(this->due_us) - this->clock.playtime_us(),
-                              this->clock.drift_ppm() + this->server_drift_ppm);
+                              this->clock.drift_ppm() + this->server_drift_ppm, RATE);
             const int frames = static_cast<int>(this->owed);
             this->owed -= frames;
             this->corrections += std::abs(frames);
@@ -188,33 +202,46 @@ TEST(SinkClock, TheRateMakesUpTheDriftAndClosesAnErrorPastAFrame) {
         int64_t error_us;
         double drift_ppm;
         double expected_ppm;
+        uint32_t sample_rate{RATE};
     };
     const Row rows[] = {
-        {0, 0.0, 0.0},      {25, 0.0, 0.0},         {-25, 0.0, 0.0},
-        {225, 0.0, 100.0},  {-225, 0.0, -100.0},    {0, 33.0, -33.0},
-        {225, 33.0, 67.0},  {20'000, 0.0, 4500.0},  {-20'000, 0.0, -4500.0},
+        {0, 0.0, 0.0},           {26, 0.0, 0.0},  // A 21 us frame and the margin
+        {-26, 0.0, 0.0},         {226, 0.0, 100.0},
+        {-226, 0.0, -100.0},     {0, 33.0, -33.0},
+        {226, 33.0, 67.0},       {20'000, 0.0, 4500.0},
+        {-20'000, 0.0, -4500.0}, {130, 0.0, 0.0, 8000},      // A 125 us frame
+        {330, 0.0, 100.0, 8000}, {210, 0.0, 100.0, 192000},  // A 5 us frame
     };
     for (const Row& row : rows) {
         SCOPED_TRACE(testing::Message() << row.error_us << " us, " << row.drift_ppm << " ppm");
-        EXPECT_DOUBLE_EQ(SyncTask::correction_ppm_for(row.error_us, row.drift_ppm),
+        EXPECT_DOUBLE_EQ(SyncTask::correction_ppm_for(row.error_us, row.drift_ppm, row.sample_rate),
                          row.expected_ppm);
     }
 }
 
-// roles/player/v1.md "Sync accuracy" (1 ms): whatever the output's jitter and whichever clock
-// drifts, playback stays on time with about as many corrections as the drift needs, one frame every
-// 1e6 / (drift * rate) seconds. An error that stands would show the drift not made up for, or not
-// carried to the end of a long queue.
+// roles/player/v1.md "Sync accuracy" (1 ms): whatever the output's jitter, however it reports, and
+// whichever clock drifts, playback stays on time with about as many corrections as the drift needs,
+// one frame every 1e6 / (drift * rate) seconds. An error that stands would show the drift not made
+// up for, or not carried to the end of a long queue.
 TEST(SinkClock, SoftSyncMakesUpTheDriftAndLittleElse) {
-    for (const Jitter jitter : {Jitter::I2S, Jitter::TICKS, Jitter::NOISE}) {
-        for (const auto [drift_ppm, server_ppm] :
-             {std::pair{0.0, 0.0}, {33.0, 0.0}, {-300.0, 0.0}, {1000.0, 0.0}, {0.0, 33.0},
-              {0.0, -1000.0}, {300.0, -300.0}}) {
-            SCOPED_TRACE(testing::Message() << "jitter " << static_cast<int>(jitter) << ", sink "
-                                            << drift_ppm << ", server " << server_ppm << " ppm");
+    for (const auto [jitter, reports] : {std::pair{Jitter::I2S, Reports::AS_PLAYED},
+                                         {Jitter::TICKS, Reports::AS_PLAYED},
+                                         {Jitter::NOISE, Reports::AS_PLAYED},
+                                         {Jitter::I2S, Reports::AS_WRITTEN},
+                                         {Jitter::TICKS, Reports::AS_WRITTEN}}) {
+        for (const auto [drift_ppm, server_ppm] : {std::pair{0.0, 0.0},
+                                                   {33.0, 0.0},
+                                                   {-300.0, 0.0},
+                                                   {1000.0, 0.0},
+                                                   {0.0, 33.0},
+                                                   {0.0, -1000.0},
+                                                   {300.0, -300.0}}) {
+            SCOPED_TRACE(testing::Message() << "jitter " << static_cast<int>(jitter) << ", reports "
+                                            << static_cast<int>(reports) << ", sink " << drift_ppm
+                                            << ", server " << server_ppm << " ppm");
             constexpr double QUEUE_US = 1'000'000.0;
             constexpr double SECONDS = 60.0;
-            SimulatedSink sink(jitter, drift_ppm, QUEUE_US);
+            SimulatedSink sink(jitter, drift_ppm, QUEUE_US, reports);
             SoftSync sync;
             sync.server_drift_ppm = server_ppm;
             sync.start(sink, QUEUE_US);
@@ -262,9 +289,9 @@ TEST(SinkClock, SoftSyncFollowsAChangeOnEitherSide) {
     }
 }
 
-// A report too far off to average in counts only when others agree for 100 ms, and then the estimate
-// moves to their average at once. It counts alone when it is off by more than jitter can be, or when
-// the estimate itself is only just made.
+// A report too far off to average in counts only when others agree for 100 ms, and then the
+// estimate moves to their average at once. It counts alone when it is off by more than jitter can
+// be, or when the estimate itself is only just made.
 TEST(SinkClock, AFarReportMovesTheEstimateOnlyWhenItIsNotJitter) {
     struct Row {
         const char* name;
@@ -282,6 +309,7 @@ TEST(SinkClock, AFarReportMovesTheEstimateOnlyWhenItIsNotJitter) {
         {"far off right after a restart", {0, 0, 9'000, 9'000}, 9'000, true},
         {"one off by more than jitter", {0, 0, 0, 30'000}, 30'000},
         {"further each time", {0, 0, 40'000, 90'000}, 90'000},
+        {"far off, then by more than jitter", {0, 0, 10'000, 30'000}, 30'000},
     };
     for (const Row& row : rows) {
         SCOPED_TRACE(row.name);

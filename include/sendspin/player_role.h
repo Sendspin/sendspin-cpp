@@ -170,7 +170,8 @@ public:
 
     /// @brief Called by the audio output when it has played audio frames. Thread-safe.
     /// @param frames Number of audio frames played
-    /// @param timestamp Client timestamp in microseconds when the audio will finish playing
+    /// @param timestamp Client timestamp in microseconds when the audio will finish playing. Jitter
+    ///        averages out, but one late on average makes audio play that much early.
     void notify_audio_played(uint32_t frames, int64_t timestamp);
 
     // ========================================

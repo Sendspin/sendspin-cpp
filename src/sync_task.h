@@ -159,7 +159,7 @@ struct SyncContext {
     bool hard_syncing{true};  // Starts true so initial sync uses tight settle threshold
     bool initial_decode{false};
     bool release_chunk{false};  // The chunk last loaded is synced: its audio may go to the sink,
-                                // and its later pieces follow without another correction,
+                                // and its later pieces follow at its correction_ppm,
                                 // until the sink runs dry
     bool aligning{true};  // True during initial-sync alignment (both priming phases) and post-seek
                           // re-alignment; cleared on first in-tolerance sync. Hard syncs while
@@ -351,12 +351,13 @@ protected:
     void* take_item(uint32_t timeout_ms);
 
     /// @brief The rate soft sync corrects at: the drift's opposite, plus what closes `error_us`
-    /// beyond SOFT_SYNC_THRESHOLD_US in a few CORRECTION_TIME_S
+    /// beyond about a frame in a few CORRECTION_TIME_S
     /// @param error_us When a chunk is due, less when it would play.
     /// @param drift_ppm How fast the sink falls behind the server: SinkClock::drift_ppm() plus
     ///        SendspinClient::server_drift_ppm().
+    /// @param sample_rate The stream's, for the duration of a frame.
     /// @return Frames to insert per million, negative to drop, within MAX_CORRECTION_PPM.
-    static double correction_ppm_for(int64_t error_us, double drift_ppm);
+    static double correction_ppm_for(int64_t error_us, double drift_ppm, uint32_t sample_rate);
 
     /// @brief Corrects the decoded piece at the chunk's `correction_ppm`, in whole frames; the rest
     /// stays in `correction_frames` for the next piece
