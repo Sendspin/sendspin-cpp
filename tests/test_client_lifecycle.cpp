@@ -4571,7 +4571,7 @@ constexpr int64_t SINK_CHUNK_LEAD_US = 250 * 1000;
 
 /// Keeps feeding marked chunks until the sink has decoded one. Each batch is stamped from a fresh
 /// read of the clock, so a batch the decoder skipped as late (the gate is
-/// HARD_SYNC_THRESHOLD_US behind the sink's playhead) is followed by one that is early again. A
+/// the chunk's own length behind the sink's playhead) is followed by one that is early again. A
 /// fixed number of chunks would instead leave a loaded machine with nothing left to decode, which
 /// hangs the waiter exactly the way a parked sync task does. `server_offset_us` is the server
 /// clock's offset from this one, which the stream's time filter was synced to.

@@ -82,7 +82,8 @@ TEST(CorrectionRate, AnErrorClosesWithoutASuddenChangeOfSpeed) {
     constexpr uint32_t RATE = 48000;
     constexpr double FRAME_US = 1e6 / RATE;
     constexpr int SECOND = PIECES_PER_S;
-    for (const double start_us : {4900.0, -4900.0, 1500.0}) {
+    constexpr double MAX_ERROR_US = CorrectionRate::MAX_ERROR_US;
+    for (const double start_us : {MAX_ERROR_US, -MAX_ERROR_US, 4900.0, 1500.0}) {
         SCOPED_TRACE(start_us);
         CorrectionRate rate;
         double error_us = start_us;

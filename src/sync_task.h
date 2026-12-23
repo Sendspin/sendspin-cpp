@@ -142,6 +142,10 @@ struct SyncContext {
     /// How much audio the previous chunk of this stream decoded to, the predicted length of the
     /// next one; 0 until one has decoded.
     int64_t last_chunk_duration_us{0};
+    /// Audio soft-synced since playback was last disturbed: a stream start, a seek, an underrun, a
+    /// chunk skipped or failing to decode, a hard sync, or a change of the output delay or of the
+    /// sink's latency. Picks the hard sync threshold.
+    int64_t undisturbed_us{0};
 
     // size_t fields
     size_t bytes_per_frame{0};
@@ -153,7 +157,8 @@ struct SyncContext {
     uint32_t chunk_frames_decoded{0};  // Frames the current chunk has decoded to so far
 
     // 16-bit fields
-    uint16_t active_ordinal{0};  // Ordinal of the codec header the active stream started on
+    uint16_t active_ordinal{0};   // Ordinal of the codec header the active stream started on
+    uint16_t output_delay_ms{0};  // The last chunk's, to notice a change
 
     // 8-bit fields
     bool hard_syncing{true};  // Starts true so initial sync uses tight settle threshold
@@ -321,9 +326,9 @@ protected:
     /// it played on its own went unreported. New audio starts no earlier than now.
     static int64_t starved_playtime_floor(int64_t playtime_us, int64_t now_us);
 
-    /// @brief Whether a chunk is later than its own length, so every frame it decoded to would be
-    /// dropped and the decode is wasted. Takes the length the chunk is expected to decode to,
-    /// falling back to MAX_AUDIO_CHUNK_MS when the stream has none yet.
+    /// @brief Whether a chunk is later than its own length and than soft sync may close, so every
+    /// frame it decoded to would be dropped and the decode is wasted. Takes the length the chunk is
+    /// expected to decode to, falling back to MAX_AUDIO_CHUNK_MS when the stream has none yet.
     static bool chunk_is_unplayably_late(int64_t client_timestamp, int64_t expected_duration_us,
                                          int64_t playtime_us);
 

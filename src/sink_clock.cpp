@@ -51,11 +51,11 @@ void SinkClock::add_written(uint32_t frames, uint32_t sample_rate) {
         static_cast<double>(frames) * static_cast<double>(US_PER_SECOND) / sample_rate;
 }
 
-void SinkClock::report(int64_t finish_us, int64_t queued_us) {
+bool SinkClock::report(int64_t finish_us, int64_t queued_us) {
     const double measured_us = static_cast<double>(finish_us + queued_us) - this->written_us_;
     if (!this->seeded_) {
         this->seed(measured_us, finish_us);
-        return;
+        return true;
     }
 
     // Predict. A report can carry an earlier time than the one before it.
@@ -81,10 +81,13 @@ void SinkClock::report(int64_t finish_us, int64_t queued_us) {
         // reports can be off while it starts.
         if (std::abs(error_us) > MAX_JITTER_US || finish_us - this->seeded_us_ < OUTLIER_RUN_US) {
             this->seed(measured_us, finish_us);
-        } else if (finish_us - this->outliers_.first_us >= OUTLIER_RUN_US) {
-            this->seed(this->outliers_.offset_sum_us / this->outliers_.count, finish_us);
+            return true;
         }
-        return;
+        if (finish_us - this->outliers_.first_us >= OUTLIER_RUN_US) {
+            this->seed(this->outliers_.offset_sum_us / this->outliers_.count, finish_us);
+            return true;
+        }
+        return false;
     }
     this->outliers_.count = 0;
 
@@ -96,6 +99,7 @@ void SinkClock::report(int64_t finish_us, int64_t queued_us) {
     this->drift_var_ -= drift_gain * this->offset_drift_cov_;
     this->offset_var_ *= 1.0 - offset_gain;
     this->offset_drift_cov_ *= 1.0 - offset_gain;
+    return false;
 }
 
 int64_t SinkClock::playtime_us() const {

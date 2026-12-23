@@ -264,12 +264,14 @@ TEST(SinkClock, SoftSyncFollowsAChangeOnEitherSide) {
 
 // A report too far off to average in counts only when others agree for 100 ms, and then the
 // estimate moves to their average at once. It counts alone when it is off by more than jitter can
-// be, or when the estimate itself is only just made.
+// be, or when the estimate itself is only just made. Each report says whether it started the
+// estimate over.
 TEST(SinkClock, AFarReportMovesTheEstimateOnlyWhenItIsNotJitter) {
     struct Row {
         const char* name;
         int64_t off_us[4];  // Of a report every 50 ms
         int64_t expected_us;
+        int starts{0};        // Times one of them started the estimate over
         bool restart{false};  // After the first of them
     };
     const Row rows[] = {
@@ -277,12 +279,12 @@ TEST(SinkClock, AFarReportMovesTheEstimateOnlyWhenItIsNotJitter) {
         {"one far off", {0, 0, 0, 10'000}, 0},
         {"far off on either side in turn", {10'000, -10'000, 10'000, -10'000}, 0},
         {"far off, on time, far off", {10'000, 0, 0, 10'000}, 0},
-        {"far off for 100 ms", {0, 10'000, 9'000, 11'000}, 10'000},
-        {"early for 100 ms", {-10'000, -9'000, -11'000, -10'000}, -10'000},
-        {"far off right after a restart", {0, 0, 9'000, 9'000}, 9'000, true},
-        {"one off by more than jitter", {0, 0, 0, 30'000}, 30'000},
-        {"further each time", {0, 0, 40'000, 90'000}, 90'000},
-        {"far off, then by more than jitter", {0, 0, 10'000, 30'000}, 30'000},
+        {"far off for 100 ms", {0, 10'000, 9'000, 11'000}, 10'000, 1},
+        {"early for 100 ms", {-10'000, -9'000, -11'000, -10'000}, -10'000, 1},
+        {"far off right after a restart", {0, 0, 9'000, 9'000}, 9'000, 2, true},
+        {"one off by more than jitter", {0, 0, 0, 30'000}, 30'000, 1},
+        {"further each time", {0, 0, 40'000, 90'000}, 90'000, 2},
+        {"far off, then by more than jitter", {0, 0, 10'000, 30'000}, 30'000, 1},
     };
     for (const Row& row : rows) {
         SCOPED_TRACE(row.name);
@@ -293,19 +295,22 @@ TEST(SinkClock, AFarReportMovesTheEstimateOnlyWhenItIsNotJitter) {
         const auto play_50_ms = [&](int64_t off_us) {
             finish_us += 50'000;
             queued_us -= 50'000;
-            clock.report(finish_us + off_us, queued_us);
+            return clock.report(finish_us + off_us, queued_us);
         };
-        for (int i = 0; i < 4; ++i) {
-            play_50_ms(0);
+        EXPECT_TRUE(play_50_ms(0)) << "the first report";
+        for (int i = 0; i < 3; ++i) {
+            EXPECT_FALSE(play_50_ms(0));
         }
+        int starts = 0;
         for (size_t i = 0; i < std::size(row.off_us); ++i) {
-            play_50_ms(row.off_us[i]);
+            starts += play_50_ms(row.off_us[i]) ? 1 : 0;
             if (row.restart && i == 0) {
                 clock.restart(clock.playtime_us());
             }
         }
         EXPECT_NEAR(static_cast<double>(clock.playtime_us()),
                     static_cast<double>(2'000'000 + row.expected_us), 100.0);
+        EXPECT_EQ(starts, row.starts);
     }
 }
 

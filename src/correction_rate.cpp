@@ -23,7 +23,8 @@ namespace sendspin {
 /// inserted and dropped in turn.
 static constexpr int64_t DEAD_BAND_MARGIN_US = 5;
 /// How briskly an error is closed, rad/s: critically damped, so the speed peaks after 1 / this at
-/// 0.37 times this times the error, and 3 ms is back within 1 ms in about 5 s.
+/// 0.37 times this times the error, and 3 ms is back within 1 ms in about 5 s. MAX_ERROR_US follows
+/// from it.
 static constexpr double CLOSING_FREQUENCY = 0.45;
 /// Fastest correction, under the 0.5% roles/player/v1.md "Correction quality" allows
 static constexpr double MAX_CORRECTION_PPM = 4500.0;

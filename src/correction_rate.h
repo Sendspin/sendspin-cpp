@@ -39,6 +39,10 @@ namespace sendspin {
  */
 class CorrectionRate {
 public:
+    /// The largest error to close this way: back within 1 ms in the 10 s roles/player/v1.md
+    /// "Correction quality" allows, with little to spare
+    static constexpr int64_t MAX_ERROR_US = 14000;
+
     /// @brief Takes a chunk's error, to close from here on. The speed built up so far is kept as
     /// far as it closes this error without overshooting.
     /// @param error_us When the chunk is due, less when it would play. About a frame of it is left
