@@ -35,9 +35,12 @@ static constexpr double OFFSET_NOISE = 10.0;
 static constexpr double DRIFT_NOISE = 1e-2;
 
 /// A report this far off is jitter if it stands alone, or an output whose latency changed if
-/// OUTLIER_RUN_US of them agree on the side.
+/// OUTLIER_RUN_US of them agree on the side. The first OUTLIER_RUN_US of reports are all taken.
 static constexpr double MAX_REPORT_ERROR_US = 5000.0;
 static constexpr int64_t OUTLIER_RUN_US = 100000;
+/// A report off by more than any output's jitter: its latency changed, so it is taken at once. An
+/// output kept from its audio by a busy CPU changes it many times a second.
+static constexpr double MAX_JITTER_US = 20000.0;
 
 // ============================================================================
 // Public API
@@ -78,7 +81,11 @@ void SinkClock::report(int64_t finish_us, int64_t queued_us) {
         }
         this->outliers_.offset_sum_us += measured_us;
         ++this->outliers_.count;
-        if (finish_us - this->outliers_.first_us >= OUTLIER_RUN_US) {
+        // An estimate about as young as the run has no better claim than it: an output's first
+        // reports can be off while it starts.
+        if (std::abs(error_us) > MAX_JITTER_US ||
+            finish_us - this->outliers_.first_us >= OUTLIER_RUN_US ||
+            finish_us - this->seeded_us_ < OUTLIER_RUN_US) {
             this->seed(this->outliers_.offset_sum_us / this->outliers_.count, finish_us);
         }
         return;
@@ -120,6 +127,7 @@ void SinkClock::seed(double offset_us, int64_t time_us) {
     this->offset_var_ = REPORT_VAR;
     this->offset_drift_cov_ = 0.0;
     this->last_report_us_ = time_us;
+    this->seeded_us_ = time_us;
     this->outliers_.count = 0;
     this->seeded_ = true;
 }

@@ -262,9 +262,10 @@ TEST(SinkClock, SoftSyncFollowsAChangeOnEitherSide) {
     }
 }
 
-// A report far off the estimate counts only when others agree for 100 ms: then the estimate moves
-// to their average at once.
-TEST(SinkClock, OnlyARunOfFarReportsMovesTheEstimate) {
+// A report too far off to average in counts only when others agree for 100 ms, and then the estimate
+// moves to their average at once. It counts alone when it is off by more than jitter can be, or when
+// the estimate itself is only just made.
+TEST(SinkClock, AFarReportMovesTheEstimateOnlyWhenItIsNotJitter) {
     struct Row {
         const char* name;
         int64_t off_us[4];  // Of a report every 50 ms
@@ -273,12 +274,14 @@ TEST(SinkClock, OnlyARunOfFarReportsMovesTheEstimate) {
     };
     const Row rows[] = {
         {"Control: on time", {0, 0, 0, 0}, 0},
-        {"one far off", {20'000, 0, 0, 0}, 0},
-        {"far off on either side in turn", {20'000, -20'000, 20'000, -20'000}, 0},
-        {"far off, on time, far off", {20'000, 0, 0, 20'000}, 0},
-        {"far off, a restart, far off", {20'000, 0, 20'000, 0}, 0, true},
-        {"far off for 100 ms", {20'000, 19'000, 21'000, 20'000}, 20'000},
-        {"early for 100 ms", {-20'000, -19'000, -21'000, -20'000}, -20'000},
+        {"one far off", {0, 0, 0, 10'000}, 0},
+        {"far off on either side in turn", {10'000, -10'000, 10'000, -10'000}, 0},
+        {"far off, on time, far off", {10'000, 0, 0, 10'000}, 0},
+        {"far off for 100 ms", {0, 10'000, 9'000, 11'000}, 10'000},
+        {"early for 100 ms", {-10'000, -9'000, -11'000, -10'000}, -10'000},
+        {"far off right after a restart", {0, 0, 9'000, 9'000}, 9'000, true},
+        {"one off by more than jitter", {0, 0, 0, 30'000}, 30'000},
+        {"further each time", {0, 0, 40'000, 90'000}, 90'000},
     };
     for (const Row& row : rows) {
         SCOPED_TRACE(row.name);

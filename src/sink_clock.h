@@ -88,6 +88,7 @@ private:
     double offset_drift_cov_{0.0};
     double drift_var_{INITIAL_DRIFT_VAR};
     int64_t last_report_us_{0};
+    int64_t seeded_us_{0};  // When offset_us_ was last taken over by seed()
 
     // 8-bit fields
     bool seeded_{false};  // offset_us_ comes from a report
