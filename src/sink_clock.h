@@ -51,7 +51,9 @@ public:
     /// @param finish_us Client time the played audio finishes at.
     /// @param queued_us Duration of the audio written and not yet reported played, 0 for an output
     ///        that reports each write as it takes it.
-    void report(int64_t finish_us, int64_t queued_us);
+    /// @return Whether the estimate started over from it: it was the first, or the output's latency
+    ///         changed.
+    bool report(int64_t finish_us, int64_t queued_us);
 
     /// @brief Client time the next audio written plays at
     int64_t playtime_us() const;

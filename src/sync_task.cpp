@@ -40,6 +40,12 @@ namespace sendspin {
 static constexpr int64_t HARD_SYNC_THRESHOLD_US = 5000;
 static constexpr int64_t HARD_SYNC_SETTLE_THRESHOLD_US =
     500;  // Tighter threshold used while settling after a hard sync
+/// @brief Used in steady state instead of HARD_SYNC_THRESHOLD_US: CorrectionRate brings it within
+/// 1 ms in the 10 s roles/player/v1.md "Correction quality" allows, with little to spare
+static constexpr int64_t HARD_SYNC_STEADY_THRESHOLD_US = 14000;
+/// @brief How much undisturbed audio makes a steady state, from roles/player/v1.md "Correction
+/// quality"
+static constexpr int64_t STEADY_STATE_AFTER_US = 10LL * US_PER_SECOND;
 
 /// @brief Fraction bits of a position in a run of fades, and of the weights of a fade's two frames
 static constexpr uint32_t FADE_POSITION_BITS = 30;
@@ -443,29 +449,34 @@ SyncTaskState SyncTask::handle_synchronize_audio(SyncContext& sync_context) {
     if (playtime != sync_context.new_audio_client_playtime) {
         sync_context.sink_clock.restart(playtime);
         sync_context.new_audio_client_playtime = playtime;
+        sync_context.undisturbed_us = 0;
     }
 
     // Predicted error: positive means chunk should play later than our current buffer endpoint
     int64_t raw_error = sync_context.decoded_timestamp - sync_context.new_audio_client_playtime;
 
-    // Use tighter threshold while settling after a hard sync (or during initial sync) to ensure
-    // precise alignment. The normal threshold detects when hard sync is needed; the settle
-    // threshold keeps hard-syncing until well-aligned.
+    // Past this playback has lost sync. In steady state a jump would be heard, so more is left to
+    // soft sync.
+    const int64_t loss_threshold = sync_context.undisturbed_us < STEADY_STATE_AFTER_US
+                                       ? HARD_SYNC_THRESHOLD_US
+                                       : HARD_SYNC_STEADY_THRESHOLD_US;
+    // Tighter while settling after a hard sync, or during initial sync, to end up well aligned
     const int64_t active_threshold =
-        sync_context.hard_syncing ? HARD_SYNC_SETTLE_THRESHOLD_US : HARD_SYNC_THRESHOLD_US;
+        sync_context.hard_syncing ? HARD_SYNC_SETTLE_THRESHOLD_US : loss_threshold;
 
     if ((raw_error > active_threshold) || (raw_error < -active_threshold)) {
         // A hard sync is needed. While aligning (initial-sync priming/alignment or post-seek
         // re-alignment) hard syncs are expected. Otherwise this is an unexpected loss of sync
         // (e.g. buffer underrun): log it once and keep filling with silence until we re-align.
         // Settling on the first chunk past a stream/clear's from_timestamp is outside alignment,
-        // so there only an error past HARD_SYNC_THRESHOLD_US is a loss.
+        // so there only an error past loss_threshold is a loss.
         if (!sync_context.aligning && !sync_context.sync_lost &&
-            ((raw_error > HARD_SYNC_THRESHOLD_US) || (raw_error < -HARD_SYNC_THRESHOLD_US))) {
+            ((raw_error > loss_threshold) || (raw_error < -loss_threshold))) {
             sync_context.sync_lost = true;
             SS_LOGW(TAG, "Lost sync (%" PRId64 "us off)", raw_error);
         }
         sync_context.correction.hold();
+        sync_context.undisturbed_us = 0;
     }
 
     if (raw_error > active_threshold) {
@@ -694,8 +705,9 @@ bool SyncTask::load_next_chunk(SyncContext& sync_context) {
 
 void SyncTask::correct_piece(SyncContext& sync_context) {
     const AudioStreamInfo& info = sync_context.current_stream_info;
-    const int32_t due = sync_context.correction.advance(
-        info.bytes_to_frames(sync_context.decode_buffer.available()), info.get_sample_rate());
+    const uint32_t frames = info.bytes_to_frames(sync_context.decode_buffer.available());
+    sync_context.undisturbed_us += info.frames_to_microseconds(frames);
+    const int32_t due = sync_context.correction.advance(frames, info.get_sample_rate());
     if (due != 0) {
         sync_context.correction.applied(adjust_length(sync_context, due));
     }
@@ -784,16 +796,21 @@ DecodeResult SyncTask::decode_chunk(SyncContext& sync_context) {
     } else if (sync_context.decoder->get_current_codec() != SendspinCodecFormat::UNSUPPORTED) {
         // The filter may have changed since handle_load_chunk(); see docs/internals.md, "Time
         // Filter Slot".
-        int64_t client_timestamp =
-            this->player_impl_->client->get_client_time(
-                server_timestamp(sync_context.encoded_item)) -
-            static_cast<int64_t>(this->player_impl_->get_effective_output_delay_ms()) * US_PER_MS -
-            this->player_impl_->config.fixed_delay_us;
+        const uint16_t output_delay_ms = this->player_impl_->get_effective_output_delay_ms();
+        if (output_delay_ms != sync_context.output_delay_ms) {
+            sync_context.output_delay_ms = output_delay_ms;
+            sync_context.undisturbed_us = 0;
+        }
+        int64_t client_timestamp = this->player_impl_->client->get_client_time(
+                                       server_timestamp(sync_context.encoded_item)) -
+                                   static_cast<int64_t>(output_delay_ms) * US_PER_MS -
+                                   this->player_impl_->config.fixed_delay_us;
 
         if (chunk_is_unplayably_late(client_timestamp, sync_context.last_chunk_duration_us,
                                      sync_context.new_audio_client_playtime)) {
             this->inbound_.return_item(sync_context.encoded_item);
             sync_context.encoded_item = nullptr;
+            sync_context.undisturbed_us = 0;
             return DecodeResult::SKIPPED;
         }
 
@@ -970,6 +987,7 @@ void SyncTask::apply_stream_clear(SyncContext& sync_context) {
     // Post-seek re-alignment hard syncs are expected, not a loss of sync. Leave sync_lost as-is
     // so a pre-seek loss of sync still logs its recovery once we re-align.
     sync_context.aligning = true;
+    sync_context.undisturbed_us = 0;
     this->event_flags_.clear(EventGroupBits::COMMAND_STREAM_CLEAR);
 }
 
@@ -1054,6 +1072,7 @@ void SyncTask::reset_context(SyncContext& sync_context) {
     sync_context.new_audio_client_playtime = 0;
     sync_context.sink_clock.restart(0);
     sync_context.correction.reset();
+    sync_context.undisturbed_us = 0;
     sync_context.last_chunk_duration_us = 0;
     sync_context.queued_audio.clear();
     sync_context.current_stream_info = AudioStreamInfo{};
@@ -1094,8 +1113,10 @@ void SyncTask::process_playback_progress(SyncContext& sync_context) {
                     frames_played, queued_frames);
         }
 
-        sync_context.sink_clock.report(playback_progress.finish_timestamp,
-                                       sync_context.queued_audio.duration_us());
+        if (sync_context.sink_clock.report(playback_progress.finish_timestamp,
+                                           sync_context.queued_audio.duration_us())) {
+            sync_context.undisturbed_us = 0;
+        }
         sync_context.new_audio_client_playtime = sync_context.sink_clock.playtime_us();
     }
 }

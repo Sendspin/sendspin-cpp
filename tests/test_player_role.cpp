@@ -1812,9 +1812,10 @@ EncodedStream opus_chunk() {
 // A player taking `stream`'s format, its thread's steps run on the test thread: the codec header is
 // decoded, priming is over and the sync has settled. Its tests reach SyncTask's handle_*() steps
 // and holds_partial_chunk(), which the sync thread runs, and its reset_context(),
-// release_held_item(), discard_to_clear_marker() and apply_stream_cut(), the steps that can end a
-// chunk early. They also reach SinkClock's drift_ppm_, which reports would take minutes of audio to
-// teach.
+// release_held_item(), discard_to_clear_marker(), apply_stream_clear() and apply_stream_cut(), the
+// steps that can end a chunk early, and track_sent_audio() and process_playback_progress(), which
+// feed the playtime estimate. They also reach SinkClock's drift_ppm_, which reports would take
+// minutes of audio to teach.
 struct PieceFixture {
     explicit PieceFixture(const EncodedStream& stream) {
         this->impl->listener = &this->sink;
@@ -1992,6 +1993,129 @@ TEST(PlayerChunkPieces, AChunkIsSyncedOnceHoweverManyPiecesItHas) {
     }
 }
 
+// roles/player/v1.md "Correction quality": once 10 s have played with no disturbance, an error of
+// up to 14 ms is soft-synced, as a jump would be heard; before that, or past it, playback snaps.
+// Sets the context's undisturbed_us, as 10 s of audio do not fit the fixture's ring, and its
+// output_delay_ms, the delay the chunk before was due by.
+TEST(PlayerChunkPieces, ALargerErrorIsSoftSyncedOnlyInSteadyState) {
+    enum class Disturbance : uint8_t {
+        NONE,
+        HARD_SYNC,
+        UNDERRUN,
+        SKIPPED_CHUNK,
+        ONE_FAR_REPORT,
+        SINK_LATENCY,
+        SEEK,
+        OUTPUT_DELAY,
+        OUTPUT_DELAY_LONG_AGO,
+        NEW_STREAM,
+    };
+    struct Row {
+        const char* name;
+        Disturbance disturbance;
+        int64_t played_us;  // Undisturbed, before the 20 ms chunk ahead of the error
+        int64_t error_us;
+        int snapped_frames;  // Silence added, or negative for late frames dropped
+    };
+    constexpr int64_t STEADY_US = 10'000'000;
+    const Row rows[] = {
+        {"late in steady state", Disturbance::NONE, STEADY_US - 20'000, -14'000, 0},
+        {"early in steady state", Disturbance::NONE, STEADY_US - 20'000, 14'000, 0},
+        {"too late", Disturbance::NONE, STEADY_US, -15'000, -720},
+        {"too early", Disturbance::NONE, STEADY_US, 15'000, 720},
+        {"just before steady state", Disturbance::NONE, STEADY_US - 20'001, -8'000, -384},
+        {"Control: a small error before it", Disturbance::NONE, 0, -4'000, 0},
+        {"after a hard sync", Disturbance::HARD_SYNC, STEADY_US, -8'000, -384},
+        {"after an underrun", Disturbance::UNDERRUN, STEADY_US, -8'000, -384},
+        {"after a chunk too late to decode", Disturbance::SKIPPED_CHUNK, STEADY_US, -8'000, -384},
+        {"after the sink's latency changed", Disturbance::SINK_LATENCY, STEADY_US, -8'000, -384},
+        {"Control: after one far report", Disturbance::ONE_FAR_REPORT, STEADY_US, -8'000, 0},
+        {"after a seek", Disturbance::SEEK, STEADY_US, -8'000, -384},
+        {"after a change of the output delay", Disturbance::OUTPUT_DELAY, STEADY_US, -8'000, -384},
+        {"long after one", Disturbance::OUTPUT_DELAY_LONG_AGO, STEADY_US, -8'000, 0},
+        {"in the next stream", Disturbance::NEW_STREAM, STEADY_US, -8'000, -384},
+    };
+    const EncodedStream stream = pcm_chunk(PIECE_FRAMES);
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        PieceFixture f(stream);
+        f.context.undisturbed_us = row.played_us;
+        switch (row.disturbance) {
+            case Disturbance::NONE:
+                break;
+            case Disturbance::HARD_SYNC:
+                ASSERT_NO_FATAL_FAILURE(f.load(stream.chunk, 20'000));
+                ASSERT_NO_FATAL_FAILURE(f.play());
+                break;
+            case Disturbance::UNDERRUN:
+                ASSERT_NO_FATAL_FAILURE(f.load(stream.chunk));
+                f.context.new_audio_client_playtime = 0;
+                // Ahead of now, so a slow machine is not late enough for a hard sync.
+                f.context.decoded_timestamp = platform_time_us() + 4'000;
+                ASSERT_NO_FATAL_FAILURE(f.play());
+                break;
+            case Disturbance::SKIPPED_CHUNK:
+                f.receive(stream.chunk);
+                f.context.encoded_item = f.task.take_item(0);
+                f.context.last_chunk_duration_us = 20'000;
+                f.context.new_audio_client_playtime = PieceFixture::DUE_US + 100'000;
+                ASSERT_EQ(f.task.decode_chunk(f.context), DecodeResult::SKIPPED);
+                break;
+            case Disturbance::ONE_FAR_REPORT:
+            case Disturbance::SINK_LATENCY: {
+                // 10 ms played at a time, then on 10 ms later than the reports before said.
+                f.task.track_sent_audio(f.context, PIECE_RATE * PIECE_FRAME_BYTES);
+                const int far_reports = row.disturbance == Disturbance::SINK_LATENCY ? 12 : 1;
+                for (int i = 0; i < 20 + far_reports; ++i) {
+                    if (i == 20) {
+                        f.context.undisturbed_us = row.played_us;
+                    }
+                    f.task.notify_audio_played(480, 60'000'000 + i * 10'000 + (i < 20 ? 0 : 10'000));
+                    f.task.process_playback_progress(f.context);
+                }
+                break;
+            }
+            case Disturbance::SEEK:
+                f.task.apply_stream_clear(f.context);
+                break;
+            case Disturbance::OUTPUT_DELAY:
+                f.context.output_delay_ms = 5;
+                break;
+            case Disturbance::OUTPUT_DELAY_LONG_AGO:
+                f.context.output_delay_ms = 5;
+                ASSERT_NO_FATAL_FAILURE(f.load(stream.chunk));
+                ASSERT_NO_FATAL_FAILURE(f.play());
+                f.context.undisturbed_us = row.played_us;
+                break;
+            case Disturbance::NEW_STREAM:
+                f.task.reset_context(f.context);
+                f.start_stream(stream);
+                break;
+        }
+        ASSERT_NO_FATAL_FAILURE(f.load(stream.chunk));
+        ASSERT_NO_FATAL_FAILURE(f.play());
+        f.sink.written.clear();
+        ASSERT_NO_FATAL_FAILURE(f.load(stream.chunk, row.error_us));
+        ASSERT_NO_FATAL_FAILURE(f.play());
+        EXPECT_EQ(static_cast<int>(f.sink.written.size() / PIECE_FRAME_BYTES),
+                  static_cast<int>(PIECE_FRAMES) + row.snapped_frames);
+    }
+}
+
+// roles/player/v1.md "Large errors and startup": a snap goes on until the error is within 0.5 ms,
+// and only then is what is left soft-synced.
+TEST(PlayerChunkPieces, ASnapSettlesTighterThanItStarts) {
+    const EncodedStream stream = pcm_chunk(PIECE_FRAMES);
+    for (const bool settling : {false, true}) {
+        SCOPED_TRACE(settling ? "settling" : "Control: settled");
+        PieceFixture f(stream);
+        f.context.hard_syncing = settling;
+        ASSERT_NO_FATAL_FAILURE(f.load(stream.chunk, -1'000));
+        ASSERT_NO_FATAL_FAILURE(f.play());
+        EXPECT_EQ(f.sink.written.size() / PIECE_FRAME_BYTES, PIECE_FRAMES - (settling ? 48 : 0));
+    }
+}
+
 // roles/player/v1.md "Correction quality": audio due later than it would play is stretched and audio
 // due earlier squeezed, with neither clock drifting. The error stays as it is for the 1 s played, in
 // which the easing gets to about 15 frames.
@@ -2057,8 +2181,7 @@ TEST(PlayerChunkPieces, EitherClocksDriftIsMadeUpWithNoErrorToCorrect) {
 }
 
 // The playtime estimate smooths the sink's reports, but starts over when the sink runs dry: the next
-// chunk is then due from now, and the report after it is believed. Reached: SyncTask's
-// process_playback_progress() and track_sent_audio(), which feed the estimate.
+// chunk is then due from now, and the report after it is believed.
 TEST(PlayerChunkPieces, AReportMovesTheEstimateFarOnlyAfterTheSinkRanDry) {
     constexpr int64_t OFF_US = 3000;
     for (const bool dry : {false, true}) {
