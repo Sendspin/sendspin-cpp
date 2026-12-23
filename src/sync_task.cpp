@@ -39,8 +39,9 @@ namespace sendspin {
 static constexpr int64_t HARD_SYNC_THRESHOLD_US = 5000;
 static constexpr int64_t HARD_SYNC_SETTLE_THRESHOLD_US =
     500;  // Tighter threshold used while settling after a hard sync
-/// @brief An error soft sync does not close, so what is left of the sink's jitter is not chased
-static constexpr int64_t SOFT_SYNC_THRESHOLD_US = 100;
+/// @brief An error soft sync does not close: about a frame, the least it can correct, so with next
+/// to no drift it does not add and drop frames in turn over what is left of the clocks' noise
+static constexpr int64_t SOFT_SYNC_THRESHOLD_US = 25;
 /// @brief Time constant (s) of soft sync's pull on an error
 static constexpr double CORRECTION_TIME_S = 2.0;
 /// @brief Fastest soft sync, under the 0.5% roles/player/v1.md "Correction quality" allows
@@ -464,7 +465,8 @@ SyncTaskState SyncTask::handle_synchronize_audio(SyncContext& sync_context) {
         }
 
         sync_context.correction_ppm =
-            correction_ppm_for(raw_error, sync_context.sink_clock.drift_ppm());
+            correction_ppm_for(raw_error, sync_context.sink_clock.drift_ppm() +
+                                              this->player_impl_->client->server_drift_ppm());
         correct_piece(sync_context);
         sync_context.release_chunk = true;
     }
@@ -627,16 +629,12 @@ bool SyncTask::load_next_chunk(SyncContext& sync_context) {
 }
 
 double SyncTask::correction_ppm_for(int64_t error_us, double drift_ppm) {
-    double excess_us = 0.0;
-    if (error_us > SOFT_SYNC_THRESHOLD_US) {
-        excess_us = static_cast<double>(error_us - SOFT_SYNC_THRESHOLD_US);
-    } else if (error_us < -SOFT_SYNC_THRESHOLD_US) {
-        excess_us = static_cast<double>(error_us + SOFT_SYNC_THRESHOLD_US);
-    }
-    // Microseconds per second are parts per million. A sink that falls behind makes audio play
-    // later by itself, so its drift is made up by dropping.
-    return std::clamp(excess_us / CORRECTION_TIME_S - drift_ppm, -MAX_CORRECTION_PPM,
-                      MAX_CORRECTION_PPM);
+    const int64_t excess_us =
+        error_us - std::clamp(error_us, -SOFT_SYNC_THRESHOLD_US, SOFT_SYNC_THRESHOLD_US);
+    // Microseconds per second are parts per million. A sink that falls behind the server makes
+    // audio play later by itself, so its drift is made up by dropping.
+    return std::clamp(static_cast<double>(excess_us) / CORRECTION_TIME_S - drift_ppm,
+                      -MAX_CORRECTION_PPM, MAX_CORRECTION_PPM);
 }
 
 void SyncTask::correct_piece(SyncContext& sync_context) {

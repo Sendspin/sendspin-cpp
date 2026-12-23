@@ -28,6 +28,7 @@
 #include <iterator>
 #include <numbers>
 #include <random>
+#include <utility>
 
 using sendspin::SinkClock;
 using sendspin::SyncTask;
@@ -153,12 +154,12 @@ struct SoftSync {
             this->owed += CHUNK_FRAMES * 1e-6 *
                           SyncTask::correction_ppm_for(
                               std::llround(this->due_us) - this->clock.playtime_us(),
-                              this->clock.drift_ppm());
+                              this->clock.drift_ppm() + this->server_drift_ppm);
             const int frames = static_cast<int>(this->owed);
             this->owed -= frames;
             this->corrections += std::abs(frames);
             sink.write(CHUNK_FRAMES + frames, this->clock);
-            this->due_us += CHUNK_FRAMES * FRAME_US;
+            this->due_us += CHUNK_FRAMES * FRAME_US * (1.0 - this->server_drift_ppm * 1e-6);
         }
     }
     // Fills the output's queue and starts the timeline where it ends.
@@ -170,6 +171,7 @@ struct SoftSync {
     }
 
     SinkClock clock;
+    double server_drift_ppm{0.0};  // As the time filter has it
     double due_us{0.0};
     double owed{0.0};
     double worst_error_us{0.0};
@@ -179,25 +181,48 @@ struct SoftSync {
 
 }  // namespace
 
-// roles/player/v1.md "Sync accuracy" (1 ms): whatever the output's jitter and drift, playback stays
-// on time with about as many corrections as the drift needs, one frame every 1e6 / (drift * rate)
-// seconds. An error that stands would show the drift not made up for, or not carried to the end of
-// a long queue.
+// roles/player/v1.md "Correction quality" (0.5%): the rate makes up the drift and half of what an
+// error is beyond a frame each second, up to a cap.
+TEST(SinkClock, TheRateMakesUpTheDriftAndClosesAnErrorPastAFrame) {
+    struct Row {
+        int64_t error_us;
+        double drift_ppm;
+        double expected_ppm;
+    };
+    const Row rows[] = {
+        {0, 0.0, 0.0},      {25, 0.0, 0.0},         {-25, 0.0, 0.0},
+        {225, 0.0, 100.0},  {-225, 0.0, -100.0},    {0, 33.0, -33.0},
+        {225, 33.0, 67.0},  {20'000, 0.0, 4500.0},  {-20'000, 0.0, -4500.0},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(testing::Message() << row.error_us << " us, " << row.drift_ppm << " ppm");
+        EXPECT_DOUBLE_EQ(SyncTask::correction_ppm_for(row.error_us, row.drift_ppm),
+                         row.expected_ppm);
+    }
+}
+
+// roles/player/v1.md "Sync accuracy" (1 ms): whatever the output's jitter and whichever clock
+// drifts, playback stays on time with about as many corrections as the drift needs, one frame every
+// 1e6 / (drift * rate) seconds. An error that stands would show the drift not made up for, or not
+// carried to the end of a long queue.
 TEST(SinkClock, SoftSyncMakesUpTheDriftAndLittleElse) {
     for (const Jitter jitter : {Jitter::I2S, Jitter::TICKS, Jitter::NOISE}) {
-        for (const double drift_ppm : {0.0, 33.0, -300.0, 1000.0}) {
-            SCOPED_TRACE(testing::Message()
-                         << "jitter " << static_cast<int>(jitter) << ", " << drift_ppm << " ppm");
+        for (const auto [drift_ppm, server_ppm] :
+             {std::pair{0.0, 0.0}, {33.0, 0.0}, {-300.0, 0.0}, {1000.0, 0.0}, {0.0, 33.0},
+              {0.0, -1000.0}, {300.0, -300.0}}) {
+            SCOPED_TRACE(testing::Message() << "jitter " << static_cast<int>(jitter) << ", sink "
+                                            << drift_ppm << ", server " << server_ppm << " ppm");
             constexpr double QUEUE_US = 1'000'000.0;
             constexpr double SECONDS = 60.0;
             SimulatedSink sink(jitter, drift_ppm, QUEUE_US);
             SoftSync sync;
+            sync.server_drift_ppm = server_ppm;
             sync.start(sink, QUEUE_US);
             sync.run(sink, 30.0);  // Settles
             sync.run(sink, SECONDS);
 
-            const double needed = std::abs(drift_ppm) * 1e-6 * RATE * SECONDS;
-            EXPECT_LE(sync.corrections, needed + 0.6 * SECONDS);
+            const double needed = std::abs(drift_ppm + server_ppm) * 1e-6 * RATE * SECONDS;
+            EXPECT_LE(sync.corrections, needed + 1.5 * SECONDS);
             EXPECT_LE(sync.worst_error_us, 300.0);
             EXPECT_NEAR(sync.clock.drift_ppm(), drift_ppm, 10.0);
         }

@@ -1941,7 +1941,7 @@ TEST(PlayerChunkPieces, AChunkOfAnyLengthPlaysWholeAndInOrder) {
 
 // roles/player/v1.md "Sample deletion and insertion" judges the error once per decoded chunk, and
 // "Large errors and startup" snaps in one shot: however many pieces a chunk decodes in, it gains or
-// loses frames at one rate, half the error beyond 100 us each second, or loses only its late part,
+// loses frames at one rate, half the error beyond 25 us each second, or loses only its late part,
 // or waits behind one silence.
 TEST(PlayerChunkPieces, AChunkIsCorrectedAtOneRateHoweverManyPiecesItHas) {
     constexpr size_t CHUNK_FRAMES = 5 * PIECE_FRAMES;  // 100 ms
@@ -1954,7 +1954,7 @@ TEST(PlayerChunkPieces, AChunkIsCorrectedAtOneRateHoweverManyPiecesItHas) {
     };
     const Row rows[] = {
         {"Control: on time", 0, 0, 0, 0},
-        {"due later", 4'100, 0, 0, 9},  // 2000 ppm of 4800 frames
+        {"due later", 4'100, 0, 0, 9},  // 2037 ppm of 4800 frames
         {"due earlier", -4'100, 0, 0, -9},
         {"early by more than a piece", 50'000, 2400, 0, 0},
         {"late by half a piece", -10'000, 0, 480, 0},
@@ -1988,6 +1988,38 @@ TEST(PlayerChunkPieces, AChunkIsCorrectedAtOneRateHoweverManyPiecesItHas) {
                                    stream.pcm.begin() + static_cast<std::ptrdiff_t>(skipped),
                                    stream.pcm.end()));
         }
+    }
+}
+
+// roles/player/v1.md "Sync accuracy": a sink that falls behind the server, because its own clock
+// runs slow or the server's fast, catches up by dropping frames before any error builds up, and the
+// other way around. Both clocks' drifts are set directly (ConnectionManager's published_ under
+// published_mutex_, and SinkClock's drift_ppm_).
+TEST(PlayerChunkPieces, EitherClocksDriftIsMadeUpWithNoErrorToCorrect) {
+    struct Row {
+        int server_ppm;
+        int sink_ppm;
+        int added_frames;  // Of 4800
+    };
+    const Row rows[] = {{0, 0, 0},      {2100, 0, -10},     {-2100, 0, 10},
+                        {0, 2100, -10}, {2100, 2100, -20}, {2100, -2100, 0}};
+    constexpr size_t CHUNK_FRAMES = 5 * PIECE_FRAMES;
+    const EncodedStream stream = pcm_chunk(CHUNK_FRAMES);
+    for (const Row& row : rows) {
+        SCOPED_TRACE(testing::Message() << "server " << row.server_ppm << ", sink " << row.sink_ppm);
+        PieceFixture f(stream);
+        ASSERT_NO_FATAL_FAILURE(f.load(stream.chunk));
+        {
+            ConnectionManager& manager = *f.impl->client->connection_manager_;
+            std::lock_guard<std::mutex> lock(manager.published_mutex_);
+            manager.published_.primary_slot = 0;
+            manager.published_.clocks[0] =
+                TimeTransform{.drift = row.server_ppm * 1e-6, .synced = true};
+        }
+        f.context.sink_clock.drift_ppm_ = row.sink_ppm;
+        ASSERT_NO_FATAL_FAILURE(f.play());
+        EXPECT_EQ(static_cast<int>(f.sink.written.size() / PIECE_FRAME_BYTES),
+                  static_cast<int>(CHUNK_FRAMES) + row.added_frames);
     }
 }
 

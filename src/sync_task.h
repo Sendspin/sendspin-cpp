@@ -353,7 +353,8 @@ protected:
     /// @brief The rate soft sync corrects at: the drift's opposite, plus what closes `error_us`
     /// beyond SOFT_SYNC_THRESHOLD_US in a few CORRECTION_TIME_S
     /// @param error_us When a chunk is due, less when it would play.
-    /// @param drift_ppm SinkClock::drift_ppm().
+    /// @param drift_ppm How fast the sink falls behind the server: SinkClock::drift_ppm() plus
+    ///        SendspinClient::server_drift_ppm().
     /// @return Frames to insert per million, negative to drop, within MAX_CORRECTION_PPM.
     static double correction_ppm_for(int64_t error_us, double drift_ppm);
 
