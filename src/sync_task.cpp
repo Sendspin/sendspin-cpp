@@ -136,11 +136,10 @@ static SS_NOINLINE void fade_frames(uint8_t* start, size_t channels, const FadeR
         const auto faded = static_cast<size_t>(position >> FADE_POSITION_BITS);
         const uint8_t* first = out - (insert ? faded : count - faded) * frame_bytes;
         const int32_t weight = fade_weight(static_cast<uint32_t>(position));
-        if (weight == 0) {
-            std::memmove(out, first, frame_bytes);
-            continue;
+        const uint8_t* next = first;
+        if (weight != 0) {  // At 0 the next frame may be outside the audio
+            next = insert ? first - frame_bytes : first + frame_bytes;
         }
-        const uint8_t* next = insert ? first - frame_bytes : first + frame_bytes;
         const int32_t weight_q31 = weight << (31 - FADE_WEIGHT_BITS);
         for (size_t offset = 0; offset < frame_bytes; offset += SAMPLE_BYTES) {
             pack_q31_as_audio_sample(
