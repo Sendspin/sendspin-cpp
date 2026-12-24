@@ -263,7 +263,7 @@ public:
     ///
     /// Socket-budget invariant: gracefully rejecting a surplus inbound peer requires the transport
     /// to accept MAX_ADMITTED + NURSERY_CAPACITY + 1 sockets (the admitted connections, the
-    /// nursery, and the surplus peer, which must be connected to receive its goodbye). The default
+    /// nursery, and the surplus peer, which must be accepted to be closed). The default
     /// server_max_connections satisfies this; start() warns when a configured value does not.
     static constexpr size_t NURSERY_CAPACITY = 2;
 
@@ -345,8 +345,8 @@ public:
     /// @brief Closes admission (ProtocolTask::close_accepts()) and wakes the protocol task.
     /// Main loop, from stop(), ~SendspinClient and a failed start(), before ProtocolTask::stop():
     /// the protocol task's next tick, or its final one, then runs the shutdown pass (shutdown())
-    /// and refuses every accept already queued with a goodbye, and a delivery from here on is
-    /// refused at its push, so its transport closes it without one.
+    /// and refuses every accept already queued, and a delivery from here on is refused at its
+    /// push, so its transport closes it.
     void close_admission();
 
     /// @brief The main-loop half of the shutdown, once the protocol task is joined: closes the
@@ -418,7 +418,7 @@ public:
     /// Called by the platform ws_server on its delivery thread (ESP: httpd task, host: IXWebSocket
     /// thread). Wires the connection to the inbound ring and the protocol task ahead of its first
     /// frame, then queues an ACCEPT_CONNECTION command; the task admits it into the nursery or
-    /// refuses it with a goodbye (accept()).
+    /// refuses it (accept()).
     /// @return false when the connection's inbound gate has no event group
     ///         (InboundGate::is_created()), or the command queue refused the accept: every accept
     ///         slot is taken, or admission is closed (close_admission()). The connection
@@ -435,9 +435,9 @@ public:
     ///
     /// Never admits it to an admitted slot directly (the connection has not proven itself yet).
     /// If the inbound slots are full (outbound entries do not count), or admission is closed, the
-    /// newcomer is refused with a goodbye, which reaches the peer because its session is already
-    /// upgraded. Sends client/init immediately: the connection is already WS-upgraded, so there is
-    /// no earlier signal to wait for; the hello is sent once server/hello arrives.
+    /// newcomer is closed without a goodbye. Sends client/init immediately: the connection is
+    /// already WS-upgraded, so there is no earlier signal to wait for; the hello is sent once
+    /// server/hello arrives.
     void accept(std::shared_ptr<SendspinConnection> conn);
 
     /// @brief Initiates an outbound connection to a Sendspin server (SendspinClient::connect_to()).
@@ -693,16 +693,11 @@ private:
     /// connection it returns.
     std::shared_ptr<SendspinConnection> vacate_admitted(AdmittedEntry& entry);
 
-    /// @brief Releases a nursery entry: erases it, then goodbyes and drops the connection.
-    /// @param reason The goodbye reason to send before closing, or nullopt when the transport is
-    ///        already gone so no goodbye should be attempted.
+    /// @brief Releases a nursery entry: erases it, then drops the connection.
+    /// @param reason The goodbye reason to send before closing, or nullopt to close without one.
     /// @return Iterator to the entry after the erased one.
     NurseryEntry* release_nursery_entry(NurseryEntry* it,
                                         std::optional<SendspinGoodbyeReason> reason);
-
-    /// @brief Refuses an accept queued before admission closed and taken after: goodbye with
-    /// reason shutdown and a close, and the connection released.
-    void refuse_accept(std::shared_ptr<SendspinConnection> conn);
 
     /// @brief Goodbyes and closes `conn` with reason shutdown, and keeps it for finish_stop(). Its
     /// gate must be detached.

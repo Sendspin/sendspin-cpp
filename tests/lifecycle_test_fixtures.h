@@ -619,6 +619,11 @@ public:
         return this->hello_unpaired_access_;
     }
 
+    /// True once the WebSocket upgrade completed. closed() is also true for one that never did.
+    bool opened() const {
+        return this->opened_.load();
+    }
+
     bool closed() const {
         return this->closed_.load();
     }
@@ -794,6 +799,10 @@ private:
             this->closed_.store(true);
             return;
         }
+        if (msg->type == ix::WebSocketMessageType::Open) {
+            this->opened_.store(true);
+            return;
+        }
         if (msg->type != ix::WebSocketMessageType::Message) {
             return;
         }
@@ -820,10 +829,8 @@ private:
         const char* type = doc["type"] | "";
 
         if (std::strcmp(type, "client/goodbye") == 0) {
-            // A goodbye in CLEARTEXT, before any Noise transport exists: the client rejected the
-            // connection at accept (a full nursery), so it never installed a handshake driver and
-            // send_json() fell back to a plain text frame. The encrypted counterpart of this
-            // branch lives in handle_binary().
+            // A goodbye in CLEARTEXT, which messaging.md "Communication" forbids: recorded like the
+            // encrypted one in handle_binary(), so a test that expects none sees it.
             std::lock_guard<std::mutex> glock(this->goodbye_mutex_);
             this->goodbye_reason_ = doc["payload"]["reason"] | "";
             return;
@@ -1079,6 +1086,7 @@ private:
     mutable std::mutex pair_methods_mutex_;
     std::vector<std::string> hello_pair_methods_;
     std::optional<bool> hello_unpaired_access_;
+    std::atomic<bool> opened_{false};
     std::atomic<bool> closed_{false};
 
     mutable std::mutex messages_mutex_;

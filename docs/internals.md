@@ -105,12 +105,12 @@ Every role state slot is a `GenerationSlot<T>`, except the metadata and color ro
    unpaired-access change, the pairing-window gesture, leave, disconnect, then connect_to, all
    dropped once admission is closed (a connect_to and a disconnect resolve by call order: one
    posted after a disconnect is kept and applied after it, one before it is dropped); then the
-   commands, in queue order (handle_command()): accepts into the nursery, or refused with a
-   shutdown goodbye once admission is closed; controller commands, dropped once admission is
-   closed or when a teardown has moved the controller's generation past the stamp the command
-   was validated under. Requests go before the commands queued in the same window, so a send
-   queued before a disconnect finds its connection dropped, while an accept queued before it
-   still enters the nursery: a disconnect addresses the connections it finds, not a newcomer
+   commands, in queue order (handle_command()): accepts into the nursery, or refused once
+   admission is closed; controller commands, dropped once admission is closed or when a teardown
+   has moved the controller's generation past the stamp the command was validated under. Requests
+   go before the commands queued in the same window, so a send queued before a disconnect finds
+   its connection dropped, while an accept queued before it still enters the nursery: a
+   disconnect addresses the connections it finds, not a newcomer
 2. Once admission is closed: the shutdown pass (ConnectionManager::shutdown()), after the
    source's client-stream/end
 3. The newest client/state snapshot, sent to every admitted connection whose clock has a
@@ -473,9 +473,10 @@ Each getter reads the slot once, so a caller that checks `is_time_synced()` and 
    (ProtocolTask::close_accepts()): a delivery from here on is refused at its push, on the
    delivering thread, and its transport closes it without a goodbye
 3. ProtocolTask::stop(): the final tick acts on the commands queued and the requests posted so
-   far (an accept already queued is refused with a shutdown goodbye) and runs the shutdown pass
-   (end an open source stream, snapshot the pairing-UI flags, detach every connection, goodbye
-   and close each with reason shutdown, park an outbound attempt still connecting), then the join
+   far (an accept already queued is refused) and runs the shutdown pass (end an open source
+   stream, snapshot the pairing-UI flags, detach every connection, send those past their Noise
+   handshake a shutdown goodbye, close each, park an outbound attempt still connecting), then the
+   join
 4. ConnectionManager::finish_stop(): close every released outbound connection still parked for
    reaping, stop the ws_server (joining its transport threads), release the connections the
    shutdown pass kept and the parked ones whose transport has closed (an attempt still
@@ -494,7 +495,7 @@ Each getter reads the slot once, so a caller that checks `is_time_synced()` and 
 
 The library's last reference to a connection is therefore dropped on the protocol task, or on the main loop in step 4 once the task is joined (for an outbound attempt `stop()` left parked: by a later `loop()`, the next run's protocol task or the client destructor), never on a role thread. An ESP inbound connection, owned by its httpd session, is destroyed by its transport when the session is freed, and a host connection the client refused at delivery by its transport's open handler once the delivery has returned (see [Server Connection Ownership (ESP)](#server-connection-ownership-esp)). The client destructor performs steps 1 to 5 (the transport teardown, the role threads' join and the inbound ring's release), storing a name a server set since the last drain once the protocol task is joined, then drops the high-performance requests no drain applied (they were never granted, so the listener never heard them) and releases the holds the main loop applied, its only listener call; it dispatches no teardown or clear callback, and performs the provider writes still owed once the connection manager is gone. A role thread's callback can run until step 5 joins it, so listeners must outlive the client.
 
-On the ESP server, each shutdown-pass `disconnect()` posts two messages to httpd's control socket (the queued goodbye and the close), so a stop with many peers posts a burst there that lwIP's UDP receive mailbox must hold; a stop with `server_max_connections` peers is on the on-device checklist.
+On the ESP server, each shutdown-pass `disconnect()` posts up to two messages to httpd's control socket (the queued goodbye, if one is sent, and the close), so a stop with many peers posts a burst there that lwIP's UDP receive mailbox must hold; a stop with `server_max_connections` peers is on the on-device checklist.
 
 ### Server Connection Ownership (ESP)
 

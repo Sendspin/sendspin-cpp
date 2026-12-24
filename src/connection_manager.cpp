@@ -230,16 +230,15 @@ void ConnectionManager::start() {
         this->ws_server_->set_ctrl_port(this->client_->config_.httpd_ctrl_port);
 
         // Graceful rejection needs transport headroom: the manager can hold MAX_ADMITTED admitted
-        // connections plus NURSERY_CAPACITY unproven ones, and rejecting a surplus peer with a
-        // client/goodbye requires the transport to accept that peer's socket on top. Below this
-        // bound the nursery-full goodbye path is unreachable; surplus peers are refused at accept
-        // instead (and on ESP they wait unanswered in the TCP backlog, since httpd stops
-        // accepting).
+        // connections plus NURSERY_CAPACITY unproven ones, and closing a surplus peer requires the
+        // transport to accept that peer's socket on top. Below this bound the nursery-full
+        // rejection is unreachable; surplus peers are refused at accept instead (and on ESP they
+        // wait unanswered in the TCP backlog, since httpd stops accepting).
         constexpr size_t GRACEFUL_SOCKETS = MAX_ADMITTED + NURSERY_CAPACITY + 1;
         if (this->client_->config_.server_max_connections < GRACEFUL_SOCKETS) {
             SS_LOGW(TAG,
                     "server_max_connections (%u) is below %u (%u admitted + %u nursery + 1 spare); "
-                    "surplus peers will be refused at accept instead of receiving a goodbye",
+                    "surplus peers will be refused at accept or left waiting",
                     static_cast<unsigned>(this->client_->config_.server_max_connections),
                     static_cast<unsigned>(GRACEFUL_SOCKETS), static_cast<unsigned>(MAX_ADMITTED),
                     static_cast<unsigned>(NURSERY_CAPACITY));
@@ -365,7 +364,11 @@ bool ConnectionManager::on_new_connection(const std::shared_ptr<SendspinServerCo
 
 void ConnectionManager::accept(std::shared_ptr<SendspinConnection> conn) {
     if (!this->is_accepting()) {
-        this->refuse_accept(std::move(conn));
+        // Queued before admission closed and taken after (a stop() under way). It is inbound, so
+        // its destructor joins nothing and it is released here, leaving closing_ to the shutdown
+        // pass.
+        SS_LOGD(TAG, "Not accepting connections, rejecting new connection");
+        this->release_connection(std::move(conn), std::nullopt);
         return;
     }
 
@@ -377,8 +380,7 @@ void ConnectionManager::accept(std::shared_ptr<SendspinConnection> conn) {
     // it enters the bounded nursery and is admitted only once it establishes. Only inbound
     // entries count against the capacity (see NURSERY_CAPACITY). If the inbound slots are full,
     // reject the newcomer: every occupant speaks WebSocket, so there is no safe eviction
-    // candidate. The goodbye reaches the peer because its session is already upgraded, provided
-    // the transport had a socket to accept it on (the socket budget in NURSERY_CAPACITY).
+    // candidate.
     size_t inbound_count = 0;
     for (const auto& entry : this->nursery_) {
         if (!entry.conn->is_outbound()) {
@@ -387,9 +389,9 @@ void ConnectionManager::accept(std::shared_ptr<SendspinConnection> conn) {
     }
     if (inbound_count >= NURSERY_CAPACITY) {
         SS_LOGW(TAG, "Nursery full of live connections, rejecting new connection");
-        // connection.md "Multiple servers (server-initiated)": past the cap on provisional
-        // connections a newcomer is rejected as if it were lower priority.
-        this->release_connection(std::move(conn), SendspinGoodbyeReason::CONCURRENT_ATTEMPT);
+        // connection.md "Multiple servers (server-initiated)" lets the client cap its provisional
+        // connections. No goodbye: the Noise handshake has not begun (send_goodbye_reason()).
+        this->release_connection(std::move(conn), std::nullopt);
         return;
     }
 
@@ -397,14 +399,6 @@ void ConnectionManager::accept(std::shared_ptr<SendspinConnection> conn) {
     this->nursery_.push_back(NurseryEntry{.conn = std::move(conn)});
     // The connection arrives WS-upgraded, so client/init goes out at once.
     this->start_noise_handshake(this->nursery_[this->nursery_.size() - 1]);
-}
-
-void ConnectionManager::refuse_accept(std::shared_ptr<SendspinConnection> conn) {
-    // Queued before admission closed and taken after (a stop() under way): the slots are being
-    // emptied, so the newcomer gets a goodbye and a close instead of one. It is inbound, so its
-    // destructor joins nothing and it is released here, leaving closing_ to the shutdown pass.
-    SS_LOGD(TAG, "Not accepting connections, rejecting new connection");
-    this->release_connection(std::move(conn), SendspinGoodbyeReason::SHUTDOWN);
 }
 
 void ConnectionManager::goodbye_for_shutdown(std::shared_ptr<SendspinConnection> conn) {
@@ -1269,7 +1263,9 @@ uint32_t ConnectionManager::scan_nursery(int64_t now_us) {
             SS_LOGW(TAG, "Nursery connection stalled at %s (>%d s), dropping",
                     to_cstr(setup_stage(*it->conn)),
                     static_cast<int>(NURSERY_ESTABLISH_TIMEOUT_US / US_PER_SECOND));
-            it = this->release_nursery_entry(it, SendspinGoodbyeReason::ANOTHER_SERVER);
+            // No goodbye: another_server would tell a server that was only slow not to reconnect,
+            // while one closed without a goodbye should (messaging.md "client/goodbye").
+            it = this->release_nursery_entry(it, std::nullopt);
             continue;
         }
         next = std::min(next, ms_until(deadline_us, now_us));
@@ -1708,8 +1704,7 @@ NurseryEntry* ConnectionManager::promote_or_arbitrate_nursery_entry(NurseryEntry
             }
             SS_LOGI(TAG, "Admission arbitration: reject incoming (keep admitted)");
             // Pairing connections receive pair/abort first (the reference dismissal for a
-            // displaced pairing attempt); the goodbye after it is a benign over-send, since the
-            // transport layer has no close-without-goodbye path to use instead.
+            // displaced pairing attempt); the goodbye after it is a benign over-send.
             if (conn->has_activity(SendspinActivity::PAIRING)) {
                 JsonDocument json = make_json_document(this->json_arena());
                 build_pair_abort_message(PairAbortReason::CONCURRENT_ATTEMPT, json);

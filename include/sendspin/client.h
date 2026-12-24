@@ -363,8 +363,8 @@ public:
 
     /// @brief Stops the client and returns only once it is fully stopped
     ///
-    /// Sends a client/goodbye (reason shutdown) to every peer and closes each connection behind
-    /// it, joins the protocol task, then closes the server and every connection still open,
+    /// Sends a client/goodbye (reason shutdown) to every peer past its Noise handshake, closes
+    /// every connection, joins the protocol task, then closes the server and any connection left,
     /// joins the role threads, resets every role, and delivers the roles' clear callbacks
     /// (on_stream_end(), on_image_clear(), on_metadata_clear(), ...) before returning. A pairing
     /// prompt still showing is dismissed the same way (on_clear_pairing_code() /
