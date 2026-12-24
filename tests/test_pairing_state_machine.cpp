@@ -330,6 +330,9 @@ bool any_frame_of_type(const std::vector<std::string>& sent_text, const std::str
     return false;
 }
 
+/// The server's ack of client/pair-finalize.
+const std::string PAIR_FINALIZE_JSON = R"({"type":"server/pair-finalize","payload":{}})";
+
 /// Return the payload.reason field of the last pair/abort frame, or "" if none was sent.
 std::string last_pair_abort_reason(const std::vector<std::string>& sent_text) {
     for (auto it = sent_text.rbegin(); it != sent_text.rend(); ++it) {
@@ -724,25 +727,17 @@ protected:
         this->client_->connection_manager_->pairing_window_open_until_us_ = deadline_us;
     }
 
-    /// Deliver the server's server/pair-finalize ack for `conn`, the way
-    /// SendspinClient::process_json_message()'s SERVER_PAIR_FINALIZE handler does on the protocol
-    /// task: commit the pending record and queue the pairing-succeeded note. Routed through
-    /// record_store_ rather than a fake transport, since this harness never installs a real
-    /// Noise session to decrypt a frame through.
-    void deliver_pair_finalize_ack(FakeConnection* conn) {
-        ASSERT_NO_FATAL_FAILURE(this->apply_pair_finalize_ack(conn));
-        this->pump();
+    /// Hand `conn` a server message as process_inbound() does on the protocol task, arena reset
+    /// first: SendspinClient::process_json_message() and json_arena_ are private.
+    void receive(FakeConnection* conn, const std::string& body) {
+        this->client_->json_arena_->reset();
+        this->client_->process_json_message(*conn, body.data(), body.size(), platform_time_us());
     }
 
-    /// deliver_pair_finalize_ack() without the drain that follows it.
-    void apply_pair_finalize_ack(FakeConnection* conn) {
-        auto record = conn->take_pending_pairing_record();
-        ASSERT_TRUE(record.has_value()) << "no record was staged for the ack to commit";
-        ASSERT_TRUE(this->client_->record_store_->store_record_superseding(
-            record.value(),
-            this->client_->connection_manager_->open_connection_psk_ids()));
-        this->client_->connection_manager_->on_pairing_succeeded(conn);
-        conn->note_pairing_finalize_ack();
+    /// The server's server/pair-finalize ack, then the drain that delivers on_paired.
+    void deliver_pair_finalize_ack(FakeConnection* conn) {
+        this->receive(conn, PAIR_FINALIZE_JSON);
+        this->pump();
     }
 
     /// Read the connection the open window is bound to (nullptr until it admits its first
@@ -1704,9 +1699,7 @@ TEST_F(PairingStateMachineTest, DynamicCodeMalformedFrameDuringSessionClosesSile
 // A malformed message of any type (messaging.md "Binary message type structure"), like a value
 // outside its limit (messaging.md "Out-of-range values"), closes the connection silently; one that
 // ends a pairing attempt reports it as UNKNOWN. Controls: with no attempt, or after the server
-// acked pair-finalize (the attempt already ended at on_paired), the close reports none. Reaches
-// SendspinClient::process_json_message() and json_arena_ (private) to hand the client a malformed
-// body as process_inbound() does, arena reset first.
+// acked pair-finalize (the attempt already ended at on_paired), the close reports none.
 TEST_F(PairingStateMachineTest, AMalformedMessageEndsThePairingAttemptItCloses) {
     struct Row {
         const char* name;
@@ -1749,15 +1742,12 @@ TEST_F(PairingStateMachineTest, AMalformedMessageEndsThePairingAttemptItCloses) 
             std::array<uint8_t, CPACE_TAG_SIZE> server_kc{};
             ASSERT_NO_FATAL_FAILURE(this->drive_pair_auth(conn, server, server_kc));
             this->send_pair_confirm(server_kc);
-            ASSERT_NO_FATAL_FAILURE(this->deliver_pair_finalize_ack(conn));
-            ASSERT_TRUE(conn->is_pairing_in_progress());
+            this->deliver_pair_finalize_ack(conn);
         }
         const size_t frames_before = conn->sent_text_.size();
         const int failed_before = this->listener_.count(PairingEventKind::FAILED);
 
-        this->client_->json_arena_->reset();
-        this->client_->process_json_message(*conn, row.body.data(), row.body.size(),
-                                            platform_time_us());
+        this->receive(conn, row.body);
         this->pump();
 
         EXPECT_EQ(conn->sent_text_.size(), frames_before) << "the close sends nothing";
@@ -2049,32 +2039,43 @@ TEST_F(PairingStateMachineTest, FifthFailedAttemptExhaustsTheWindowWithoutClosin
 }
 
 TEST_F(PairingStateMachineTest, CompletedPairingClosesTheWindow) {
+    struct Row {
+        const char* name;
+        SendspinPairMethod method;
+        bool closes;
+    };
+    const Row rows[] = {
+        {"the attempt the gesture admitted", SendspinPairMethod::STATIC_PAIRING_CODE, true},
+        {"Control: a pairing_psk attempt, which needs no gesture", SendspinPairMethod::PAIRING_PSK,
+         false},
+    };
     const std::string code = "13572468";
-    this->configure_static_pairing_code(code);
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        this->configure_static_pairing_code(code);
+        this->client_->confirm_pairing_window();
+        this->pump();
+        FakeConnection* conn = this->inject_current_connection("server-window-done", row.method);
+        this->enter_pairing(conn);
+        this->pump();
+        if (row.method == SendspinPairMethod::STATIC_PAIRING_CODE) {
+            ServerStandIn server;
+            ASSERT_TRUE(server.start(pairing_code_digits_prs(code),
+                                     conn->pairing_session().handshake_hash));
+            std::array<uint8_t, CPACE_TAG_SIZE> server_kc{};
+            ASSERT_NO_FATAL_FAILURE(this->drive_pair_auth(conn, server, server_kc));
+            this->send_pair_confirm(server_kc);
+        }
+        ASSERT_EQ(last_frame_type(conn->sent_text_), "client/pair-finalize");
+        EXPECT_GT(this->window_deadline(), 0)
+            << "the attempt is not a pairing until the server acks it: a server/activate arriving "
+               "here instead would persist nothing";
 
-    FakeConnection* conn =
-        this->inject_current_connection("server-window-done", SendspinPairMethod::STATIC_PAIRING_CODE);
-    this->enter_pairing(conn);
-    this->pump();
-    this->client_->confirm_pairing_window();
-    this->pump();
-    ASSERT_EQ(last_frame_type(conn->sent_text_), "client/pair-init");
-    ASSERT_GT(this->window_deadline(), 0);
-
-    ServerStandIn server;
-    ASSERT_TRUE(server.start(pairing_code_digits_prs(code), conn->pairing_session().handshake_hash));
-    std::array<uint8_t, CPACE_TAG_SIZE> server_kc{};
-    ASSERT_NO_FATAL_FAILURE(this->drive_pair_auth(conn, server, server_kc));
-    this->send_pair_confirm(server_kc);
-
-    ASSERT_EQ(last_frame_type(conn->sent_text_), "client/pair-finalize");
-    EXPECT_GT(this->window_deadline(), 0)
-        << "the attempt is not a pairing until the server acks it: a server/activate arriving "
-           "here instead would persist nothing";
-
-    ASSERT_NO_FATAL_FAILURE(this->deliver_pair_finalize_ack(conn));
-    EXPECT_EQ(this->window_deadline(), 0)
-        << "the gesture was consent to pair, and the completed pairing spent it";
+        this->listener_.events_.clear();
+        this->deliver_pair_finalize_ack(conn);
+        ASSERT_TRUE(this->listener_.fired(PairingEventKind::SUCCEEDED));
+        EXPECT_EQ(this->window_deadline() == 0, row.closes);
+    }
 }
 
 TEST_F(PairingStateMachineTest, DroppingItsConnectionFreesTheWindowForAnother) {
@@ -2241,7 +2242,7 @@ TEST_F(PairingStateMachineTest, AGestureDuringAnAttemptBindsItsWindowToIt) {
     std::array<uint8_t, CPACE_TAG_SIZE> server_kc{};
     ASSERT_NO_FATAL_FAILURE(this->drive_pair_auth(conn, server, server_kc));
     this->send_pair_confirm(server_kc);
-    ASSERT_NO_FATAL_FAILURE(this->deliver_pair_finalize_ack(conn));
+    this->deliver_pair_finalize_ack(conn);
 
     EXPECT_EQ(this->window_deadline(), 0);
     EXPECT_FALSE(this->client_->is_output_held());
@@ -3062,6 +3063,99 @@ TEST_F(PairingStateMachineTest, StalePairAbortAfterLocalAbortHasNoEffect) {
     EXPECT_EQ(conn->disconnect_count_, disconnects_before);
 }
 
+// pairing.md "Entering and leaving pairing" runs an attempt until success or pair/abort, and
+// "Sequence violations" makes a pairing message out of sequence a protocol error: a
+// server/pair-finalize completes the attempt that sent client/pair-finalize, closes the connection
+// of one that has not (reported as UNKNOWN), and means nothing once the attempt is over. A
+// pair/abort means nothing then either; during one it reports its reason, UNKNOWN for a reason the
+// client does not know, and one with no reason is a protocol error too, as any malformed pairing
+// message is. A message that means nothing leaves the connection as it was.
+TEST_F(PairingStateMachineTest, AFinalizeOrAbortActsOnlyOnTheAttemptItEnds) {
+    using Events = std::vector<PairingEventKind>;
+    enum class After : uint8_t { OPERATIONAL, AWAITS_REKEY, CLOSED };
+    struct Row {
+        const char* name;
+        SendspinPairMethod method;
+        std::function<void(FakeConnection*)> before;
+        std::string body;
+        Events events;  // after `before`
+        std::optional<SendspinPairAbortReason> reason;
+        After after;
+    };
+    const auto abort_json = [](const std::string& payload) {
+        return R"({"type":"pair/abort","payload":)" + payload + "}";
+    };
+    const std::string cancelled = abort_json(R"({"reason":"user_cancelled"})");
+    const std::string unknown = abort_json(R"({"reason":"server_restarting"})");
+    const std::string no_reason = abort_json("{}");
+    const auto enter = [this](FakeConnection* conn) { this->enter_pairing(conn); };
+    const auto time_out = [this](FakeConnection* conn) {
+        this->enter_pairing(conn);
+        conn->pairing_session().attempt_deadline_us = platform_time_us() - 1;
+        this->pump();
+        ASSERT_EQ(last_pair_abort_reason(conn->sent_text_), "attempt_timeout");
+    };
+    const auto finish = [this](FakeConnection* conn) {
+        this->enter_pairing(conn);
+        this->deliver_pair_finalize_ack(conn);
+        ASSERT_TRUE(this->listener_.fired(PairingEventKind::SUCCEEDED));
+    };
+    const auto nothing = [](FakeConnection*) {};
+    constexpr auto PSK = SendspinPairMethod::PAIRING_PSK;
+    constexpr auto CODE = SendspinPairMethod::DYNAMIC_PAIRING_CODE;
+    using Kind = PairingEventKind;
+    const Row rows[] = {
+        {"Control: a finalize the attempt awaits", PSK, enter, PAIR_FINALIZE_JSON,
+         {Kind::SUCCEEDED}, std::nullopt, After::AWAITS_REKEY},
+        {"a finalize with no attempt", PSK, nothing, PAIR_FINALIZE_JSON, {}, std::nullopt,
+         After::OPERATIONAL},
+        {"a finalize crossing the client's abort", PSK, time_out, PAIR_FINALIZE_JSON, {},
+         std::nullopt, After::OPERATIONAL},
+        {"a finalize while waiting for the gesture", CODE, enter, PAIR_FINALIZE_JSON,
+         {Kind::FAILED, Kind::CLOSE_WINDOW}, SendspinPairAbortReason::UNKNOWN, After::CLOSED},
+        {"a second finalize", PSK, finish, PAIR_FINALIZE_JSON, {}, std::nullopt,
+         After::AWAITS_REKEY},
+        {"Control: an abort during the attempt", PSK, enter, cancelled, {Kind::FAILED},
+         SendspinPairAbortReason::USER_CANCELLED, After::OPERATIONAL},
+        {"an abort after the finalize", PSK, finish, cancelled, {}, std::nullopt,
+         After::AWAITS_REKEY},
+        {"an abort for an unrecognized reason", PSK, enter, unknown, {Kind::FAILED},
+         SendspinPairAbortReason::UNKNOWN, After::OPERATIONAL},
+        {"an abort with no reason", PSK, enter, no_reason, {Kind::FAILED},
+         SendspinPairAbortReason::UNKNOWN, After::CLOSED},
+        {"a malformed code message during a pairing_psk attempt", PSK, enter,
+         R"({"type":"server/pair-auth","payload":{}})", {Kind::FAILED},
+         SendspinPairAbortReason::UNKNOWN, After::CLOSED},
+        {"an abort with no reason and no attempt", PSK, nothing, no_reason, {}, std::nullopt,
+         After::OPERATIONAL},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        this->build_client();
+        FakeConnection* conn = this->inject_current_connection("server-a", row.method);
+        conn->set_client_hello_sent(true);
+        conn->set_server_hello_received(true);
+        ASSERT_NO_FATAL_FAILURE(row.before(conn));
+        this->pump();
+        this->listener_.events_.clear();
+
+        this->receive(conn, row.body);
+        this->pump();
+
+        Events events;
+        for (const auto& event : this->listener_.events_) {
+            events.push_back(event.kind);
+        }
+        EXPECT_EQ(events, row.events);
+        EXPECT_EQ(this->listener_.last_failed_reason(), row.reason);
+        EXPECT_EQ(conn->close_transport_now_count_ > 0, row.after == After::CLOSED);
+        if (row.after != After::CLOSED) {
+            EXPECT_EQ(this->current_connection(), conn);
+            EXPECT_EQ(conn->is_operational(), row.after == After::OPERATIONAL);
+        }
+    }
+}
+
 // ============================================================================
 // Re-proving watchdog (the admitted connection non-operational after a re-handshake or a
 // pair-finalize ack; see REPROVE_TIMEOUT_US in connection_manager.h)
@@ -3079,8 +3173,8 @@ TEST_F(PairingStateMachineTest, ReproveWatchdogDropsConnectionAfterFinalizeAckGo
     FakeConnection* conn =
         this->inject_current_connection("server-reprove-silent", SendspinPairMethod::DYNAMIC_PAIRING_CODE);
 
-    // Simulate: the server acked client/pair-finalize (the SERVER_PAIR_FINALIZE handler in
-    // client.cpp calls this on success) and is expected to rekey via an in-band re-handshake.
+    // Simulate: the server acked client/pair-finalize (ConnectionManager::handle_pair_finalize()
+    // calls this) and is expected to rekey via an in-band re-handshake.
     conn->note_pairing_finalize_ack();
     ASSERT_FALSE(conn->is_operational());
     ASSERT_NE(conn->get_provisional_time_us(), 0);
@@ -3136,47 +3230,6 @@ TEST_F(PairingStateMachineTest, ReproveWatchdogDoesNotDropConnectionAwaitingOper
     EXPECT_FALSE(this->listener_.fired(PairingEventKind::FAILED));
 }
 
-// The finalize-ack window above also has to defuse scan_pairing_attempt_timeout(): the pairing
-// session is
-// only reset by clear_pairing_state(), which runs once the post-rekey server/activate lands, not
-// by note_pairing_finalize_ack() itself. So its step and attempt_deadline_us are
-// still exactly what PAIR_CONFIRM left them while the rekey is in flight, and a slow rekey can
-// let that deadline elapse for an exchange that already succeeded.
-TEST_F(PairingStateMachineTest, PairingAttemptTimeoutScanSuppressedDuringFinalizeAckWindow) {
-    FakeConnection* conn = this->enter_dynamic_code_pairing("server-dyn-finalize-window");
-
-    CodeEmissionResult display;
-    ASSERT_NO_FATAL_FAILURE(this->drive_to_code_emitted(conn, /*nonce_a_seed=*/3, display));
-
-    ServerStandIn server;
-    ASSERT_TRUE(server.start(display.prs, display.handshake_hash));
-
-    std::array<uint8_t, CPACE_TAG_SIZE> server_kc{};
-    ASSERT_NO_FATAL_FAILURE(this->drive_pair_auth(conn, server, server_kc));
-
-    this->send_pair_confirm(server_kc);
-    ASSERT_EQ(last_frame_type(conn->sent_text_), "client/pair-finalize");
-    ASSERT_EQ(conn->pairing_session().step, SendspinConnection::PairingStep::AWAIT_SERVER_PAIR_FINALIZE);
-
-    // Simulate: the server acked client/pair-finalize (the SERVER_PAIR_FINALIZE handler in
-    // client.cpp calls this on success) and is now expected to rekey via an in-band
-    // re-handshake. The pairing session is untouched by this call.
-    conn->note_pairing_finalize_ack();
-    ASSERT_TRUE(conn->is_pairing_finalized());
-    ASSERT_EQ(conn->pairing_session().step, SendspinConnection::PairingStep::AWAIT_SERVER_PAIR_FINALIZE);
-
-    // The rekey takes long enough that the original attempt deadline elapses.
-    conn->pairing_session().attempt_deadline_us = platform_time_us() - 1;
-    this->pump();
-
-    EXPECT_EQ(this->current_connection(), conn)
-        << "a pairing that already finalized must not be dropped by the pairing attempt-timeout scan";
-    EXPECT_FALSE(this->listener_.fired(PairingEventKind::FAILED))
-        << "the attempt-timeout scan must not abort a pairing that already finalized";
-    EXPECT_EQ(conn->pairing_session().step, SendspinConnection::PairingStep::AWAIT_SERVER_PAIR_FINALIZE)
-        << "the pairing session must survive untouched until the post-rekey activate clears it";
-}
-
 // The admitted flag must be cleared when the admitted connection is dropped.
 //
 // SendspinConnection::is_admitted() is what the transport routes on and what the protocol
@@ -3216,7 +3269,6 @@ TEST_F(PairingStateMachineTest, FinalizedPairingIsNotEvictedByRankZeroLastPlayba
     // The server has acked pair-finalize: pairing is complete, but no post-rekey activate has
     // landed, so get_activities() still reports [PAIRING].
     current->note_pairing_finalize_ack();
-    ASSERT_TRUE(current->is_pairing_finalized());
     ASSERT_EQ(current->get_activities(), ActivitySet{SendspinActivity::PAIRING});
 
     // A rank-0 peer (no activities) whose server_id is the last playback server: exactly the
@@ -3367,7 +3419,7 @@ TEST_F(PairingStateMachineTest, ATeardownKeepsTheEndOfWhatTheListenerSawBegin) {
         {"unseen, paired and lost, then an unseen second peer lost", SendspinPairMethod::PAIRING_PSK,
          false,
          [&](FakeConnection* conn) {
-             ASSERT_NO_FATAL_FAILURE(this->apply_pair_finalize_ack(conn));
+             this->receive(conn, PAIR_FINALIZE_JSON);
              lost(conn);
              const auto second = pairing_newcomer("server-b");
              ASSERT_NO_FATAL_FAILURE(this->arbitrate(second));
@@ -3378,7 +3430,7 @@ TEST_F(PairingStateMachineTest, ATeardownKeepsTheEndOfWhatTheListenerSawBegin) {
         {"unseen, held by a gesture, paired, then lost", SendspinPairMethod::PAIRING_PSK, false,
          [&](FakeConnection* conn) {
              this->client_->connection_manager_->open_pairing_window();
-             ASSERT_NO_FATAL_FAILURE(this->apply_pair_finalize_ack(conn));
+             this->receive(conn, PAIR_FINALIZE_JSON);
              lost(conn);
          },
          {{PairingEventKind::HOLD_OUTPUT, ""},
@@ -3392,13 +3444,13 @@ TEST_F(PairingStateMachineTest, ATeardownKeepsTheEndOfWhatTheListenerSawBegin) {
          aborted},
         {"seen, paired, then lost", SendspinPairMethod::PAIRING_PSK, true,
          [&](FakeConnection* conn) {
-             ASSERT_NO_FATAL_FAILURE(this->apply_pair_finalize_ack(conn));
+             this->receive(conn, PAIR_FINALIZE_JSON);
              lost(conn);
          },
          {{PairingEventKind::SUCCEEDED, "server-a"}}},
         {"unseen, paired, then lost", SendspinPairMethod::PAIRING_PSK, false,
          [&](FakeConnection* conn) {
-             ASSERT_NO_FATAL_FAILURE(this->apply_pair_finalize_ack(conn));
+             this->receive(conn, PAIR_FINALIZE_JSON);
              lost(conn);
          },
          {{PairingEventKind::STARTED, "server-a"}, {PairingEventKind::SUCCEEDED, "server-a"}}},

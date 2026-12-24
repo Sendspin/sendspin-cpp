@@ -1164,7 +1164,7 @@ struct StreamClearMessage {
 
 /// @brief Parsed pair/abort message (received or sent during a pairing exchange)
 struct PairAbortMessage {
-    PairAbortReason reason{PairAbortReason::METHOD_NOT_SUPPORTED};
+    std::optional<PairAbortReason> reason{};  ///< nullopt when unrecognized
 };
 
 // ============================================================================
@@ -1379,8 +1379,8 @@ void build_client_pair_finalize_wrapped_message(const std::array<uint8_t, 48>& w
 /// Sent by the client when it cannot proceed with the selected pairing method.
 void build_pair_abort_message(PairAbortReason reason, JsonDocument& doc);
 
-/// @brief Parses a pair/abort JSON message into the provided struct; false on a missing or
-/// unrecognized reason
+/// @brief Parses a pair/abort JSON message into the provided struct; false on a missing reason.
+/// An unrecognized one parses to nullopt (logged): it aborts all the same
 bool process_pair_abort_message(JsonObject root, PairAbortMessage* abort_msg);
 
 // ============================================================================

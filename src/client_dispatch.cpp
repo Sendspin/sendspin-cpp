@@ -400,7 +400,7 @@ void SendspinClient::process_inbound(SendspinConnection& conn, InboundMessage& m
 
 void SendspinClient::report_malformed_pairing_message(SendspinConnection* conn,
                                                       const char* type_name) {
-    SS_LOGW(TAG, "Malformed %s; aborting any active code pairing", type_name);
+    SS_LOGW(TAG, "Malformed %s; aborting any active pairing", type_name);
     ServerPairingMessage message;
     message.kind = PairingMessageKind::MALFORMED;
     this->connection_manager_->on_pairing_message(conn, message);
@@ -843,68 +843,19 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
             break;
         }
         case SendspinServerToClientMessageType::SERVER_PAIR_FINALIZE: {
-            // server/pair-finalize: server acked our client/pair-finalize.
-            // Commit the pending pairing record to RAM here: the server rekeys onto the new
-            // long-term PSK immediately after this ack, and its re-handshake msg1 (the next
-            // message on this same thread) resolves that PSK against the RecordStore. The record
-            // must therefore be resolvable before this handler returns, else the re-handshake
-            // sees an unknown psk_id and aborts. RecordStore locks its own mutex, since the main
-            // loop reads it for the provider write. Only the RAM commit happens here: the provider
-            // write is deferred to the main loop via request_persist() below, because the
-            // persistence provider is main-loop-only.
             // The payload is spec'd as empty; the message-type dispatch above is the only
             // validation this message needs.
             parsed.release();
-            auto record = conn->take_pending_pairing_record();
-            bool stored_record = false;
-            if (record.has_value() && this->record_store_ != nullptr) {
-                // Logged before the store is asked; a rejection warns from inside
-                // store_record_superseding().
-                SS_LOGI(TAG, "server/pair-finalize: storing pairing record (psk_id=%s)",
-                        record->psk_id.c_str());
-                // store_record_superseding() mutates RAM only. At capacity it evicts the
-                // least recently used record rather than failing, since a pairing never
-                // fails for lack of record storage (pairing.md "Pairing Records"); the
-                // psk_ids of every open connection are handed over so none of them is the
-                // victim. A provider that later rejects the deferred write does not fail the
-                // pairing: the record works for this boot and persist_records() warns that it
-                // will not survive a reboot.
-                //
-                // The superseding form is correct here and only here: this PSK replaces
-                // whatever this server held before, so the prior record for the same
-                // server_id must be retired or the old PSK stays valid forever.
-                const bool had_records = this->record_store_->has_records();
-                if (this->record_store_->store_record_superseding(
-                        record.value(), this->connection_manager_->open_connection_psk_ids())) {
-                    stored_record = true;
-                    this->note_records_changed(had_records);
-                }
-            } else {
-                SS_LOGI(TAG, "server/pair-finalize: no pending pairing record to store");
-            }
-            if (stored_record) {
-                // Before on_paired, so the drain that fires it flushes the write
-                // first. Not fired for the capacity-rejection case.
-                this->request_persist();
-                this->connection_manager_->on_pairing_succeeded(conn);
-            }
-            // Re-arm the provisional timeout so the 30 s watchdog fires if the server
-            // acks but never sends the in-band re-handshake that follows pair-finalize.
-            conn->note_pairing_finalize_ack();
+            this->connection_manager_->on_pairing_message(
+                conn, ServerPairingMessage{.kind = PairingMessageKind::PAIR_FINALIZE});
             break;
         }
         case SendspinServerToClientMessageType::PAIR_ABORT: {
-            // pair/abort: the server aborted the pairing exchange.
             PairAbortMessage abort_msg;
             if (parsed.extract<process_pair_abort_message>(&abort_msg)) {
-                SS_LOGW(TAG, "pair/abort received: reason=%s", to_cstr(abort_msg.reason));
                 this->connection_manager_->on_pair_abort(conn, abort_msg.reason);
             } else {
-                // pair/abort must trigger cleanup even when the reason is unrecognized.
-                SS_LOGW(TAG, "Malformed pair/abort message; treating as abort with "
-                             "method_not_supported");
-                this->connection_manager_->on_pair_abort(conn,
-                                                         PairAbortReason::METHOD_NOT_SUPPORTED);
+                this->report_malformed_pairing_message(conn, "pair/abort");
             }
             break;
         }

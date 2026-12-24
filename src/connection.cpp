@@ -849,13 +849,11 @@ void SendspinConnection::end_inbound_fragment(size_t len, bool last, int64_t com
 // ============================================================================
 
 void SendspinConnection::note_pairing_finalize_ack() {
+    this->clear_pairing_state();
     // Restart the re-prove window, as handle_noise_rehandshake() does: the rekey that follows
     // the ack has REPROVE_TIMEOUT_US to deliver its server/activate.
     this->set_provisional_time_us(platform_time_us());
     this->first_activate_received_ = false;
-    // Mark the activities snapshot stale: activities_ still reads [PAIRING] until the post-rekey
-    // activate lands, and admission must not keep shielding this as an in-flight pairing.
-    this->pairing_finalized_ = true;
 }
 
 }  // namespace sendspin

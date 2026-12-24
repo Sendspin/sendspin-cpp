@@ -169,6 +169,11 @@ static std::span<const uint8_t> pake_ad(const char (&text)[N]) {
     return {reinterpret_cast<const uint8_t*>(text), N - 1};
 }
 
+/// @brief `reason` for a log line; nullopt is one the client does not recognize
+static const char* abort_reason_text(std::optional<PairAbortReason> reason) {
+    return reason.has_value() ? to_cstr(*reason) : "unrecognized";
+}
+
 /// @brief Whether `conn` runs a gesture-gated attempt: a started one other than a Pairing PSK
 /// attempt, whose step never leaves IDLE.
 static bool runs_gated_attempt(SendspinConnection& conn) {
@@ -337,23 +342,25 @@ void ConnectionManager::handle_enter_pairing_psk(SendspinConnection* conn, uint3
     conn->set_pending_pairing_record(outcome->record);
 }
 
-void ConnectionManager::handle_pair_abort(SendspinConnection* conn, PairAbortReason reason) {
+void ConnectionManager::handle_pair_abort(SendspinConnection* conn,
+                                          std::optional<PairAbortReason> reason) {
     // pair/abort received from the server during pairing.
 
-    // A pair/abort that arrives after the receiver (us) has already ended the attempt (locally
-    // aborted, or the server itself left pairing via a leftover server/activate) has no effect
-    // (pairing.md "pair/abort"). is_pairing_in_progress() is cleared by clear_pairing_state() on
-    // every path that ends an attempt, so it is the right proxy for "already ended" here.
+    // A pair/abort that arrives after the receiver (us) has already ended the attempt (it
+    // succeeded, was locally aborted, or the server itself left pairing via a leftover
+    // server/activate) has no effect (pairing.md "pair/abort"). is_pairing_in_progress() is cleared
+    // by clear_pairing_state() on every path that ends an attempt, so it is the right proxy for
+    // "already ended" here.
     if (!conn->is_pairing_in_progress()) {
         SS_LOGI(TAG,
                 "pair/abort (reason=%s) received for server_id=%s after the attempt already "
                 "ended; ignoring (stale)",
-                to_cstr(reason), conn->get_server_id().c_str());
+                abort_reason_text(reason), conn->get_server_id().c_str());
         return;
     }
 
     SS_LOGW(TAG, "pair/abort received for server_id=%s reason=%s", conn->get_server_id().c_str(),
-            to_cstr(reason));
+            abort_reason_text(reason));
 
     // Clean up pairing state. pairing.md "pair/abort": the sender closes the connection only for
     // reason concurrent_attempt, leaving it open on every other reason so the server can
@@ -364,7 +371,8 @@ void ConnectionManager::handle_pair_abort(SendspinConnection* conn, PairAbortRea
         conn, /*wire_abort_reason=*/std::nullopt,
         reason == PairAbortReason::CONCURRENT_ATTEMPT ? PairingDropAction::CLOSE_WITH_GOODBYE
                                                       : PairingDropAction::KEEP_OPEN,
-        to_public_abort_reason(reason), SendspinGoodbyeReason::CONCURRENT_ATTEMPT);
+        reason.has_value() ? to_public_abort_reason(*reason) : SendspinPairAbortReason::UNKNOWN,
+        SendspinGoodbyeReason::CONCURRENT_ATTEMPT);
 }
 
 void ConnectionManager::abort_pairing_attempt(SendspinConnection* conn,
@@ -408,10 +416,10 @@ void ConnectionManager::handle_pairing_message(SendspinConnection* conn,
 
     // pairing.md "Entering and leaving pairing": a client that has aborted an attempt silently
     // discards pairing messages received before the next server/activate. is_pairing_in_progress()
-    // is cleared by clear_pairing_state() on every path that ends an attempt (local abort, received
-    // pair/abort, leftover activate), so a pairing message that races the abort and lands here
-    // after the fact is discarded without re-aborting (which would otherwise fire on every stray,
-    // now-stale message since ps.step is back to IDLE).
+    // is cleared by clear_pairing_state() on every path that ends an attempt (success, local abort,
+    // received pair/abort, leftover activate), so a pairing message that races the abort and lands
+    // here after the fact is discarded without re-aborting (which would otherwise fire on every
+    // stray, now-stale message since ps.step is back to IDLE).
     if (!conn->is_pairing_in_progress()) {
         SS_LOGI(TAG,
                 "handle_pairing_message: discarding pairing message (kind=%d) for "
@@ -433,44 +441,14 @@ void ConnectionManager::handle_pairing_message(SendspinConnection* conn,
             this->handle_pair_confirm(conn, message);
             break;
 
-        case PairingMessageKind::MALFORMED: {
-            auto& ps = conn->pairing_session();
-            const IdText& server_id = conn->get_server_id();
-
-            // A server pairing message (server/pair-init, server/pair-auth, or
-            // server/pair-confirm) failed to parse. If no pairing-code session is active on this
-            // connection, the frame is a stray protocol violation: e.g. a code-flow message
-            // arriving during a pairing_psk exchange, which leaves ps.step IDLE. So drop it
-            // without tearing the connection down.
-            if (ps.step == SendspinConnection::PairingStep::IDLE) {
-                SS_LOGW(TAG,
-                        "handle_pairing_message: malformed pairing frame with no active "
-                        "pairing-code session for server_id=%s; ignoring",
-                        server_id.c_str());
-                return;
-            }
-
-            // pairing.md "Protocol Errors": "a malformed or missing field ... is a protocol error:
-            // the detecting side closes the WebSocket without sending any application-level error
-            // message, and persists nothing." This is the one pairing-abort path that must NOT
-            // send pair/abort and must close unconditionally, so it cannot route through
-            // local_abort_pairing() (which always sends pair/abort and only closes for
-            // concurrent_attempt).
-            SS_LOGW(TAG,
-                    "handle_pairing_message: malformed pairing frame during code pairing for "
-                    "server_id=%s; closing per pairing.md Protocol Errors (no pair/abort sent)",
-                    server_id.c_str());
-            // clear_pairing_state() drops any pending pairing record, so nothing is persisted;
-            // drop_connection() with goodbye=std::nullopt closes the transport without sending a
-            // client/goodbye (or any other application-level message).
-            // SendspinPairAbortReason has no dedicated "protocol error" value and none of the
-            // wire-facing reasons fit (no pair/abort was received or sent); UNKNOWN is the
-            // closest available local-only fit.
-            this->abort_pairing_attempt(conn, /*wire_abort_reason=*/std::nullopt,
-                                        PairingDropAction::CLOSE_SILENTLY,
-                                        SendspinPairAbortReason::UNKNOWN);
+        case PairingMessageKind::PAIR_FINALIZE:
+            this->handle_pair_finalize(conn);
             break;
-        }
+
+        case PairingMessageKind::MALFORMED:
+            // pairing.md "Protocol Errors" names a malformed or missing field
+            this->close_on_malformed_message(conn);
+            break;
     }
 }
 
@@ -688,8 +666,8 @@ void ConnectionManager::handle_pair_confirm(SendspinConnection* conn,
         conn->send_json(json);
     }
 
-    // Reset both flags immediately after dismissing: clear_pairing_state() does not run on this
-    // success path, so a later inspection must not dismiss the same attempt's UI twice.
+    // Reset both flags immediately after dismissing: the attempt runs on until the server's ack, so
+    // whatever ends it must not dismiss the same UI twice.
     this->client_->note_pairing_ui_dismissals(snapshot_pairing_ui(conn));
     ps.code_emitted = false;
     ps.window_shown = false;
@@ -728,6 +706,49 @@ void ConnectionManager::handle_pair_confirm(SendspinConnection* conn,
     ps.step = SendspinConnection::PairingStep::AWAIT_SERVER_PAIR_FINALIZE;
 }
 
+void ConnectionManager::handle_pair_finalize(SendspinConnection* conn) {
+    // server/pair-finalize acks client/pair-finalize, which staged the record in every flow.
+    const std::optional<PairingRecord> record = conn->take_pending_pairing_record();
+    if (!record.has_value()) {
+        this->close_on_sequence_violation(conn, "server/pair-finalize");
+        return;
+    }
+
+    // Committed to RAM here: the server rekeys onto the new long-term PSK right after this ack, and
+    // its re-handshake msg1, the next message, resolves that PSK against the RecordStore. The
+    // provider write is left to the main loop (request_persist()), which alone may call the
+    // persistence provider.
+    //
+    // store_record_superseding() is correct here and only here: this PSK replaces whatever this
+    // server held before, so the prior record for the same server_id must be retired or the old PSK
+    // stays valid forever. At capacity it evicts the least recently used record, since a pairing
+    // never fails for lack of record storage (pairing.md "Pairing Records"), and it is handed the
+    // psk_ids of every open connection so that none of them is the victim. A provider that later
+    // rejects the write does not fail the pairing: the record works for this boot, and
+    // persist_records() warns that it will not survive a reboot.
+    SS_LOGI(TAG, "server/pair-finalize: storing pairing record (psk_id=%s)",
+            record->psk_id.c_str());
+    RecordStore& store = *this->client_->record_store_;
+    const bool had_records = store.has_records();
+    if (store.store_record_superseding(record.value(), this->open_connection_psk_ids())) {
+        this->client_->note_records_changed(had_records);
+        // Before on_paired is queued, so the drain that fires it flushes the write first.
+        this->client_->request_persist();
+        // A completed pairing closes the pairing window (pairing.md "Pairing Window"), but only the
+        // one this attempt ran under: another has not spent the operator's gesture. Not a message
+        // earlier: a server/activate in place of the ack persists nothing.
+        if (this->pairing_window_conn_ == conn) {
+            this->close_pairing_window();
+        }
+        this->client_->note_pairing_succeeded(conn->get_server_id().view());
+    }
+
+    // Success ends the attempt (pairing.md "Entering and leaving pairing"), so nothing the server
+    // still sends for it is acted on. Last: note_records_changed() may owe this connection a
+    // client/state, which it takes only while operational.
+    conn->note_pairing_finalize_ack();
+}
+
 void ConnectionManager::local_abort_pairing(SendspinConnection* conn, PairAbortReason reason) {
     // Ends the pairing-code session with a pair/abort on the wire; per pairing.md "pair/abort" only
     // concurrent_attempt also closes the connection.
@@ -745,9 +766,8 @@ void ConnectionManager::local_abort_pairing(SendspinConnection* conn, PairAbortR
 
 void ConnectionManager::close_on_malformed_message(SendspinConnection* conn) {
     // pairing.md "Protocol Errors": the close is silent. An attempt it ends is reported as
-    // UNKNOWN, so the listener still hears it end; one the server acked pair-finalize for already
-    // ended at on_paired.
-    if (conn->is_pairing_in_progress() && !conn->is_pairing_finalized()) {
+    // UNKNOWN, so the listener still hears it end.
+    if (conn->is_pairing_in_progress()) {
         SS_LOGW(TAG, "Malformed message during pairing; aborting the attempt for server_id=%s",
                 conn->get_server_id().c_str());
         this->abort_pairing_attempt(conn, /*wire_abort_reason=*/std::nullopt,

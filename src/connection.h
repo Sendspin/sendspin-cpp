@@ -532,17 +532,10 @@ public:
     // ========================================
 
     /// @brief Returns true if a pairing exchange is in progress on this connection.
-    /// Set when entering pairing, cleared on abort and by handle_noise_rehandshake(). Protocol
-    /// task only.
+    /// Set when entering pairing, cleared when the attempt ends and by
+    /// handle_noise_rehandshake(). Protocol task only.
     bool is_pairing_in_progress() const {
         return this->pairing_in_progress_;
-    }
-
-    /// @brief Returns true if the server has acked server/pair-finalize but no fresh
-    /// server/activate has arrived yet, i.e. get_activities() still reports the stale
-    /// pre-finalize [PAIRING] set for an exchange that is already complete.
-    bool is_pairing_finalized() const {
-        return this->pairing_finalized_;
     }
 
     /// @brief Returns true while a pairing attempt is in progress: from client/pair-init, which
@@ -551,7 +544,7 @@ public:
     /// Unlike is_pairing_in_progress(), it holds across a re-handshake, where the attempt and its
     /// code stand until the next server/activate. Protocol task only.
     bool has_started_pairing_attempt() const {
-        return this->pairing_session_.attempt_deadline_us != 0 && !this->pairing_finalized_;
+        return this->pairing_session_.attempt_deadline_us != 0;
     }
 
     /// @brief Sets the pairing-in-progress flag. Protocol task only.
@@ -573,11 +566,10 @@ public:
         return std::exchange(this->pending_pairing_record_, std::nullopt);
     }
 
-    /// @brief Clears all pairing state on this connection. Called on abort or leftover-activate.
+    /// @brief Clears all pairing state on this connection, on every path that ends an attempt.
     /// Protocol task only.
     void clear_pairing_state() {
         this->pairing_in_progress_ = false;
-        this->pairing_finalized_ = false;
         this->pending_pairing_record_.reset();
         // Destroyed and rebuilt in place rather than assigned over: assignment would overwrite
         // the secrets instead of wiping them, and would never run ~PairingSession or ~CPace.
@@ -585,10 +577,10 @@ public:
         std::construct_at(&this->pairing_session_);
     }
 
-    /// @brief Clears first_activate_received_ and re-arms the provisional timeout after the
-    /// server acks server/pair-finalize, so the re-proving watchdog bounds the rekey that
-    /// follows. Also sets pairing_finalized_, which stops admission shielding this connection as
-    /// an in-flight pairing. Protocol task; defined in connection.cpp.
+    /// @brief Ends the attempt the server acked with server/pair-finalize (clear_pairing_state()),
+    /// then clears first_activate_received_ and re-arms the provisional timeout, so the re-proving
+    /// watchdog bounds the rekey that follows. get_activities() still reports [PAIRING] until that
+    /// rekey's server/activate. Protocol task; defined in connection.cpp.
     void note_pairing_finalize_ack();
 
     /// @brief Returns true if `role` is active on this connection, judged on the exact versioned
@@ -633,8 +625,6 @@ public:
         this->pairing_method_ = has_pairing ? pairing_method : std::nullopt;
         this->pairing_format_ = has_pairing ? pairing_format : std::nullopt;
         this->first_activate_received_ = true;
-        // activities_ is fresh again, so the post-finalize staleness window is over.
-        this->pairing_finalized_ = false;
     }
 
     /// @brief This connection's time filter. Protocol task only; other threads read its transform
@@ -1193,18 +1183,9 @@ protected:
     PskCategory psk_category_{PskCategory::SENTINEL};
 
     /// True while a pairing exchange is in progress on this connection: set when entering
-    /// pairing, cleared on abort, on a leftover activate and by handle_noise_rehandshake().
+    /// pairing, cleared by clear_pairing_state() and by handle_noise_rehandshake().
     /// Protocol task only.
     bool pairing_in_progress_{false};
-
-    /// True from the moment the server acks server/pair-finalize until fresh activities arrive
-    /// (or pairing state is cleared). In that window the exchange is protocol-complete (the
-    /// record is already stored), but `activities_` still holds the pre-finalize [PAIRING] set,
-    /// because only apply_server_activate() ever rewrites it and the post-finalize activate has
-    /// not arrived yet. Admission consults this so the "in-flight pairing is not displaced" rule
-    /// stops protecting a pairing that has already finished (see should_switch_to_new_server).
-    /// Protocol task only.
-    bool pairing_finalized_{false};
 
     /// Whether client/hello went out. Set when the hello send returns OK, and never cleared: a
     /// closed connection is not reused. Protocol task only.
