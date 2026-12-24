@@ -729,9 +729,8 @@ void ConnectionManager::handle_pair_finalize(SendspinConnection* conn) {
     SS_LOGI(TAG, "server/pair-finalize: storing pairing record (psk_id=%s)",
             record->psk_id.c_str());
     RecordStore& store = *this->client_->record_store_;
-    const bool had_records = store.has_records();
     if (store.store_record_superseding(record.value(), this->open_connection_psk_ids())) {
-        this->client_->note_records_changed(had_records);
+        this->client_->note_records_changed();
         // Before on_paired is queued, so the drain that fires it flushes the write first.
         this->client_->request_persist();
         // A completed pairing closes the pairing window (pairing.md "Pairing Window"), but only the
@@ -1022,10 +1021,9 @@ void ConnectionManager::handle_server_unpair(SendspinConnection* conn) {
     // because a re-handshake on the revoked psk_id resolves against the store and must miss it
     // from this instant: deferring it would leave the credential usable until the flush. The slot
     // write is left to SendspinClient::flush_pending_persistence() on the main loop.
-    const bool had_records = this->client_->record_store_->has_records();
     if (this->client_->record_store_->note_record_removed(psk_id.view())) {
         this->client_->request_persist();
-        this->client_->note_records_changed(had_records);
+        this->client_->note_records_changed();
     }
 
     // Any OTHER session running on the same record is no longer trusted either; see

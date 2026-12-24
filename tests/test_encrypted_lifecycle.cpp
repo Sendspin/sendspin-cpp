@@ -3199,18 +3199,22 @@ TEST(EncryptedLifecycle, RoleDispatchFollowsOwnership) {
     }
 }
 
-/// A stand-in that keeps every client/state it is asked to send.
+/// A stand-in that keeps every client/state it is asked to send, and can refuse them.
 class StateCapturingConnection : public DispatchTestConnection {
 public:
     SsErr send_text_message(const char* text, size_t len) override {
         const std::string msg(text, len);
         if (msg.find("client/state") != std::string::npos) {
             this->states.push_back(msg);
+            if (this->refuse_states) {
+                return SsErr::FAIL;
+            }
         }
         return DispatchTestConnection::send_text_message(text, len);
     }
 
     std::vector<std::string> states;
+    bool refuse_states{false};
 };
 
 // messaging.md "client/state": a connection is sent the role objects of the roles it owns, and no
@@ -4289,6 +4293,94 @@ TEST(EncryptedLifecycle, AListedSetOutputDelayIsIgnoredOnceThePairedOnlyCommands
                        R"({"type":"server/command","payload":{"player":{"command":)"
                        R"("set_output_delay","output_delay_ms":5001}}})");
         EXPECT_EQ(conn.accepts_app_sends(), holds_record);
+    }
+}
+
+// An activation that leaves the roles as they are, or a change of the pairing records, is answered
+// with one client/state when the commands the server was last told of are not those the connection
+// is offered, and with none otherwise. A refused client/state leaves the server with the listing
+// before it. set_name (messaging.md "server/command" "Name") and set_output_delay
+// (roles/player/v1.md "Output delay") each run every row. The record is stored through
+// record_store_, which leaves the listing for the trigger to replace: the activation, or
+// note_records_changed(), called as a finalized pairing or a server/unpair does.
+TEST(EncryptedLifecycle, AStaleCommandListingIsReplacedOnce) {
+    struct Row {
+        const char* name;
+        const char* role;
+        bool first_state_refused;
+        bool record_stored;
+        std::optional<bool> resent_listing;  // Whether the resent state lists the command
+    };
+    const Row rows[] = {
+        {"Control: the listing is current", "player@v1", false, false, std::nullopt},
+        {"Control: the player is not active", "controller@v1", false, false, std::nullopt},
+        {"withheld since", "player@v1", false, true, false},
+        {"the client/state that listed it was refused", "player@v1", true, false, true},
+    };
+    for (const bool on_record_change : {false, true}) {
+        for (const std::string command : {"set_name", "set_output_delay"}) {
+            for (const Row& row : rows) {
+                SCOPED_TRACE(command + ", " + row.name +
+                             (on_record_change ? ", record change" : ", activation"));
+                TestNetworkProvider network;
+                TestPersistenceProvider persistence(std::vector<SendspinPairingRecord>{});
+                SendspinClientConfig config;
+                config.name = "Stale Listing Test Client";
+                config.name_adjustable = command == "set_name";
+                config.server_port = 0;
+                SendspinClient client(std::move(config));
+                client.set_unpaired_access_enabled(true);
+                client.add_controller();
+                PlayerRole& player = client.add_player(make_pcm_player_config());
+                client.set_network_provider(&network);
+                client.set_persistence_provider(&persistence);
+                ASSERT_TRUE(client.start());
+                client.protocol_task_->stop();
+                // The command under test is the only one listed
+                player.set_volume_adjustable(false);
+                player.set_mute_adjustable(false);
+                player.set_output_delay_adjustable(command == "set_output_delay");
+
+                auto conn = std::make_shared<StateCapturingConnection>();
+                conn->apply_server_activate({SendspinActivity::PLAYBACK}, ActiveRoles{row.role},
+                                            std::nullopt, std::nullopt);
+                conn->set_client_hello_sent(true);
+                conn->set_server_hello_received(true);
+                conn->last_receive_time_us_.store(static_cast<uint32_t>(platform_time_us()),
+                                                  std::memory_order_relaxed);
+                client.connection_manager_->install_admitted(conn, conn->get_active_role_mask());
+                // A clock measurement, which the client/state waits for.
+                conn->time_filter().update(0, 1000, platform_time_us());
+                conn->refuse_states = row.first_state_refused;
+                // The main loop hands over the snapshot, and the next tick sends it
+                tick(client);
+                tick(client);
+                ASSERT_FALSE(conn->states.empty());
+                conn->refuse_states = false;
+                if (row.record_stored) {
+                    ASSERT_TRUE(client.record_store_->store_record_superseding(
+                        PairingRecord(make_record_for(Identity::generate().value()))));
+                }
+
+                conn->states.clear();
+                // Twice: the state the first one sends makes the listing current again
+                for (int i = 0; i < 2; ++i) {
+                    if (on_record_change) {
+                        client.note_records_changed();
+                        continue;
+                    }
+                    deliver_directly(client, *conn,
+                                     R"({"type":"server/activate",)"
+                                     R"("payload":{"activities":["playback"]}})");
+                }
+                ASSERT_EQ(conn->states.size(), row.resent_listing.has_value() ? 1u : 0u);
+                if (row.resent_listing.has_value()) {
+                    EXPECT_EQ(conn->states.front().find('"' + command + '"') != std::string::npos,
+                              row.resent_listing.value());
+                }
+                client.stop();
+            }
+        }
     }
 }
 
