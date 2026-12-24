@@ -1260,7 +1260,8 @@ TEST(ArtworkFrameDoneGate, AStreamEndDropsOnlyItsOwnParkedImage) {
                 EXPECT_EQ(listener.decode_count(), 1U) << "B was decoded before the clear's ack";
             }
 
-            // A stream/end's marker is still on the list here, so B's stale epoch drops it.
+            // When B is the ended stream's and the end is a stream/end, the marker that discards it
+            // is still on the list here, so its stale epoch is what drops it.
             impl->frame_done(0);
             decode_thread_pass();
             EXPECT_EQ(listener.has_decoded_marker(0, 'B'), next_stream);

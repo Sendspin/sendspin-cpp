@@ -712,8 +712,8 @@ void ArtworkRole::Impl::complete_teardown() {
 
 void ArtworkRole::Impl::cleanup() {
     this->stream_active = false;
-    // Ahead of the generation, so a thread that acts on the new generation also sees the parked and
-    // displayed images of the old stream as stale.
+    // Ahead of the generation, so a thread that acts on the new generation also sees an image
+    // parked for the old stream as stale.
     this->discard_all_pending();
     // Stamps every event queued from here on, so one queued for the stream this teardown ends is
     // discarded at the drain (see event_is_current()).
