@@ -750,7 +750,7 @@ enum class FieldOutcome : uint8_t {
 
 /// @brief What a parser made of a message or of one role object in it
 enum class ParseOutcome : uint8_t {
-    IGNORED,   ///< Absent, or malformed (logged): not applied
+    IGNORED,   ///< Absent, malformed or a command not taken (logged): not applied
     PARSED,    ///< Parsed
     REJECTED,  ///< A field outside its limit: the client closes the connection
 };
@@ -1257,7 +1257,9 @@ bool process_group_update_message(JsonObject root, GroupUpdateMessage* group_msg
 void apply_group_update_deltas(GroupUpdatePayload* current, const GroupUpdatePayload& updates);
 
 /// @brief Parses the player section of a server/command JSON message into the provided struct
-ParseOutcome process_server_command_message(JsonObject root, ServerCommandMessage* cmd_msg);
+/// @param taken The commands the connection takes; any other is IGNORED, whatever its values.
+ParseOutcome process_server_command_message(JsonObject root, EnumSet<SendspinPlayerCommand> taken,
+                                            ServerCommandMessage* cmd_msg);
 
 /// @brief Parses the source section of a server/command JSON message; false when the section
 /// is absent or invalid

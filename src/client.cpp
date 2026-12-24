@@ -1605,6 +1605,9 @@ void SendspinClient::publish_client_state(SendspinConnection* conn) {
     // listing it last received.
     if (conn->send_json(json) == SsErr::OK) {
         entry->set_name_listed = lists_set_name;
+        entry->player_commands_listed = state_msg.player.has_value()
+                                            ? state_msg.player->supported_commands
+                                            : EnumSet<SendspinPlayerCommand>{};
     }
 }
 

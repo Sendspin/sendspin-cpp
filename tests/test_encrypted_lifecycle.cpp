@@ -148,6 +148,9 @@ constexpr uint16_t UNPAIRED_DELAY_RECORD_TEST_PORT = 19206;
 constexpr uint16_t PAIRING_WITHDRAWS_DELAY_TEST_PORT = 19207;
 constexpr uint16_t CLOCK_GATE_LOST_REPLY_TEST_PORT = 19208;
 constexpr uint16_t CLOCK_GATE_ALL_REPLIES_TEST_PORT = 19209;
+constexpr uint16_t PLAYER_COMMAND_LISTED_TEST_PORT = 19210;
+constexpr uint16_t PLAYER_COMMAND_WITHDRAWN_TEST_PORT = 19211;
+constexpr uint16_t PLAYER_COMMAND_CLOCK_HELD_TEST_PORT = 19212;
 constexpr uint16_t CLIENT_NAME_ADJUSTABLE_TEST_PORT = 19130;
 constexpr uint16_t CLIENT_NAME_FIXED_TEST_PORT = 19131;
 constexpr uint16_t CLIENT_NAME_AT_CAP_TEST_PORT = 19132;
@@ -2238,6 +2241,12 @@ public:
         ASSERT_NE(owned, nullptr) << "admit() takes a connection from connection()";
         ConnectionManager& manager = *this->client_storage->connection_manager_;
         manager.install_admitted(owned, owned_roles);
+        // The listing the client/state the stand-in is never sent would have recorded
+        const ClientStateMessage state =
+            client_state_for_roles(this->client_storage->build_client_state(), owned_roles);
+        if (state.player.has_value()) {
+            manager.find_admitted(&conn)->player_commands_listed = state.player->supported_commands;
+        }
     }
 
     /// One protocol tick on the test thread, then the main loop.
@@ -4151,17 +4160,18 @@ bool last_state_offers_output_delay(const FakeEncryptedServer& server) {
 }  // namespace
 
 // roles/player/v1.md "Output delay": a client that holds a pairing record does not list
-// 'set_output_delay' on an unpaired session, so a set_output_delay sent there is ignored; one that
-// holds none may offer it and honours it.
+// 'set_output_delay' on an unpaired session, so a set_output_delay sent there is ignored, whatever
+// its value; one that holds none may offer it and honours it.
 TEST(EncryptedLifecycle, UnpairedSessionOffersSetOutputDelayOnlyWithoutARecord) {
     struct Row {
         const char* name;
         bool holds_record;
+        int sent_delay_ms;
         uint16_t port;
     };
     const Row rows[] = {
-        {"Control: no record held", false, UNPAIRED_DELAY_NO_RECORD_TEST_PORT},
-        {"a record held", true, UNPAIRED_DELAY_RECORD_TEST_PORT},
+        {"Control: no record held", false, 300, UNPAIRED_DELAY_NO_RECORD_TEST_PORT},
+        {"a record held, the delay out of range", true, 5001, UNPAIRED_DELAY_RECORD_TEST_PORT},
     };
     for (const Row& row : rows) {
         SCOPED_TRACE(row.name);
@@ -4195,14 +4205,92 @@ TEST(EncryptedLifecycle, UnpairedSessionOffersSetOutputDelayOnlyWithoutARecord) 
         // The volume command is the barrier: both arrive on one connection, in order.
         ASSERT_TRUE(server.send_app_json(
             R"({"type":"server/command","payload":{"player":{"command":"set_output_delay",)"
-            R"("output_delay_ms":300}}})"));
+            R"("output_delay_ms":)" +
+            std::to_string(row.sent_delay_ms) + "}}}"));
         ASSERT_TRUE(server.send_app_json(
             R"({"type":"server/command","payload":{"player":{"command":"volume","volume":55}}})"));
-        pump_until(client, [&] { return player.get_volume() == 55; });
+        pump_until(client, [&] { return player.get_volume() == 55 || server.closed(); });
+        EXPECT_FALSE(server.closed());
         EXPECT_EQ(player.get_output_delay_ms(), row.holds_record ? 0 : 300);
 
         client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
         pump_for(client, 100);
+    }
+}
+
+// roles/player/v1.md "server/command player object": a command absent from the player state the
+// server was last sent is ignored with its value unread, so a volume over its range closes the
+// connection only where volume is listed (messaging.md "Out-of-range values"). The group/update
+// behind the command is the barrier: both arrive on one connection, in order.
+TEST(EncryptedLifecycle, AnUnlistedPlayerCommandIsIgnoredUnread) {
+    struct Row {
+        const char* name;
+        bool answer_time;  // Otherwise the first client/state waits for the clock
+        bool withdrawn;    // A later client/state no longer lists volume
+        bool closes;
+        uint16_t port;
+    };
+    const Row rows[] = {
+        {"Control: listed", true, false, true, PLAYER_COMMAND_LISTED_TEST_PORT},
+        {"withdrawn", true, true, false, PLAYER_COMMAND_WITHDRAWN_TEST_PORT},
+        {"no client/state sent yet", false, false, false, PLAYER_COMMAND_CLOCK_HELD_TEST_PORT},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        SendspinClientConfig config;
+        config.name = "Unlisted Player Command Test Client";
+        config.server_port = row.port;
+        PairedClientBundle bundle(config);
+        SendspinClient& client = bundle.client();
+        PlayerRole& player = client.add_player(make_pcm_player_config());
+        ASSERT_TRUE(bundle.start());
+        FakeEncryptedServerOptions options;
+        options.answer_time = row.answer_time;
+        options.first_roles_json = R"(["player@v1"])";
+        auto server = connect_paired_server(bundle.peer, row.port, std::move(options));
+        pump_until(client, [&] {
+            return row.answer_time ? server->client_state_count() > 0 : client.is_connected();
+        });
+        if (row.withdrawn) {
+            const auto before = server->client_state_count();
+            player.set_volume_adjustable(false);
+            pump_until(client, [&] { return server->client_state_count() > before; });
+        }
+
+        ASSERT_TRUE(server->send_app_json(
+            R"({"type":"server/command","payload":{"player":{"command":"volume","volume":101}}})"));
+        // Refused when the command's close got here first
+        (void)server->send_app_json(
+            R"({"type":"group/update","payload":{"group_name":"Barrier",)"
+            R"("group_id":"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN-_0"}})");
+        pump_until(client, [&] {
+            return client.group_state().group_name.has_value() || server->closed();
+        });
+        EXPECT_EQ(server->closed(), row.closes);
+        client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
+        pump_for(client, 100);
+    }
+}
+
+// roles/player/v1.md "Output delay": what a session lists no longer counts once it is unpaired and
+// the client holds a record, as after a re-handshake whose activation has yet to resend
+// client/state. The record is stored through record_store_, since the listing outlives the change
+// only until that client/state.
+TEST(EncryptedLifecycle, AListedSetOutputDelayIsIgnoredOnceThePairedOnlyCommandsAreWithheld) {
+    for (const bool holds_record : {false, true}) {
+        SCOPED_TRACE(holds_record ? "a record held" : "Control: no record held");
+        DispatchTestClient bundle("Stale Output Delay Listing Test Client");
+        bundle.client_ref().player()->set_output_delay_adjustable(true);
+        DispatchTestConnection& conn = bundle.connection();
+        bundle.admit(conn);
+        if (holds_record) {
+            ASSERT_TRUE(bundle.client_ref().record_store_->store_record_superseding(
+                PairingRecord(make_record_for(Identity::generate().value())), {}));
+        }
+        bundle.deliver(conn,
+                       R"({"type":"server/command","payload":{"player":{"command":)"
+                       R"("set_output_delay","output_delay_ms":5001}}})");
+        EXPECT_EQ(conn.accepts_app_sends(), holds_record);
     }
 }
 

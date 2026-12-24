@@ -616,6 +616,11 @@ TEST(Protocol, ColorObjectIsParsedIntoStateAndDropsANonIntegerColor) {
 
 namespace {
 
+constexpr auto VOLUME = SendspinPlayerCommand::VOLUME;
+constexpr auto MUTE = SendspinPlayerCommand::MUTE;
+constexpr auto SET_OUTPUT_DELAY = SendspinPlayerCommand::SET_OUTPUT_DELAY;
+const EnumSet<SendspinPlayerCommand> EVERY_PLAYER_COMMAND{VOLUME, MUTE, SET_OUTPUT_DELAY};
+
 // Wraps a player command object in a server/command envelope, parses it, and returns the parsed
 // player command (nullopt if the envelope or command failed to parse). The command object's fields
 // are std::optional, so has_value() cleanly distinguishes an applied field from a dropped one.
@@ -628,7 +633,7 @@ std::optional<ServerPlayerCommandObject> parse_player_command(const std::string&
         return std::nullopt;
     }
     ServerCommandMessage msg;
-    if (process_server_command_message(root, &msg) != ParseOutcome::PARSED) {
+    if (process_server_command_message(root, EVERY_PLAYER_COMMAND, &msg) != ParseOutcome::PARSED) {
         return std::nullopt;
     }
     return msg.player;
@@ -667,18 +672,64 @@ TEST(Protocol, PlayerCommandRejectsFloatForInteger) {
     EXPECT_FALSE(integral_float->output_delay_ms.has_value());
 }
 
-// messaging.md "server/command": the player object names its action in `command`. A command the
-// role does not define, and an object with no command at all, reject the whole object; the caller
-// (process_server_command_message) then drops the message, so the well-formed fields beside the
-// bad command never reach the role.
-TEST(Protocol, PlayerCommandUnknownOrAbsentCommandRejectsTheObject) {
-    EXPECT_FALSE(parse_player_command(R"({"command":"teleport","volume":50})").has_value());
-    EXPECT_FALSE(parse_player_command(R"({"volume":50})").has_value());
-
-    // Control: the same volume under a defined command is applied.
-    auto valid = parse_player_command(R"({"command":"volume","volume":50})");
-    ASSERT_TRUE(valid.has_value());
-    EXPECT_EQ(valid->volume.value_or(0), 50);
+// roles/player/v1.md "server/command player object": the object is judged by its `command` first.
+// One the connection does not take, the role does not define or the object lacks is ignored,
+// whatever its values. For one it takes, any value out of range rejects the object (messaging.md
+// "Out-of-range values"), and only the value it names is applied.
+TEST(Protocol, PlayerCommandIsJudgedBeforeItsValues) {
+    struct Row {
+        const char* name;
+        EnumSet<SendspinPlayerCommand> taken;
+        const char* player;
+        ParseOutcome outcome;
+        std::optional<uint8_t> volume;
+        std::optional<bool> mute;
+        std::optional<uint16_t> output_delay_ms;
+    };
+    const auto& ALL = EVERY_PLAYER_COMMAND;
+    const auto P = ParseOutcome::PARSED;
+    const auto I = ParseOutcome::IGNORED;
+    const auto R = ParseOutcome::REJECTED;
+    const Row rows[] = {
+        {"Control: volume", ALL, R"({"command":"volume","volume":50})", P, 50, {}, {}},
+        {"Control: volume out of range", ALL, R"({"command":"volume","volume":101})", R, {}, {},
+         {}},
+        {"mute beside a volume in range", ALL, R"({"command":"mute","mute":true,"volume":40})", P,
+         {}, true, {}},
+        {"mute beside a volume out of range", ALL,
+         R"({"command":"mute","mute":true,"volume":101})", R, {}, {}, {}},
+        {"mute not taken, beside a volume out of range", {VOLUME},
+         R"({"command":"mute","mute":true,"volume":101})", I, {}, {}, {}},
+        {"volume beside the other values", ALL,
+         R"({"command":"volume","volume":50,"mute":true,"output_delay_ms":300})", P, 50, {}, {}},
+        {"volume beside a delay out of range", ALL,
+         R"({"command":"volume","volume":50,"output_delay_ms":5001})", R, {}, {}, {}},
+        {"set_output_delay beside the other values", ALL,
+         R"({"command":"set_output_delay","output_delay_ms":300,"mute":true,"volume":40})", P, {},
+         {}, 300},
+        {"volume without its value, the others present", ALL,
+         R"({"command":"volume","mute":true,"output_delay_ms":300})", P, {}, {}, {}},
+        {"volume not taken, out of range", {MUTE, SET_OUTPUT_DELAY},
+         R"({"command":"volume","volume":101})", I, {}, {}, {}},
+        {"a command the role does not offer", ALL,
+         R"({"command":"set_multichannel_group","volume":101})", I, {}, {}, {}},
+        {"no command", ALL, R"({"volume":50})", I, {}, {}, {}},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        JsonDocument doc;
+        JsonObject root;
+        ASSERT_TRUE(parse(std::string(R"({"type":"server/command","payload":{"player":)") +
+                              row.player + "}}",
+                          doc, root));
+        ServerCommandMessage msg;
+        EXPECT_EQ(process_server_command_message(root, row.taken, &msg), row.outcome);
+        EXPECT_EQ(msg.player.has_value(), row.outcome == P);
+        const auto cmd = msg.player.value_or(ServerPlayerCommandObject{});
+        EXPECT_EQ(cmd.volume, row.volume);
+        EXPECT_EQ(cmd.mute, row.mute);
+        EXPECT_EQ(cmd.output_delay_ms, row.output_delay_ms);
+    }
 }
 
 // A required scalar in stream/start that is out of range (a channel count past uint8_t, or zero,
@@ -1113,7 +1164,7 @@ TEST(Protocol, ValuesOutsideTheirLimitsAreRejected) {
     using Parser = ParseOutcome (*)(JsonObject);
     const Parser player_command = [](JsonObject root) {
         ServerCommandMessage msg;
-        return process_server_command_message(root, &msg);
+        return process_server_command_message(root, EVERY_PLAYER_COMMAND, &msg);
     };
     const Parser controller = [](JsonObject root) {
         ControllerStatePayload state;
@@ -2760,7 +2811,8 @@ TEST(Protocol, ServerCommandSourceValidation) {
             EXPECT_EQ(cmd.unsupported_format, row.unsupported_format);
         }
         ServerCommandMessage player_msg;
-        EXPECT_EQ(process_server_command_message(root, &player_msg) == ParseOutcome::PARSED,
+        EXPECT_EQ(process_server_command_message(root, EVERY_PLAYER_COMMAND, &player_msg) ==
+                      ParseOutcome::PARSED,
                   row.player);
     }
 }

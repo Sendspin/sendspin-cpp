@@ -758,6 +758,18 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
             const bool take_player =
                 this->player_ &&
                 role_accepts_traffic(*this->connection_manager_, conn, SendspinRole::PLAYER);
+            // The commands this connection takes, listed and still offered as for set_name
+            // (takes_set_name())
+            EnumSet<SendspinPlayerCommand> player_commands;
+            if (take_player) {
+                player_commands =
+                    this->connection_manager_->find_admitted(conn)->player_commands_listed;
+                if (this->withholds_paired_only_commands(*conn)) {
+                    // roles/player/v1.md "Output delay": a re-handshake can unpair the session
+                    // after the listing
+                    player_commands.erase(SendspinPlayerCommand::SET_OUTPUT_DELAY);
+                }
+            }
             ServerCommandMessage cmd_msg;
             ParseOutcome player_outcome = ParseOutcome::IGNORED;
 #endif
@@ -781,7 +793,8 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
                 }
 #ifdef SENDSPIN_ENABLE_PLAYER
                 if (take_player) {
-                    player_outcome = process_server_command_message(root, &cmd_msg);
+                    player_outcome =
+                        process_server_command_message(root, player_commands, &cmd_msg);
                 }
 #endif
 #ifdef SENDSPIN_ENABLE_SOURCE
@@ -801,14 +814,6 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
                 this->handle_set_name(name.view());
             }
 #ifdef SENDSPIN_ENABLE_PLAYER
-            if (player_outcome == ParseOutcome::PARSED && cmd_msg.player.has_value() &&
-                cmd_msg.player->output_delay_ms.has_value() &&
-                this->withholds_paired_only_commands(*conn)) {
-                // roles/player/v1.md "Output delay": not in the supported_commands this unpaired
-                // session was sent.
-                SS_LOGD(TAG, "Ignoring set_output_delay on an unpaired session");
-                cmd_msg.player->output_delay_ms.reset();
-            }
             if (player_outcome == ParseOutcome::PARSED) {
                 this->player_->impl_->handle_server_command(cmd_msg);
             }

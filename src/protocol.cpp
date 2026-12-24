@@ -302,26 +302,43 @@ static void process_artwork_channel_object(const JsonObject channel_object,
 }
 
 static ParseOutcome process_server_player_command_object(const JsonObject player_object,
+                                                         EnumSet<SendspinPlayerCommand> taken,
                                                          ServerPlayerCommandObject* player_cmd) {
     auto command = read_enum_field(player_object["command"], "command", player_command_from_string);
     if (!command.has_value()) {
         SS_LOGE(TAG, "Invalid server player command");
         return ParseOutcome::IGNORED;
     }
-    player_cmd->command = command.value();
+    // roles/player/v1.md "server/command player object": a command absent from supported_commands
+    // is ignored, whatever values are beside it.
+    if (!taken.contains(command.value())) {
+        SS_LOGD(TAG, "Ignoring player command '%s': not in supported_commands",
+                to_cstr(command.value()));
+        return ParseOutcome::IGNORED;
+    }
 
-    if (read_ranged_field(player_object["volume"], "volume", 0, VOLUME_MAX, &player_cmd->volume) ==
+    // messaging.md "Out-of-range values" covers every value present, though only the one the
+    // command names is applied.
+    ServerPlayerCommandObject values{};
+    if (read_ranged_field(player_object["volume"], "volume", 0, VOLUME_MAX, &values.volume) ==
             FieldOutcome::REJECTED ||
         read_ranged_field(player_object["output_delay_ms"], "output_delay_ms", 0,
-                          MAX_OUTPUT_DELAY_MS,
-                          &player_cmd->output_delay_ms) == FieldOutcome::REJECTED) {
+                          MAX_OUTPUT_DELAY_MS, &values.output_delay_ms) == FieldOutcome::REJECTED) {
         return ParseOutcome::REJECTED;
     }
 
-    if (auto v = read_bool_field(player_object["mute"], "mute")) {
-        player_cmd->mute = v;
+    player_cmd->command = command.value();
+    switch (command.value()) {
+        case SendspinPlayerCommand::VOLUME:
+            player_cmd->volume = values.volume;
+            break;
+        case SendspinPlayerCommand::MUTE:
+            player_cmd->mute = read_bool_field(player_object["mute"], "mute");
+            break;
+        case SendspinPlayerCommand::SET_OUTPUT_DELAY:
+            player_cmd->output_delay_ms = values.output_delay_ms;
+            break;
     }
-
     return ParseOutcome::PARSED;
 }
 
@@ -646,13 +663,14 @@ void apply_group_update_deltas(GroupUpdatePayload* current, const GroupUpdatePay
     }
 }
 
-ParseOutcome process_server_command_message(JsonObject root, ServerCommandMessage* cmd_msg) {
+ParseOutcome process_server_command_message(JsonObject root, EnumSet<SendspinPlayerCommand> taken,
+                                            ServerCommandMessage* cmd_msg) {
     if (!root["payload"]["player"].is<JsonObject>()) {
         return ParseOutcome::IGNORED;
     }
     ServerPlayerCommandObject player_cmd{};
     const ParseOutcome outcome =
-        process_server_player_command_object(root["payload"]["player"], &player_cmd);
+        process_server_player_command_object(root["payload"]["player"], taken, &player_cmd);
     if (outcome == ParseOutcome::PARSED) {
         cmd_msg->player = player_cmd;
     }
