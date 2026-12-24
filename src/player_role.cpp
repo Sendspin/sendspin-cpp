@@ -609,8 +609,8 @@ void PlayerRole::Impl::drain_events() {
 
     // --- Server command events (volume, mute, output delay) ---
     // Check each field independently since multiple command types may have been merged into one
-    // inbox slot between drain ticks. roles/player/v1.md "server/command player object": a
-    // command absent from the current supported_commands is ignored.
+    // inbox slot between drain ticks. The protocol task took each against the supported_commands
+    // the server was sent; one the consumer has withdrawn since is ignored here.
     if (have_command && cmd_msg.player.has_value()) {
         const ServerPlayerCommandObject& player_cmd = cmd_msg.player.value();
 

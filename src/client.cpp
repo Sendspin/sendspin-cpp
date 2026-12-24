@@ -1589,8 +1589,8 @@ void SendspinClient::publish_client_state(SendspinConnection* conn) {
     // after a server/activate carries them all.
     ClientStateMessage state_msg =
         client_state_for_roles(snapshot, entry->owned_roles & conn->get_active_role_mask());
-    if (this->withholds_paired_only_commands(*conn)) {
-        withhold_paired_only_commands(state_msg);
+    if (state_msg.player.has_value() && this->withholds_paired_only_commands(*conn)) {
+        withhold_paired_only_commands(state_msg.player->supported_commands);
     }
     // The client object goes to every connection, listing set_name only where it is offered.
     if (state_msg.client.has_value() && !this->offers_set_name(*conn)) {
@@ -1605,6 +1605,9 @@ void SendspinClient::publish_client_state(SendspinConnection* conn) {
     // listing it last received.
     if (conn->send_json(json) == SsErr::OK) {
         entry->set_name_listed = lists_set_name;
+        entry->player_commands_listed = state_msg.player.has_value()
+                                            ? state_msg.player->supported_commands
+                                            : EnumSet<SendspinPlayerCommand>{};
     }
 }
 
