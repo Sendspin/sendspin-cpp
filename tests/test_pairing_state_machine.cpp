@@ -2558,8 +2558,14 @@ TEST_F(PairingStateMachineTest, ARefusedActivateEndsTheAttemptBeforeIt) {
     const Row rows[] = {
         {"Control: no attempt", CODE, [](FakeConnection*) {}, {}},
         {"waiting for the gesture", CODE, enter, {Kind::FAILED, Kind::CLOSE_WINDOW}},
+        {"waiting for the gesture across a re-handshake", CODE,
+         [&](FakeConnection* conn) {
+             enter(conn);
+             this->leave_as_after_rehandshake(conn);
+         },
+         {Kind::FAILED, Kind::CLOSE_WINDOW}},
         {"code shown", CODE, show_code, {Kind::FAILED, Kind::CLEAR_CODE}},
-        {"code shown before a re-handshake", CODE,
+        {"code shown across a re-handshake", CODE,
          [&](FakeConnection* conn) {
              show_code(conn);
              this->leave_as_after_rehandshake(conn);
@@ -2571,6 +2577,8 @@ TEST_F(PairingStateMachineTest, ARefusedActivateEndsTheAttemptBeforeIt) {
         SCOPED_TRACE(row.name);
         this->build_client();
         FakeConnection* conn = this->inject_current_connection("server-a", row.method);
+        conn->set_client_hello_sent(true);
+        conn->set_server_hello_received(true);
         ASSERT_NO_FATAL_FAILURE(row.before(conn));
         this->pump();
         this->listener_.events_.clear();
