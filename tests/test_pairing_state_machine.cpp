@@ -2039,49 +2039,43 @@ TEST_F(PairingStateMachineTest, FifthFailedAttemptExhaustsTheWindowWithoutClosin
 }
 
 TEST_F(PairingStateMachineTest, CompletedPairingClosesTheWindow) {
+    struct Row {
+        const char* name;
+        SendspinPairMethod method;
+        bool closes;
+    };
+    const Row rows[] = {
+        {"the attempt the gesture admitted", SendspinPairMethod::STATIC_PAIRING_CODE, true},
+        {"Control: a pairing_psk attempt, which needs no gesture", SendspinPairMethod::PAIRING_PSK,
+         false},
+    };
     const std::string code = "13572468";
-    this->configure_static_pairing_code(code);
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        this->configure_static_pairing_code(code);
+        this->client_->confirm_pairing_window();
+        this->pump();
+        FakeConnection* conn = this->inject_current_connection("server-window-done", row.method);
+        this->enter_pairing(conn);
+        this->pump();
+        if (row.method == SendspinPairMethod::STATIC_PAIRING_CODE) {
+            ServerStandIn server;
+            ASSERT_TRUE(server.start(pairing_code_digits_prs(code),
+                                     conn->pairing_session().handshake_hash));
+            std::array<uint8_t, CPACE_TAG_SIZE> server_kc{};
+            ASSERT_NO_FATAL_FAILURE(this->drive_pair_auth(conn, server, server_kc));
+            this->send_pair_confirm(server_kc);
+        }
+        ASSERT_EQ(last_frame_type(conn->sent_text_), "client/pair-finalize");
+        EXPECT_GT(this->window_deadline(), 0)
+            << "the attempt is not a pairing until the server acks it: a server/activate arriving "
+               "here instead would persist nothing";
 
-    FakeConnection* conn =
-        this->inject_current_connection("server-window-done", SendspinPairMethod::STATIC_PAIRING_CODE);
-    this->enter_pairing(conn);
-    this->pump();
-    this->client_->confirm_pairing_window();
-    this->pump();
-    ASSERT_EQ(last_frame_type(conn->sent_text_), "client/pair-init");
-    ASSERT_GT(this->window_deadline(), 0);
-
-    ServerStandIn server;
-    ASSERT_TRUE(server.start(pairing_code_digits_prs(code), conn->pairing_session().handshake_hash));
-    std::array<uint8_t, CPACE_TAG_SIZE> server_kc{};
-    ASSERT_NO_FATAL_FAILURE(this->drive_pair_auth(conn, server, server_kc));
-    this->send_pair_confirm(server_kc);
-
-    ASSERT_EQ(last_frame_type(conn->sent_text_), "client/pair-finalize");
-    EXPECT_GT(this->window_deadline(), 0)
-        << "the attempt is not a pairing until the server acks it: a server/activate arriving "
-           "here instead would persist nothing";
-
-    this->deliver_pair_finalize_ack(conn);
-    EXPECT_EQ(this->window_deadline(), 0)
-        << "the gesture was consent to pair, and the completed pairing spent it";
-}
-
-// Control for the test above: a pairing_psk attempt needs no gesture and binds no window, so its
-// pairing leaves an open one for the attempt the operator opened it for.
-TEST_F(PairingStateMachineTest, AnUngatedPairingLeavesTheWindowOpen) {
-    this->configure_static_pairing_code("13572468");
-    this->client_->confirm_pairing_window();
-    this->pump();
-    ASSERT_GT(this->window_deadline(), 0);
-
-    FakeConnection* conn =
-        this->inject_current_connection("server-ungated", SendspinPairMethod::PAIRING_PSK);
-    this->enter_pairing(conn);
-    this->deliver_pair_finalize_ack(conn);
-
-    ASSERT_TRUE(this->listener_.fired(PairingEventKind::SUCCEEDED));
-    EXPECT_GT(this->window_deadline(), 0);
+        this->listener_.events_.clear();
+        this->deliver_pair_finalize_ack(conn);
+        ASSERT_TRUE(this->listener_.fired(PairingEventKind::SUCCEEDED));
+        EXPECT_EQ(this->window_deadline() == 0, row.closes);
+    }
 }
 
 TEST_F(PairingStateMachineTest, DroppingItsConnectionFreesTheWindowForAnother) {
@@ -3117,7 +3111,7 @@ TEST_F(PairingStateMachineTest, AFinalizeOrAbortActsOnlyOnTheAttemptItEnds) {
          After::OPERATIONAL},
         {"a finalize crossing the client's abort", PSK, time_out, PAIR_FINALIZE_JSON, {},
          std::nullopt, After::OPERATIONAL},
-        {"a finalize before client/pair-finalize", CODE, enter, PAIR_FINALIZE_JSON,
+        {"a finalize while waiting for the gesture", CODE, enter, PAIR_FINALIZE_JSON,
          {Kind::FAILED, Kind::CLOSE_WINDOW}, SendspinPairAbortReason::UNKNOWN, After::CLOSED},
         {"a second finalize", PSK, finish, PAIR_FINALIZE_JSON, {}, std::nullopt,
          After::AWAITS_REKEY},

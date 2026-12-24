@@ -180,7 +180,8 @@ enum class PairingMessageKind : uint8_t {
     PAIR_CONFIRM,   ///< server/pair-confirm: server_kc
     PAIR_FINALIZE,  ///< server/pair-finalize: acks client/pair-finalize, no fields
     MALFORMED,      ///< a pairing message, pair/abort included, failed to parse: a protocol error
-                    ///< during an attempt (silent close, no pair/abort), ignored otherwise
+                    ///< while is_pairing_in_progress() (silent close, no pair/abort), ignored
+                    ///< otherwise
 };
 
 /// @brief A parsed server pairing message, handed to ConnectionManager::on_pairing_message()
@@ -854,8 +855,9 @@ private:
         PairingDropAction drop_action, SendspinPairAbortReason public_reason,
         SendspinGoodbyeReason goodbye_reason = SendspinGoodbyeReason::UNAUTHORIZED);
 
-    /// @brief Handles a server pairing message: discards it with no attempt in progress, and
-    /// otherwise advances the attempt. `conn` must be non-null.
+    /// @brief Handles a server pairing message: discards it unless is_pairing_in_progress(), which
+    /// covers an attempt still waiting for the pairing-window gesture, and otherwise advances the
+    /// attempt or closes on a message out of sequence. `conn` must be non-null.
     void handle_pairing_message(SendspinConnection* conn, const ServerPairingMessage& message);
 
     /// @brief Handles PairingMessageKind::PAIR_INIT: begins a round (pairing.md "Rounds"),

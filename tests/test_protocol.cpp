@@ -2580,7 +2580,7 @@ TEST(Protocol, PairAbortMessageWithoutARecognizedReason) {
         {"missing", "{}", false},
         {"null", R"({"reason":null})", false},
         {"not a string", R"({"reason":5})", false},
-        {"unrecognized", R"({"reason":"not_a_reason"})", true},
+        {"Control: unrecognized", R"({"reason":"not_a_reason"})", true},
     };
     for (const Row& row : rows) {
         SCOPED_TRACE(row.name);
