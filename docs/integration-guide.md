@@ -76,8 +76,7 @@ name even if its write was rejected; one with a different provider loads the nam
 A server can rename the client only once it has activated a role the client supports (one of
 `config.application_roles` included), and only on a paired session once the client holds a pairing
 record (see [Paired Sessions](#paired-sessions)); any other `set_name` is ignored. Where it is
-offered, a name over 64 bytes closes the connection (messaging.md "Out-of-range values"), and one
-holding a control character other than `\b`, `\f`, `\n`, `\r` and `\t` is ignored.
+offered, a name over 64 bytes closes the connection (messaging.md "Out-of-range values").
 
 With the setting in effect, `start()` fails when `client/hello` would not fit its 16384 bytes with
 the longest name a server can set.
@@ -268,19 +267,19 @@ Every string the library hands you from a server is that server's own text: `Tra
 fields (`artwork_url` among them), `GroupState::group_name`, `ServerInformation::name`, a name a
 server set (`SendspinClient::name()`, `on_name_changed()`) and, with the message trace, each traced
 message's `plaintext`. With unpaired access on, any server on the network can send it. The library
-bounds each field and checks that it is UTF-8, but does not filter its characters, so it may hold
-control characters (ESC, CR, LF, the C1 controls such as U+009B) and embedded NULs. Before you use
-one:
+bounds each field and checks that it is UTF-8, except `plaintext`, which is traced as it arrived. In
+the others, `artwork_url` aside, it also replaces each control character with a space (U+0000-U+001F
+and U+007F) or two (U+0080-U+009F), but it escapes nothing. Before you use one:
 
-- Escape it before writing it to a terminal or a log. Written as it is, an ESC or a C1 CSI starts
-  an escape sequence that can recolor or rewrite earlier output, set the window title, write the
+- Escape it for whatever shows it: HTML-escape it for a web page, never act on links or markup in
+  it, and drop or replace what a display cannot draw.
+- Escape `artwork_url` and `plaintext` before writing them to a terminal or a log: they may hold
+  control characters and embedded NULs. Written as it is, an ESC or a C1 CSI (U+009B) starts an
+  escape sequence that can recolor or rewrite earlier output, set the window title, write the
   clipboard or plant a link, and a CR or LF forges a log line of its own. Replace every C0 control,
   DEL and C1 control with a visible form such as `\x1b`, as `escape_for_terminal()` in
-  `examples/common/terminal_text.h` does. Escape for whatever else shows it too: HTML-escape it for
-  a web page, and drop or replace what a display cannot draw.
-- Treat each view as length-delimited bytes, not a C string. An embedded NUL cuts a `c_str()`
-  short, and a `%s` or `%.*s` stops at it whatever its precision: escape the whole view first
-  (the NUL becomes `\x00`), then print the escaped text with `%.*s` and its size.
+  `examples/common/terminal_text.h` does, and only then print with `%.*s`, which stops at a NUL.
+- Treat each view as length-delimited bytes, not a C string: no NUL need follow it.
 - Check `artwork_url` before fetching it: accept only the schemes you fetch (`http`, `https`) and
   only a host you expect, such as the server's own address. Otherwise a server can point the device
   at any host it can reach, a router's or another device's admin page among them. Turn redirects

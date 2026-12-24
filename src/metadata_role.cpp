@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "audio_stream_info.h"
+#include "inline_text.h"
 #include "metadata_role_impl.h"
 #include "platform/time.h"
 #include "protocol_messages.h"
@@ -169,7 +170,13 @@ void MetadataRole::Impl::fill_place(MetadataStateBuffer& place, const MetadataSt
         const uint16_t size = parsed.payload.text_sizes[i].value_or(0);
         if (size > 0) {
             // At most the field's cap, the room the layout gives it
-            std::memcpy(block + this->layout.offsets[i], parsed.text[i], size);
+            char* const text = block + this->layout.offsets[i];
+            std::memcpy(text, parsed.text[i], size);
+            // roles/metadata/v1.md "server/state metadata object": every text field but
+            // artwork_url is plain text
+            if (static_cast<MetadataField>(i) != MetadataField::ARTWORK_URL) {
+                replace_control_characters({text, size});
+            }
         }
     }
 }
