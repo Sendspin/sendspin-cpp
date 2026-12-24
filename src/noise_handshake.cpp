@@ -23,6 +23,7 @@
 #include "platform/json_arena.h"
 #include "platform/logging.h"
 #include "platform/memory.h"
+#include "protocol_messages.h"
 #include <ArduinoJson.h>
 
 #include <algorithm>
@@ -369,7 +370,7 @@ HandshakeFrameResult NoiseHandshake::on_text_frame(
         awaiting_server_init ? "awaiting server/init" : "awaiting noise/handshake msg1";
     const char* expected_type = awaiting_server_init ? "server/init" : "noise/handshake";
 
-    int version = 0;
+    int64_t version = 0;
     IdText server_id;
     std::optional<PlatformBuffer> msg1_bytes;
     const bool expected = frame.extract([&](JsonObjectConst root) {
@@ -388,7 +389,7 @@ HandshakeFrameResult NoiseHandshake::on_text_frame(
             return false;
         }
         if (awaiting_server_init) {
-            version = root["payload"]["version"] | 0;
+            version = integer_from_wire(root["payload"]["version"]).value_or(0);
             // Refused when longer than a peer_id, leaving it empty for handle_server_init() to
             // reject.
             (void)server_id.assign(root["payload"]["server_id"] | std::string_view(""));
@@ -424,11 +425,11 @@ HandshakeFrameResult NoiseHandshake::on_text_frame(
 // Private: handle server/init
 // ============================================================================
 
-bool NoiseHandshake::handle_server_init(int version, const IdText& server_id,
+bool NoiseHandshake::handle_server_init(int64_t version, const IdText& server_id,
                                         std::string_view text) {
     if (version != PROTOCOL_VERSION) {
-        SS_LOGE(TAG, "handle_server_init: unsupported version %d (expected %d)", version,
-                PROTOCOL_VERSION);
+        SS_LOGE(TAG, "handle_server_init: unsupported version %lld (expected %d)",
+                static_cast<long long>(version), PROTOCOL_VERSION);
         return false;
     }
 
