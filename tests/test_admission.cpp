@@ -579,11 +579,9 @@ TEST(WithholdPairedOnlyCommands, LeavesOutOnlyThePairedOnlyCommands) {
     };
     for (const Row& row : rows) {
         SCOPED_TRACE(row.name);
-        ClientStateMessage msg;
-        msg.player = ClientPlayerStateObject{};
-        msg.player->supported_commands = row.listed;
-        withhold_paired_only_commands(msg);
-        EXPECT_EQ(msg.player->supported_commands, row.kept);
+        Commands commands = row.listed;
+        withhold_paired_only_commands(commands);
+        EXPECT_EQ(commands, row.kept);
     }
 }
 

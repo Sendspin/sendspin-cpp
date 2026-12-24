@@ -750,7 +750,7 @@ enum class FieldOutcome : uint8_t {
 
 /// @brief What a parser made of a message or of one role object in it
 enum class ParseOutcome : uint8_t {
-    IGNORED,   ///< Absent, or malformed (logged): not applied
+    IGNORED,   ///< Absent, malformed or a command not taken (logged): not applied
     PARSED,    ///< Parsed
     REJECTED,  ///< A field outside its limit: the client closes the connection
 };
@@ -1066,13 +1066,10 @@ inline ClientStateMessage client_state_for_roles(const ClientStateMessage& snaps
     return msg;
 }
 
-/// @brief Removes from `msg` the commands a client that holds a pairing record lists only on
+/// @brief Removes from `commands` those a client that holds a pairing record offers only on
 /// paired sessions (roles/player/v1.md "Output delay"): set_output_delay
-/// @param msg One connection's client/state, as client_state_for_roles() built it.
-inline void withhold_paired_only_commands(ClientStateMessage& msg) {
-    if (msg.player.has_value()) {
-        msg.player->supported_commands.erase(SendspinPlayerCommand::SET_OUTPUT_DELAY);
-    }
+inline void withhold_paired_only_commands(EnumSet<SendspinPlayerCommand>& commands) {
+    commands.erase(SendspinPlayerCommand::SET_OUTPUT_DELAY);
 }
 
 /// @brief Outgoing client-stream/start message announcing the source's input stream format
@@ -1257,7 +1254,9 @@ bool process_group_update_message(JsonObject root, GroupUpdateMessage* group_msg
 void apply_group_update_deltas(GroupUpdatePayload* current, const GroupUpdatePayload& updates);
 
 /// @brief Parses the player section of a server/command JSON message into the provided struct
-ParseOutcome process_server_command_message(JsonObject root, ServerCommandMessage* cmd_msg);
+/// @param taken The commands the connection takes; any other is IGNORED, whatever its values.
+ParseOutcome process_server_command_message(JsonObject root, EnumSet<SendspinPlayerCommand> taken,
+                                            ServerCommandMessage* cmd_msg);
 
 /// @brief Parses the source section of a server/command JSON message; false when the section
 /// is absent or invalid
