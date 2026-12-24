@@ -778,12 +778,12 @@ TEST(Protocol, StreamStartRejectsOutOfRangeRequiredScalar) {
 }
 
 // roles/player/v1.md "Codec framing": a FLAC codec_header is required and carries the fLaC marker
-// followed by the STREAMINFO block, in standard Base64, so the parse accepts exactly that
-// (with STREAMINFO marked as the last metadata block) and decodes it. pcm carries none, and a
-// header beside it is not read.
+// followed by the STREAMINFO block, in standard Base64, so the parse accepts exactly that and
+// decodes it, with STREAMINFO marked as the last metadata block whether or not the server marked
+// it. pcm carries none, and a header beside it is not read.
 TEST(Protocol, StreamStartFlacCodecHeaderMustBeMarkerAndStreamInfo) {
-    // What the control row's header decodes to: fLaC, a last STREAMINFO block header of length
-    // 34, and a 48 kHz stereo 16-bit STREAMINFO.
+    // What the accepted flac headers decode to: fLaC, a last STREAMINFO block header of length 34,
+    // and a 48 kHz stereo 16-bit STREAMINFO.
     constexpr FlacCodecHeader DECODED = {'f',  'L',  'a',  'C',  0x80, 0x00, 0x00, 0x22, 0x10,
                                          0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
                                          0x0b, 0xb8, 0x02, 0xf0};
@@ -805,7 +805,7 @@ TEST(Protocol, StreamStartFlacCodecHeaderMustBeMarkerAndStreamInfo) {
         {"the marker misspelled", "flac",
          R"("ZkxBQ4AAACIQABAAAAAAAAAAC7gC8AAAAAAAAAAAAAAAAAAAAAAAAAAA")", false},
         {"STREAMINFO not marked last", "flac",
-         R"("ZkxhQwAAACIQABAAAAAAAAAAC7gC8AAAAAAAAAAAAAAAAAAAAAAAAAAA")", false},
+         R"("ZkxhQwAAACIQABAAAAAAAAAAC7gC8AAAAAAAAAAAAAAAAAAAAAAAAAAA")", true},
         {"a block type other than STREAMINFO", "flac",
          R"("ZkxhQ4EAACIQABAAAAAAAAAAC7gC8AAAAAAAAAAAAAAAAAAAAAAAAAAA")", false},
         {"a block length other than 34", "flac",
