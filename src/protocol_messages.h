@@ -54,6 +54,18 @@ class SendspinArenaAllocator;
 // Internal protocol types
 // ============================================================================
 
+/// @brief The enumerator whose to_cstr() is `text`, of those from 0 to `Last`; nullopt if none is
+template <auto Last>
+std::optional<decltype(Last)> enum_from_string(std::string_view text) {
+    for (uint8_t i = 0; i <= static_cast<uint8_t>(Last); ++i) {
+        const auto value = static_cast<decltype(Last)>(i);
+        if (text == to_cstr(value)) {
+            return value;
+        }
+    }
+    return std::nullopt;
+}
+
 /// @brief Longest friendly name, in UTF-8 bytes: messaging.md "server/hello" and "client/hello"
 /// cap `name`, "client/hello" each `device_info` string and "group/update" `group_name` at 64
 /// bytes.
@@ -205,13 +217,8 @@ static constexpr uint16_t ALL_ROLES_MASK =
 /// version that was active: a client offered `player@v1` that is handed `player@v2` implements
 /// neither the new version's behavior nor, any longer, the old one's.
 inline std::optional<SendspinRole> role_from_string(std::string_view name) {
-    for (uint8_t i = 0; i < static_cast<uint8_t>(SendspinRole::COUNT); ++i) {
-        const auto role = static_cast<SendspinRole>(i);
-        if (name == to_cstr(role)) {
-            return role;
-        }
-    }
-    return std::nullopt;
+    constexpr auto LAST = static_cast<SendspinRole>(static_cast<uint8_t>(SendspinRole::COUNT) - 1);
+    return enum_from_string<LAST>(name);
 }
 
 /// @brief Longest role-version identifier, in bytes (README.md "Role versioning")
@@ -302,13 +309,7 @@ inline const char* to_cstr(SendspinActivity activity) {
 
 /// @brief Parses a wire string into a SendspinActivity; nullopt if unrecognized
 inline std::optional<SendspinActivity> activity_from_string(std::string_view str) {
-    if (str == "playback") {
-        return SendspinActivity::PLAYBACK;
-    }
-    if (str == "pairing") {
-        return SendspinActivity::PAIRING;
-    }
-    return std::nullopt;
+    return enum_from_string<SendspinActivity::PAIRING>(str);
 }
 
 /// @brief The activities a server/activate declares: a set, its members unordered and unique
@@ -337,16 +338,7 @@ inline const char* to_cstr(SendspinPairMethod method) {
 
 /// @brief Parses a wire string into a SendspinPairMethod; nullopt if unrecognized
 inline std::optional<SendspinPairMethod> pair_method_from_string(std::string_view str) {
-    if (str == "pairing_psk") {
-        return SendspinPairMethod::PAIRING_PSK;
-    }
-    if (str == "dynamic_pairing_code") {
-        return SendspinPairMethod::DYNAMIC_PAIRING_CODE;
-    }
-    if (str == "static_pairing_code") {
-        return SendspinPairMethod::STATIC_PAIRING_CODE;
-    }
-    return std::nullopt;
+    return enum_from_string<SendspinPairMethod::STATIC_PAIRING_CODE>(str);
 }
 
 /// @brief Protocol wire string for an emission format ("digits" or "qr_code")
@@ -364,13 +356,7 @@ inline const char* to_cstr(SendspinPairingCodeFormat format) {
 /// @brief Parses a wire string into a pairing-code emission format; nullopt if unrecognized
 inline std::optional<SendspinPairingCodeFormat> pairing_code_format_from_string(
     std::string_view str) {
-    if (str == "digits") {
-        return SendspinPairingCodeFormat::DIGITS;
-    }
-    if (str == "qr_code") {
-        return SendspinPairingCodeFormat::QR_CODE;
-    }
-    return std::nullopt;
+    return enum_from_string<SendspinPairingCodeFormat::QR_CODE>(str);
 }
 
 /// @brief Protocol wire string for an out-channel ("display" or "speaker")
@@ -434,22 +420,7 @@ inline SendspinPairAbortReason to_public_abort_reason(PairAbortReason reason) {
 
 /// @brief Parses a wire string into a PairAbortReason; nullopt if unrecognized
 inline std::optional<PairAbortReason> pair_abort_reason_from_string(std::string_view str) {
-    if (str == "attempt_timeout") {
-        return PairAbortReason::ATTEMPT_TIMEOUT;
-    }
-    if (str == "concurrent_attempt") {
-        return PairAbortReason::CONCURRENT_ATTEMPT;
-    }
-    if (str == "method_not_supported") {
-        return PairAbortReason::METHOD_NOT_SUPPORTED;
-    }
-    if (str == "pairing_code_mismatch") {
-        return PairAbortReason::PAIRING_CODE_MISMATCH;
-    }
-    if (str == "user_cancelled") {
-        return PairAbortReason::USER_CANCELLED;
-    }
-    return std::nullopt;
+    return enum_from_string<PairAbortReason::USER_CANCELLED>(str);
 }
 
 // ============================================================================
@@ -492,13 +463,7 @@ inline const char* to_cstr(SendspinPlaybackState state) {
 }
 
 inline std::optional<SendspinPlaybackState> playback_state_from_string(std::string_view str) {
-    if (str == "playing") {
-        return SendspinPlaybackState::PLAYING;
-    }
-    if (str == "stopped") {
-        return SendspinPlaybackState::STOPPED;
-    }
-    return std::nullopt;
+    return enum_from_string<SendspinPlaybackState::STOPPED>(str);
 }
 
 /// @brief Optional hardware and software identity fields sent in client/hello messages, viewing
@@ -526,16 +491,7 @@ inline const char* to_cstr(SendspinCodecFormat format) {
 }
 
 inline std::optional<SendspinCodecFormat> codec_format_from_string(std::string_view str) {
-    if (str == "flac") {
-        return SendspinCodecFormat::FLAC;
-    }
-    if (str == "opus") {
-        return SendspinCodecFormat::OPUS;
-    }
-    if (str == "pcm") {
-        return SendspinCodecFormat::PCM;
-    }
-    return std::nullopt;
+    return enum_from_string<SendspinCodecFormat::PCM>(str);
 }
 
 inline const char* to_cstr(SendspinPlayerCommand cmd) {
@@ -552,16 +508,7 @@ inline const char* to_cstr(SendspinPlayerCommand cmd) {
 }
 
 inline std::optional<SendspinPlayerCommand> player_command_from_string(std::string_view str) {
-    if (str == "volume") {
-        return SendspinPlayerCommand::VOLUME;
-    }
-    if (str == "mute") {
-        return SendspinPlayerCommand::MUTE;
-    }
-    if (str == "set_output_delay") {
-        return SendspinPlayerCommand::SET_OUTPUT_DELAY;
-    }
-    return std::nullopt;
+    return enum_from_string<SendspinPlayerCommand::SET_OUTPUT_DELAY>(str);
 }
 
 /// @brief Player capabilities advertised to the server during the hello handshake, viewing the
@@ -656,52 +603,7 @@ inline const char* to_cstr(SendspinControllerCommand cmd) {
 
 inline std::optional<SendspinControllerCommand> controller_command_from_string(
     std::string_view str) {
-    if (str == "play") {
-        return SendspinControllerCommand::PLAY;
-    }
-    if (str == "pause") {
-        return SendspinControllerCommand::PAUSE;
-    }
-    if (str == "stop") {
-        return SendspinControllerCommand::STOP;
-    }
-    if (str == "next") {
-        return SendspinControllerCommand::NEXT;
-    }
-    if (str == "previous") {
-        return SendspinControllerCommand::PREVIOUS;
-    }
-    if (str == "volume") {
-        return SendspinControllerCommand::VOLUME;
-    }
-    if (str == "mute") {
-        return SendspinControllerCommand::MUTE;
-    }
-    if (str == "repeat_off") {
-        return SendspinControllerCommand::REPEAT_OFF;
-    }
-    if (str == "repeat_one") {
-        return SendspinControllerCommand::REPEAT_ONE;
-    }
-    if (str == "repeat_all") {
-        return SendspinControllerCommand::REPEAT_ALL;
-    }
-    if (str == "shuffle") {
-        return SendspinControllerCommand::SHUFFLE;
-    }
-    if (str == "unshuffle") {
-        return SendspinControllerCommand::UNSHUFFLE;
-    }
-    if (str == "switch") {
-        return SendspinControllerCommand::SWITCH;
-    }
-    if (str == "seek") {
-        return SendspinControllerCommand::SEEK;
-    }
-    if (str == "seek_relative") {
-        return SendspinControllerCommand::SEEK_RELATIVE;
-    }
-    return std::nullopt;
+    return enum_from_string<SendspinControllerCommand::SEEK_RELATIVE>(str);
 }
 
 inline const char* to_cstr(SendspinRepeatMode mode) {
@@ -718,16 +620,7 @@ inline const char* to_cstr(SendspinRepeatMode mode) {
 }
 
 inline std::optional<SendspinRepeatMode> repeat_mode_from_string(std::string_view str) {
-    if (str == "off") {
-        return SendspinRepeatMode::OFF;
-    }
-    if (str == "one") {
-        return SendspinRepeatMode::ONE;
-    }
-    if (str == "all") {
-        return SendspinRepeatMode::ALL;
-    }
-    return std::nullopt;
+    return enum_from_string<SendspinRepeatMode::ALL>(str);
 }
 
 // Every controller command, SEEK_RELATIVE (the last) included, is a ControllerCommandSet member
@@ -876,13 +769,7 @@ inline const char* to_cstr(SendspinImageFormat format) {
 }
 
 inline std::optional<SendspinImageFormat> image_format_from_string(std::string_view str) {
-    if (str == "jpeg") {
-        return SendspinImageFormat::JPEG;
-    }
-    if (str == "png") {
-        return SendspinImageFormat::PNG;
-    }
-    return std::nullopt;
+    return enum_from_string<SendspinImageFormat::PNG>(str);
 }
 
 inline const char* to_cstr(SendspinImageSource source) {
@@ -898,16 +785,7 @@ inline const char* to_cstr(SendspinImageSource source) {
 }
 
 inline std::optional<SendspinImageSource> image_source_from_string(std::string_view str) {
-    if (str == "album") {
-        return SendspinImageSource::ALBUM;
-    }
-    if (str == "artist") {
-        return SendspinImageSource::ARTIST;
-    }
-    if (str == "none") {
-        return SendspinImageSource::NONE;
-    }
-    return std::nullopt;
+    return enum_from_string<SendspinImageSource::NONE>(str);
 }
 
 /// @brief Format and resolution the client wants for a single artwork channel
@@ -979,22 +857,7 @@ inline const char* to_cstr(VisualizerDataType type) {
 }
 
 inline std::optional<VisualizerDataType> visualizer_data_type_from_string(std::string_view str) {
-    if (str == "beat") {
-        return VisualizerDataType::BEAT;
-    }
-    if (str == "loudness") {
-        return VisualizerDataType::LOUDNESS;
-    }
-    if (str == "f_peak") {
-        return VisualizerDataType::F_PEAK;
-    }
-    if (str == "spectrum") {
-        return VisualizerDataType::SPECTRUM;
-    }
-    if (str == "peak") {
-        return VisualizerDataType::PEAK;
-    }
-    return std::nullopt;
+    return enum_from_string<VisualizerDataType::PEAK>(str);
 }
 
 inline const char* to_cstr(VisualizerSpectrumScale scale) {
@@ -1012,16 +875,7 @@ inline const char* to_cstr(VisualizerSpectrumScale scale) {
 
 inline std::optional<VisualizerSpectrumScale> visualizer_spectrum_scale_from_string(
     std::string_view str) {
-    if (str == "mel") {
-        return VisualizerSpectrumScale::MEL;
-    }
-    if (str == "log") {
-        return VisualizerSpectrumScale::LOG;
-    }
-    if (str == "lin") {
-        return VisualizerSpectrumScale::LIN;
-    }
-    return std::nullopt;
+    return enum_from_string<VisualizerSpectrumScale::LIN>(str);
 }
 
 // Every visualizer type, PEAK (the last) included, is an EnumSet<VisualizerDataType> member
@@ -1100,10 +954,7 @@ inline const char* to_cstr(ClientCommand command) {
 }
 
 inline std::optional<ClientCommand> client_command_from_string(std::string_view str) {
-    if (str == "set_name") {
-        return ClientCommand::SET_NAME;
-    }
-    return std::nullopt;
+    return enum_from_string<ClientCommand::SET_NAME>(str);
 }
 
 /// @brief The client object of client/state (messaging.md "client/state")
@@ -1538,17 +1389,17 @@ bool process_pair_abort_message(JsonObject root, PairAbortMessage* abort_msg);
 
 /// @brief Parses a server/pair-init JSON message into the provided struct.
 /// Validates base64url encoding and decoded length of nonce_A (must be 32 bytes).
-/// @param payload [out] Struct to populate; nullptr for validation-only.
+/// @param payload [out] Struct to populate.
 bool process_server_pair_init_message(JsonObject root, ServerPairInitPayload* payload);
 
 /// @brief Parses a server/pair-auth JSON message into the provided struct.
 /// Validates base64url encoding and decoded length of pake_msg_1 (must be 32 bytes).
-/// @param payload [out] Struct to populate; nullptr for validation-only.
+/// @param payload [out] Struct to populate.
 bool process_server_pair_auth_message(JsonObject root, ServerPairAuthPayload* payload);
 
 /// @brief Parses a server/pair-confirm JSON message into the provided struct.
 /// Validates base64url encoding and decoded length of server_kc (must be 64 bytes).
-/// @param payload [out] Struct to populate; nullptr for validation-only.
+/// @param payload [out] Struct to populate.
 bool process_server_pair_confirm_message(JsonObject root, ServerPairConfirmPayload* payload);
 
 /// @brief Builds a client/pair-pending message.
