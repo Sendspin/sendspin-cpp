@@ -820,10 +820,8 @@ private:
         const char* type = doc["type"] | "";
 
         if (std::strcmp(type, "client/goodbye") == 0) {
-            // A goodbye in CLEARTEXT, before any Noise transport exists: the client rejected the
-            // connection at accept (a full nursery), so it never installed a handshake driver and
-            // send_json() fell back to a plain text frame. The encrypted counterpart of this
-            // branch lives in handle_binary().
+            // A goodbye in CLEARTEXT, which messaging.md "Communication" forbids: recorded like the
+            // encrypted one in handle_binary(), so a test that expects none sees it.
             std::lock_guard<std::mutex> glock(this->goodbye_mutex_);
             this->goodbye_reason_ = doc["payload"]["reason"] | "";
             return;

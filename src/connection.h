@@ -76,8 +76,8 @@ public:
     /// processing)
     virtual void start() = 0;
 
-    /// @brief Sends a goodbye message, then closes the transport, whether or not the send
-    /// succeeded. Protocol task only, like every send on a connection.
+    /// @brief Sends a goodbye message (send_goodbye_reason()), then closes the transport, whether
+    /// or not one was sent. Protocol task only, like every send on a connection.
     /// @param reason The reason for disconnecting (e.g., shutdown, another server).
     virtual void disconnect(SendspinGoodbyeReason reason) = 0;
 
@@ -321,9 +321,11 @@ public:
     /// @return SsErr::OK if queued/sent, error code otherwise.
     virtual SsErr send_binary_message(const uint8_t* data, size_t len) = 0;
 
-    /// @brief Sends a goodbye message.
+    /// @brief Sends a goodbye message, always encrypted: messaging.md "Communication" allows none
+    /// before the initial Noise handshake has completed, so until then nothing is sent.
     /// @param reason The reason for disconnecting.
-    /// @return SsErr::OK if queued/sent, error code otherwise.
+    /// @return SsErr::OK if queued/sent, INVALID_STATE before the handshake has completed, another
+    ///         error code otherwise.
     SsErr send_goodbye_reason(SendspinGoodbyeReason reason);
 
     /// @brief Closes the connection without sending any application-level message.

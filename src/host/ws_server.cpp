@@ -251,8 +251,7 @@ bool SendspinWsServer::start(bool /*task_stack_in_psram*/, unsigned /*task_prior
                     // The WebSocket upgrade completed: this is where the connection comes
                     // into existence for the rest of the library. Delivering here (rather
                     // than at accept) means the manager never has to reason about sockets
-                    // that might not speak WebSocket, and a rejection's goodbye reaches the
-                    // peer because the session is already Open.
+                    // that might not speak WebSocket.
                     auto self_ws = weak_ws.lock();
                     if (!self_ws) {
                         return;

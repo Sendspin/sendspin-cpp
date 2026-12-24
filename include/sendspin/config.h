@@ -129,9 +129,9 @@ struct SendspinTracedMessage {
     /// Identifies the connection; never 0
     uint32_t connection_id{0};
     SendspinTraceDirection direction{SendspinTraceDirection::INBOUND};
-    /// False for a cleartext text frame (the handshake, or a message sent before the transport is
-    /// up); true for a transport message, type byte first. Inbound messages are traced once
-    /// reassembled; outbound ones always fit one frame.
+    /// False for a cleartext text frame (the handshake, or whatever else a server sends before
+    /// it completes); true for a transport message, type byte first. Inbound messages are traced
+    /// once reassembled; outbound ones always fit one frame.
     bool binary{false};
     /// Inbound: the receive stamp; outbound: just before encryption or the cleartext send. On the
     /// clock SendspinClient::get_client_time() converts to.
@@ -316,9 +316,9 @@ struct SendspinClientConfig {
 
     /// @brief Default maximum simultaneous inbound connections: one established connection, two
     /// unproven connections awaiting the hello handshake (the manager's nursery capacity), and
-    /// one spare so a surplus peer can still be accepted long enough to receive a graceful
-    /// client/goodbye. Values below this trade that goodbye for a transport-level refusal at
-    /// accept (on ESP the surplus peer waits unanswered in the TCP backlog instead).
+    /// one spare so a surplus peer can still be accepted and closed at once. Values below this
+    /// trade that close for a transport-level refusal at accept (on ESP the surplus peer waits
+    /// unanswered in the TCP backlog instead).
     static constexpr uint8_t DEFAULT_SERVER_MAX_CONNECTIONS = 4U;
 
     /// @brief Maximum simultaneous inbound connections, clamped to 7 on ESP

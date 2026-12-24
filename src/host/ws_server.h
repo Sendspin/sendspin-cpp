@@ -84,7 +84,7 @@ public:
 
     /// @brief Sets the maximum number of simultaneous client connections
     /// The default supports handoff plus graceful rejection: one established connection, the
-    /// manager's nursery, and one spare socket so a surplus peer can receive a goodbye (see
+    /// manager's nursery, and one spare socket so a surplus peer can be closed at once (see
     /// ConnectionManager::NURSERY_CAPACITY's socket-budget invariant). Enforced by IXWebSocket
     /// at accept.
     void set_max_connections(uint8_t max_connections) {

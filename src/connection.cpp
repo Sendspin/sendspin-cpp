@@ -85,9 +85,10 @@ void SendspinConnection::wake_protocol_task() const {
 // ============================================================================
 
 SsErr SendspinConnection::send_goodbye_reason(SendspinGoodbyeReason reason) {
-    // Routed through send_json() so it is encrypted once the Noise transport is active. A
-    // goodbye can precede the hello (e.g., when rejecting an excess connection before the
-    // handshake finishes).
+    // Before the handshake send_json() sends in cleartext, which is meant for msg2 alone.
+    if (!this->noise_transport_.is_active()) {
+        return SsErr::INVALID_STATE;
+    }
     JsonDocument goodbye = make_json_document(*this->json_arena_);
     build_client_goodbye_message(reason, goodbye);
     return this->send_json(goodbye);

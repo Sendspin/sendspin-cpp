@@ -54,6 +54,7 @@
 
 #include <ArduinoJson.h>
 #include <gtest/gtest.h>
+#include <ixwebsocket/IXWebSocket.h>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -98,6 +99,7 @@ namespace {
 // 19031-19051.
 constexpr uint16_t RESTART_TEST_PORT = 19061;
 constexpr uint16_t NURSERY_GOODBYE_TEST_PORT = 19062;
+constexpr uint16_t ESTABLISH_REAP_TEST_PORT = 19109;
 constexpr uint16_t STREAM_TEST_PORT = 19063;
 constexpr uint16_t CALLBACK_TEST_PORT = 19064;
 constexpr uint16_t DESTRUCTOR_TEST_PORT = 19065;
@@ -327,7 +329,8 @@ TEST(ClientLifecycle, ProviderSetBetweenStopAndStartIsHonored) {
 
 // A peer still in the nursery (it handshook and answered the hello but never activated) gets the
 // same goodbye and close as the established one, so no peer is left to discover the shutdown by
-// timeout.
+// timeout. One that has not completed the Noise handshake gets the close alone: messaging.md
+// "Communication" allows a goodbye only once the handshake has completed.
 TEST(ClientLifecycle, StopGoodbyesNurseryPeersToo) {
     PairedClientBundle bundle(make_config(NURSERY_GOODBYE_TEST_PORT));
     SendspinClient& client = bundle.client();
@@ -346,11 +349,67 @@ TEST(ClientLifecycle, StopGoodbyesNurseryPeersToo) {
                              std::string(SENTINEL_PSK_ID), SENTINEL_PSK, mute_options);
     pump_until(client, [&] { return mute.client_hello_count() > 0; });
 
+    // A bare WebSocket peer that never answers client/init, so its handshake never completes.
+    std::atomic<int> unproven_messages{0};
+    std::atomic<bool> unproven_closed{false};
+    ix::WebSocket unproven;
+    unproven.setUrl(server_url(NURSERY_GOODBYE_TEST_PORT));
+    unproven.setDisabledDefaultHeaders({"Origin"});  // as FakeEncryptedServer
+    unproven.disableAutomaticReconnection();
+    unproven.setOnMessageCallback([&](const ix::WebSocketMessagePtr& msg) {
+        if (msg->type == ix::WebSocketMessageType::Message) {
+            unproven_messages.fetch_add(1);
+        } else if (msg->type == ix::WebSocketMessageType::Close) {
+            unproven_closed.store(true);
+        }
+    });
+    unproven.start();
+    pump_until(client, [&] { return unproven_messages.load() > 0; });
+
     client.stop();
 
-    wait_until([&] { return established->closed() && mute.closed(); });
+    wait_until([&] { return established->closed() && mute.closed() && unproven_closed.load(); });
     EXPECT_EQ(established->goodbye_reason().value_or(""), "shutdown");
     EXPECT_EQ(mute.goodbye_reason().value_or(""), "shutdown");
+    EXPECT_EQ(unproven_messages.load(), 1) << "only client/init may precede the handshake";
+}
+
+// A peer that completes the handshake but never activates is closed at the establish deadline
+// without a goodbye: no reason in messaging.md "client/goodbye" describes one that was only slow.
+// The test thread plays the protocol task, so scan_nursery() is handed the deadline as its clock.
+TEST(ClientLifecycle, TheEstablishDeadlineClosesWithoutAGoodbye) {
+    struct Row {
+        const char* name;
+        bool deadline;
+        std::optional<std::string> goodbye;
+    };
+    const Row rows[] = {
+        {"the establish deadline", true, std::nullopt},
+        {"Control: disconnect()", false, "user_request"},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        PairedClientBundle bundle(make_config(ESTABLISH_REAP_TEST_PORT));
+        SendspinClient& client = bundle.client();
+        ASSERT_TRUE(bundle.start());
+        FakeEncryptedServerOptions options;
+        options.suppress_activate = true;
+        auto peer = connect_paired_server(bundle.peer, ESTABLISH_REAP_TEST_PORT, options);
+        pump_until(client, [&] { return peer->client_hello_count() > 0; });
+
+        client.protocol_task_->stop();
+        ConnectionManager& manager = *client.connection_manager_;
+        if (row.deadline) {
+            (void) manager.scan_nursery(platform_time_us() + NURSERY_ESTABLISH_TIMEOUT_US);
+        } else {
+            manager.disconnect(SendspinGoodbyeReason::USER_REQUEST);
+        }
+        // No timeout: a peer left open hangs here, and the watchdog names the test.
+        wait_until([&] { return peer->closed(); });
+        EXPECT_EQ(peer->goodbye_reason(), row.goodbye);
+
+        client.stop();
+    }
 }
 
 // With a stream playing, stop() ends it (on_stream_end() fires before stop() returns, paired with
@@ -1734,19 +1793,19 @@ size_t queued_commands(ProtocolTask& task) {
 }
 
 // A peer the server delivers while stop() is under way is refused, never given a nursery slot.
-// One queued as an accept before admission closed is refused by the protocol task's final tick
-// with a client/goodbye of reason shutdown; one delivered after admission closed is refused at
-// its push (ProtocolTask::close_accepts(), which ConnectionManager::close_admission() calls), so
-// its transport closes it without a goodbye and nothing is left queued for stop() to refuse. The
-// test thread plays the protocol task, so the accept provably sits in the queue when admission
-// closes, and the final tick releases the refused connection rather than keeping it beside the
-// shutdown pass's. The open row is the control: the same queued accept is admitted and owed no
-// goodbye.
+// One queued as an accept before admission closed is refused by the protocol task's final tick;
+// one delivered after admission closed is refused at its push (ProtocolTask::close_accepts(),
+// which ConnectionManager::close_admission() calls), so its transport closes it and nothing is
+// left queued for stop() to refuse. Either way its handshake has not begun, so it is closed with
+// no goodbye. The test thread plays the protocol task, so the accept provably sits in the queue
+// when admission closes, and the final tick releases the refused connection rather than keeping
+// it beside the shutdown pass's. The open row is the control: the same queued accept is admitted
+// and stays open.
 // The nursery-full rejection is covered by ConnectionLifecycle.FullNurseryOfLivePeersRejectsNewcomer.
-// Each row connects a real peer, and the Control row watches 200 ms for a goodbye that must not
+// Each row connects a real peer, and the Control row watches 200 ms for a close that must not
 // come, so the table takes most of a second. closing_ is read to see an accept refused at stop()
 // released at once, not held until finish_stop(), which the peer cannot tell apart.
-TEST(ClientLifecycle, StopRefusesAQueuedAcceptWithAShutdownGoodbye) {
+TEST(ClientLifecycle, StopRefusesAnAcceptWithoutAGoodbye) {
     enum class Taker : uint8_t { FINAL_TICK, AFTER_CLOSE, OPEN_TICK };
     struct AcceptRow {
         const char* name;
@@ -1781,9 +1840,6 @@ TEST(ClientLifecycle, StopRefusesAQueuedAcceptWithAShutdownGoodbye) {
                 // stop()'s order: admission closes, then the task's final tick runs.
                 client.connection_manager_->close_admission();
                 (void) client.protocol_tick();
-                wait_until([&] { return peer->goodbye_reason().has_value(); });
-                EXPECT_EQ(peer->goodbye_reason().value_or(""), "shutdown")
-                    << "a newcomer refused at stop() must be told why";
                 // closing_ holds only the shutdown pass's connections, which bounds it.
                 EXPECT_TRUE(client.connection_manager_->closing_.empty())
                     << "a refused accept was kept for finish_stop()";
@@ -1792,8 +1848,6 @@ TEST(ClientLifecycle, StopRefusesAQueuedAcceptWithAShutdownGoodbye) {
                 // No timeout: a delivery the queue took instead would never be closed here, since
                 // the test thread runs no tick, and the watchdog names the test.
                 wait_until([&] { return peer->closed(); });
-                EXPECT_FALSE(peer->goodbye_reason().has_value())
-                    << "a delivery refused at its push is closed by its transport, without a goodbye";
                 EXPECT_EQ(queued_commands(*client.protocol_task_), 0U)
                     << "a delivery after admission closed reached the queue";
                 break;
@@ -1801,11 +1855,14 @@ TEST(ClientLifecycle, StopRefusesAQueuedAcceptWithAShutdownGoodbye) {
                 (void) client.protocol_tick();
                 EXPECT_EQ(client.connection_manager_->nursery_.size(), 1U)
                     << "the queued accept never reached the nursery";
-                EXPECT_TRUE(never_within([&] { return peer->goodbye_reason().has_value(); }, 200))
-                    << "an admitted peer was sent a goodbye";
+                EXPECT_TRUE(never_within([&] { return peer->closed(); }, 200))
+                    << "an admitted peer was closed";
                 break;
         }
         if (row.taker != Taker::OPEN_TICK) {
+            wait_until([&] { return peer->closed(); });
+            EXPECT_EQ(peer->goodbye_reason(), std::nullopt)
+                << "a refused newcomer was sent a goodbye ahead of its handshake";
             EXPECT_TRUE(client.connection_manager_->nursery_.empty())
                 << "a refused newcomer took a nursery slot";
         }
@@ -2611,8 +2668,8 @@ TEST(ClientLifecycle, TheCommandQueueRefusesSendsButNeverALifecycleRequest) {
 // A disconnect frees the nursery slots it goodbyes before the accept queued with it is taken.
 // The nursery holds connected inbound stand-ins whose client/init went out, as accept() leaves
 // one; one tick takes the posted disconnect and the queued accept, requests first. The test
-// thread plays the protocol task. An admitted newcomer is sent client/init, a refused one a
-// goodbye. The no-disconnect control keeps the capacity check live.
+// thread plays the protocol task. An admitted newcomer is sent client/init, a refused one
+// nothing. The no-disconnect control keeps the capacity check live.
 TEST(ClientLifecycle, AnAcceptBehindADisconnectFindsTheNurserySlotsItFreed) {
     struct Row {
         const char* name;
@@ -2659,12 +2716,8 @@ TEST(ClientLifecycle, AnAcceptBehindADisconnectFindsTheNurserySlotsItFreed) {
         ASSERT_TRUE(client.protocol_task_->push_command(std::move(command)));
 
         (void) client.protocol_tick();
-        const std::vector<std::string> newcomer_events =
-            row.admitted
-                ? std::vector<std::string>{"init"}
-                : std::vector<std::string>{
-                      goodbye_event(SendspinGoodbyeReason::CONCURRENT_ATTEMPT)};
-        EXPECT_EQ(newcomer->events, newcomer_events);
+        EXPECT_EQ(newcomer->events,
+                  row.admitted ? std::vector<std::string>{"init"} : std::vector<std::string>{});
         for (const auto& occupant : occupants) {
             EXPECT_EQ(occupant->events, row.disconnect ? std::vector<std::string>{user_goodbye}
                                                        : std::vector<std::string>{});
