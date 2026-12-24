@@ -845,7 +845,8 @@ private:
     ///
     /// @param wire_abort_reason  If set, sends pair/abort(wire_abort_reason) to the peer first
     ///        (best-effort, and not during a re-handshake). Leave nullopt when the abort was
-    ///        received from the peer, or when pairing.md "Protocol Errors" forbids sending one.
+    ///        received from the peer or already sent, or when pairing.md "Protocol Errors" forbids
+    ///        sending one.
     /// @param drop_action        Disposition for the connection; see PairingDropAction.
     /// @param public_reason      Reason delivered to the application via on_pairing_aborted.
     /// @param goodbye_reason     Read only when drop_action is CLOSE_WITH_GOODBYE, so callers for

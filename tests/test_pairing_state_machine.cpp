@@ -2535,6 +2535,74 @@ TEST_F(PairingStateMachineTest, UnofferedPairingMethodOnActivationIsRejected) {
     EXPECT_EQ(last_frame_type(conn->sent_text_), "client/pair-pending");
 }
 
+// The pair/abort that refuses an activation also ends the attempt an earlier one admitted, started
+// or not (pairing.md "pair/abort"): the listener hears it end and its prompt is withdrawn, the
+// window stays as it was, and neither a late server/pair-finalize nor a later gesture revives it.
+TEST_F(PairingStateMachineTest, ARefusedActivateEndsTheAttemptBeforeIt) {
+    using Kind = PairingEventKind;
+    constexpr auto PSK = SendspinPairMethod::PAIRING_PSK;
+    constexpr auto CODE = SendspinPairMethod::DYNAMIC_PAIRING_CODE;
+    struct Row {
+        const char* name;
+        SendspinPairMethod method;
+        std::function<void(FakeConnection*)> before;
+        std::vector<Kind> events;  // after the refused activate
+    };
+    const auto enter = [this](FakeConnection* conn) { this->enter_pairing(conn); };
+    const auto show_code = [this](FakeConnection* conn) {
+        this->make_gesture();
+        this->enter_pairing(conn);
+        CodeEmissionResult display;
+        this->drive_to_code_emitted(conn, /*nonce_a_seed=*/14, display);
+    };
+    const Row rows[] = {
+        {"Control: no attempt", CODE, [](FakeConnection*) {}, {}},
+        {"waiting for the gesture", CODE, enter, {Kind::FAILED, Kind::CLOSE_WINDOW}},
+        {"code shown", CODE, show_code, {Kind::FAILED, Kind::CLEAR_CODE}},
+        {"code shown before a re-handshake", CODE,
+         [&](FakeConnection* conn) {
+             show_code(conn);
+             this->leave_as_after_rehandshake(conn);
+         },
+         {Kind::FAILED, Kind::CLEAR_CODE}},
+        {"pairing_psk awaiting the finalize", PSK, enter, {Kind::FAILED}},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        this->build_client();
+        FakeConnection* conn = this->inject_current_connection("server-a", row.method);
+        ASSERT_NO_FATAL_FAILURE(row.before(conn));
+        this->pump();
+        this->listener_.events_.clear();
+        conn->sent_text_.clear();
+        const int64_t window_deadline = this->window_deadline();
+        const SendspinConnection* window_connection = this->window_connection();
+
+        this->post_activate({SendspinActivity::PAIRING}, std::nullopt, std::nullopt);
+        this->pump();
+
+        std::vector<Kind> events;
+        for (const auto& event : this->listener_.events_) {
+            events.push_back(event.kind);
+        }
+        EXPECT_EQ(events, row.events);
+        if (!row.events.empty()) {
+            EXPECT_EQ(this->listener_.last_failed_reason(),
+                      SendspinPairAbortReason::METHOD_NOT_SUPPORTED);
+        }
+        EXPECT_EQ(this->window_deadline(), window_deadline);
+        EXPECT_EQ(this->window_connection(), window_connection);
+
+        this->receive(conn, PAIR_FINALIZE_JSON);
+        this->make_gesture();
+        EXPECT_FALSE(this->record_store().has_records());
+        EXPECT_EQ(conn->sent_text_.size(), 1U)
+            << "last frame: " << last_frame_type(conn->sent_text_);
+        EXPECT_EQ(last_pair_abort_reason(conn->sent_text_), "method_not_supported");
+        EXPECT_EQ(this->current_connection(), conn) << "the refusal leaves the connection open";
+    }
+}
+
 // ============================================================================
 // Static pairing code: mismatch
 // ============================================================================

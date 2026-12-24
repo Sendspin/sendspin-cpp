@@ -681,6 +681,15 @@ void ConnectionManager::on_server_activate(SendspinConnection* conn,
                         msg.pairing_method.has_value() ? to_cstr(msg.pairing_method.value())
                                                        : "absent or unrecognized",
                         this->json_arena());
+        // That pair/abort also ends the attempt an earlier activation admitted, started or waiting
+        // for the gesture (pairing.md "pair/abort"). Judged by the session, since a re-handshake
+        // clears is_pairing_in_progress() but leaves the attempt and its prompt standing.
+        if (conn->has_started_pairing_attempt() ||
+            conn->pairing_session().step == SendspinConnection::PairingStep::AWAIT_PAIRING_WINDOW) {
+            this->abort_pairing_attempt(conn, /*wire_abort_reason=*/std::nullopt,
+                                        PairingDropAction::KEEP_OPEN,
+                                        SendspinPairAbortReason::METHOD_NOT_SUPPORTED);
+        }
         return;
     }
 
