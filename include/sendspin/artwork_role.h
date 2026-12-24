@@ -43,8 +43,8 @@ class SendspinClient;
 ///    its own. It waits behind the outstanding delivery rather than replacing it, so a consumer
 ///    presenting a delivery is never interrupted.
 ///  - A stream end is a lifecycle event, not a payload: it fires on_image_clear() immediately for
-///    every configured slot, discards anything buffered, replaces whatever was outstanding, and
-///    owes one frame_done() afterwards.
+///    every configured slot, discards what the ended stream left buffered, replaces whatever was
+///    outstanding, and owes one frame_done() afterwards.
 ///
 /// A frame decoded but never displayed is released automatically when its display can no longer
 /// fire (a stream restart; the server replacing or cancelling the image before its display was

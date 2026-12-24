@@ -115,11 +115,8 @@ struct ArtworkTransfer {
 /// @brief One channel's ack gate, shared by the decode thread and the main loop
 ///
 /// Both fields are guarded by DrainTask::slot_mutex. ack_state is meaningful only for a channel
-/// with require_frame_done (see ack_enabled()). has_parked is set by the decode thread when a
-/// complete delivery waits behind the gate (ArtworkAssembly::State::READY), and cleared by
-/// whichever thread takes or drops it: the decode thread when it
-/// delivers or replaces it, the main loop when a stream end supersedes it, which the decode thread
-/// then reads as the parked image being dropped.
+/// with require_frame_done (see ack_enabled()). has_parked is the decode thread's alone to write:
+/// set when a complete delivery waits behind the gate, cleared when it is delivered or dropped.
 struct SlotGate {
     SlotAckState ack_state{SlotAckState::IDLE};
     bool has_parked{false};
@@ -128,20 +125,14 @@ struct SlotGate {
 /// @brief One channel's image being assembled by the decode thread
 ///
 /// Decode thread only; the buffer is allocated by start() and released by stop() on the main
-/// loop, around the thread's run. ASSEMBLING: each part is copied into `buffer` as the decode
-/// thread takes it, whatever the channel's gate says, and its item returned at once. READY: the
-/// image is complete in `buffer` but the channel's gate holds an un-acked delivery, so it waits
-/// there, the channel's pending image, until frame_done() reopens the gate. One buffer is enough:
+/// loop, around the thread's run. While `assembling`, each part is copied into `buffer` as the
+/// decode thread takes it, whatever the channel's gate says, and its item returned at once. A
+/// complete image whose gate holds an un-acked delivery waits there (SlotGate::has_parked), the
+/// channel's pending image, until frame_done() reopens the gate. One buffer is enough:
 /// roles/artwork/v1.md "Artwork (Binary)" allows a channel one current image and at most one
 /// pending one, and "an announce discards that channel's pending image", so a new announce always
 /// finds the buffer free or holding the image it discards.
 struct ArtworkAssembly {
-    enum class State : uint8_t {
-        IDLE,
-        ASSEMBLING,
-        READY,
-    };
-
     PlatformBuffer buffer;
     int64_t timestamp{0};
     uint32_t total_size{0};
@@ -149,7 +140,7 @@ struct ArtworkAssembly {
     uint32_t epoch{0};
     /// The teardown generation the announce was handed over under, which stamps the display.
     uint32_t generation{0};
-    State state{State::IDLE};
+    bool assembling{false};
 };
 
 /// @brief Latest-wins display timestamps accumulated across artwork slots
@@ -229,12 +220,13 @@ struct ArtworkRole::Impl : RoleTeardown {
     void handle_stream_end();
     void handle_stream_ring_event(ArtworkEventType event);
     // True if this tick has drainable artwork work. The display-slot bit covers newly decoded
-    // images; a nonzero held_display_mask means displays folded in on a prior tick are still
-    // waiting out their server-clock deadlines (see held_display_ts): the deadline itself sets
-    // no inbox bit, so a nonzero mask must be polled every tick until each slot fires or is
-    // dropped for a slot-epoch mismatch.
+    // images; a nonzero held_displays mask means displays folded in on a prior tick are still
+    // waiting out their server-clock deadlines: the deadline itself sets no inbox bit, so a
+    // nonzero mask must be polled every tick until each slot fires or is dropped for a slot-epoch
+    // mismatch.
     bool needs_drain(uint32_t pending_bits) const {
-        return (pending_bits & INBOX_TOPIC_ARTWORK_DISPLAY) != 0 || this->held_display_mask != 0;
+        return (pending_bits & INBOX_TOPIC_ARTWORK_DISPLAY) != 0 ||
+               this->held_displays.valid_mask != 0;
     }
     /// @brief Takes the display slot, catches the role up on any teardown (complete_teardown()),
     /// folds the taken displays into the holds if they were decoded under the current generation,
@@ -244,7 +236,7 @@ struct ArtworkRole::Impl : RoleTeardown {
     /// cannot reach, and clears every channel (clear_every_channel()), the clears the teardown
     /// owes the listener. Main loop only, through catch_up_teardown().
     void complete_teardown();
-    /// @brief Ends the stream on the main loop: drops the held displays, arms each ack-gated
+    /// @brief Ends the stream on the main loop: drops its held displays, arms each ack-gated
     /// channel for the frame_done() its clear is owed, and fires on_image_clear() for every
     /// configured channel. A stream/end's STREAM_END event and a teardown's catch-up. Main loop.
     void clear_every_channel();
@@ -280,17 +272,12 @@ struct ArtworkRole::Impl : RoleTeardown {
     /// Queues a stream lifecycle event stamped with `generation`, which the drain compares
     /// against the live counter before dispatching it.
     void enqueue_stream_event(ArtworkEventType event, uint32_t generation) const;
-    // Merges a single-slot display delta into the accumulated cross-thread update. Called under
-    // the Inbox mutex via InboxSlot::merge() (see deliver()), so it must stay a pure data
-    // operation with no callbacks into application code. `delta` carries exactly one slot's bit
-    // (set by the decode thread after a single image finishes decoding or a clear is validated);
-    // OR-ing valid_mask and overwriting only the masked entries preserves latest-wins per slot
-    // while leaving any other slot's already-accumulated (not yet drained) entry untouched.
-    // clear_mask is assigned per bit rather than OR-ed; drain_events() folds the taken update into
-    // the main-thread holds with the same per-bit assignment, so the two must agree. Pure and
-    // static for direct unit testing.
+    // Merges the slots `delta` carries into `current`, latest-wins per slot, leaving the others
+    // untouched: a finished delivery into the display slot (deliver(), under the Inbox mutex, so a
+    // pure data operation) and what a drain takes from it into held_displays. Static for direct
+    // unit testing.
     static void merge_artwork_display_update(ArtworkDisplayUpdate& current,
-                                             ArtworkDisplayUpdate&& delta);
+                                             const ArtworkDisplayUpdate& delta);
     // How far past its display deadline a held slot is, in microseconds: >= 0 means due (the
     // value is the lateness reported to on_image_display), < 0 means not yet due. client_ts is
     // the server-clock deadline already converted to the client clock (0 = no connection: due
@@ -356,18 +343,16 @@ struct ArtworkRole::Impl : RoleTeardown {
     void adopt_generation(uint32_t generation) const;
     // An announce: drops the channel's pending image and starts assembling the new one.
     void begin_assembly(uint8_t slot, void* item);
-    // A part: copied into the buffer (ASSEMBLING) or unused (no image in progress), and its item
+    // A part: copied into the buffer or unused (no image in progress), and its item
     // returned at once either way.
     void add_part(uint8_t slot, void* item);
     // Drops the slot's image whatever its state, and the parked flag with it; with
     // `release_delivered` also reopens a DECODE_DELIVERED gate (a RECONFIGURE marker).
     void drop_assembly(uint8_t slot, bool release_delivered = false) const;
     // Delivers a complete image (or empty image): skipped when the channel's epoch moved past it,
-    // parked READY when its gate is closed, otherwise decoded and its display handed to the main
-    // loop.
+    // parked when its gate is closed, otherwise decoded and its display handed to the main loop.
     void deliver(uint8_t slot);
-    // Delivers each channel's parked (READY) image whose gate reopened, and drops one whose park
-    // the main loop dropped.
+    // Delivers each channel's parked image whose gate reopened.
     void sweep_parked();
     static void drain_thread_func(ArtworkRole::Impl* self);
 
@@ -379,6 +364,10 @@ struct ArtworkRole::Impl : RoleTeardown {
     ArtworkRoleConfig config;
     /// Fixed at construction: client/state snapshots view it (ClientArtworkStateObject::channels).
     InlineVector<ArtworkChannelFormatObject, ARTWORK_MAX_SLOTS> artwork_channels;
+    // Displays taken from display_slot, awaiting their server-clock deadlines. The protocol task
+    // cannot reach them to cancel one, so each is dropped at its deadline check when its epoch is
+    // no longer the slot's (see slot_epochs). Main loop only.
+    ArtworkDisplayUpdate held_displays;
     // Protocol task only (or the main loop in stop() once it is joined); see ArtworkTransfer.
     ArtworkTransfer transfer;
     // The channel array of the stream/start in force, kept so the next one can be compared
@@ -394,20 +383,7 @@ struct ArtworkRole::Impl : RoleTeardown {
     Inbox* inbox{nullptr};
     ArtworkRoleListener* listener{nullptr};
 
-    // 64-bit fields
-    // Latest-wins display timestamps folded in from display_slot, awaiting their server-clock
-    // deadlines. Main-thread only: written and read exclusively from drain_events()/
-    // handle_stream_ring_event()/cleanup() on the loop thread. held_display_ts[i] is valid only
-    // when bit i of held_display_mask is set.
-    int64_t held_display_ts[ARTWORK_MAX_SLOTS]{};
-
     // 32-bit fields
-    // Slot epoch each held display was decoded under; a mismatch against slot_epochs at
-    // deadline-check time means the slot has since moved past it (a stream restart, a cancel, or
-    // a fresh announce) and the display must be dropped, since the protocol task cannot reach
-    // the main-thread holds to cancel it. Main-thread only; see held_display_ts.
-    uint32_t held_display_epoch[ARTWORK_MAX_SLOTS]{};
-
     /// @brief Per-channel delivery epoch, bumped whenever the channel's pending image is
     /// discarded: by a stream end or cleanup (every channel at once), by a stream/start (the
     /// channels whose configuration it changed), and by a cancel message or a fresh announce (that
@@ -424,12 +400,6 @@ struct ArtworkRole::Impl : RoleTeardown {
     /// Written on the protocol task (or the main loop in stop() once it is joined); read there
     /// and on the decode thread, which skips a display hand-off once the stream ended.
     std::atomic<bool> stream_active{false};
-    // Main-thread only; see held_display_ts.
-    uint8_t held_display_mask{0};
-    // Which held deliveries are per-channel clears rather than decoded frames: bit i selects
-    // on_image_clear() over on_image_display() when slot i's deadline fires. Only meaningful where
-    // held_display_mask is set. Main-thread only; see held_display_ts.
-    uint8_t held_display_clear{0};
 };
 
 }  // namespace sendspin

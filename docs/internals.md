@@ -50,7 +50,7 @@ The primitives other than the Inbox and the inbound and outbound rings live in `
 | Sync-task stream ordinals (`SyncTask::started_ordinal_`, `ended_ordinal_`) | The main loop's start acknowledgement; the protocol task's stream end | Sync task (see [Stream End and Start](#stream-end-and-start)) |
 | Visualizer lifecycle ordinals (`VisualizerRole::Impl::boundary_ordinal`, `acked_ordinal`) | The protocol task's boundaries, and the trail an updating stream/start pulls `boundary_ordinal` up to; the main loop's acknowledgement of each stream event it fired or found `held_events` full for, of each replaced stream/start up to its trail, and the protocol task's of one the full inbox ring dropped | Visualizer drain thread, and the main loop for a teardown's owed end (see [Visualizer Stream Events](#visualizer-stream-events)) |
 | Sync-task status bits (`TASK_RUNNING`, `TASK_IDLE`, `TASK_STOPPED` in its `EventFlags`) | Sync task | Main loop (`is_running()` gates a held STREAM_END), and the thread in `start()` waiting for IDLE |
-| Artwork `SlotGate`s (`DrainTask::slot_gates`, under `slot_mutex`) | Artwork decode thread (arms a gate, parks a complete image); main loop (presents, acks, drops a park at a stream end) | Each other |
+| Artwork `SlotGate`s (`DrainTask::slot_gates`, under `slot_mutex`) | Artwork decode thread (arms a gate, parks a complete image); main loop (presents, acks) | Each other |
 | `ShadowSlot` (sync-task playback progress) | The consumer's audio thread (`notify_audio_played()`) | Sync task |
 | `Inbox` (`src/inbox.h`, see [Inbox](#inbox)) | Protocol task, sync task, artwork decode thread | Main loop |
 | `ConnectionManager` published state (each admitted slot's clock) | Protocol task (`refresh_published_state()`) | Any thread (`clock()`) |

@@ -1208,39 +1208,72 @@ TEST(ArtworkFrameDoneGate, SupersedeKeepsNewestParked) {
 // Clear as a delivery: a stream/end owes exactly one ack
 // ============================================================================
 
-TEST(ArtworkFrameDoneGate, ClearIsADeliveryAndDropsParked) {
-    RecordingListener listener;
-    auto impl = make_impl(make_single_slot_config(true));
-    impl->listener = &listener;
-    ASSERT_TRUE(start(*impl));
-    impl->handle_stream_start(ServerArtworkStreamObject{});
+// The main loop delivers a stream's end after the protocol task has moved on, so the image parked
+// behind the gate by then may be the next stream's. The end discards only the ended stream's image,
+// and the clear it delivers owes the one ack that lets the next stream's decode. The decode
+// thread's pass runs on the test thread (process_next_item(), and the generation check and parked
+// sweep at the top of its loop), as do both halves of each end: nothing public orders the three
+// threads on demand.
+TEST(ArtworkFrameDoneGate, AStreamEndDropsOnlyItsOwnParkedImage) {
+    struct End {
+        const char* name;
+        void (*protocol_half)(ArtworkRole::Impl&);
+        void (*main_half)(ArtworkRole::Impl&);
+    };
+    const End ends[] = {
+        {"stream/end", [](ArtworkRole::Impl& impl) { impl.handle_stream_end(); },
+         [](ArtworkRole::Impl& impl) {
+             impl.handle_stream_ring_event(ArtworkEventType::STREAM_END);
+         }},
+        {"teardown", [](ArtworkRole::Impl& impl) { impl.cleanup(); },
+         [](ArtworkRole::Impl& impl) {
+             catch_up_teardown(impl, impl.cleanup_generation.load());
+         }},
+    };
+    for (const End& end : ends) {
+        for (const bool next_stream : {false, true}) {
+            SCOPED_TRACE(std::string(end.name) +
+                         (next_stream ? ", next stream's image" : ", ended stream's image"));
+            RecordingListener listener;
+            auto impl = make_impl(make_single_slot_config(true));
+            impl->listener = &listener;
+            ThreadlessBinding binding(*impl);
+            const auto decode_thread_pass = [&] {
+                impl->adopt_generation(impl->cleanup_generation.load());
+                impl->sweep_parked();
+                run_decode_steps(*impl);
+            };
 
-    send_frame(*impl, 0, 'A');
-    listener.wait_until([&] { return listener.decodes.size() >= 1; });
+            impl->handle_stream_start(ServerArtworkStreamObject{});
+            send_frame(*impl, 0, 'A');
+            decode_thread_pass();
+            impl->drain_events();
+            ASSERT_EQ(listener.display_count(), 1U);
 
-    send_frame(*impl, 0, 'B');  // parks: A's delivery is still un-acked
-    // B is held by the gate, which is also how the test knows the decode thread has taken and
-    // parked it before the clear is delivered. Were the clear to overtake the still-in-flight
-    // notification, B would park behind the clear's own owed ack instead of being dropped by it,
-    // which is the different (also-tested, see ClearGateHoldsNextStreamFirstFrame) scenario.
-    EXPECT_TRUE(
-        listener.never_within([&] { return listener.decodes.size() >= 2; }, NEGATIVE_WINDOW))
-        << "a gated image was decoded; decodes: " << listener.decode_count();
+            // B parks behind A's un-acked display, sent on either side of the end.
+            if (next_stream) {
+                end.protocol_half(*impl);
+                impl->handle_stream_start(ServerArtworkStreamObject{});
+            }
+            send_frame(*impl, 0, 'B');
+            decode_thread_pass();
+            if (!next_stream) {
+                end.protocol_half(*impl);
+            }
 
-    impl->handle_stream_ring_event(ArtworkEventType::STREAM_END);
-    listener.wait_until([&] { return listener.clears.size() >= 1; });
+            end.main_half(*impl);
+            EXPECT_EQ(listener.clear_count(), 1U);
+            if (next_stream) {
+                decode_thread_pass();
+                EXPECT_EQ(listener.decode_count(), 1U) << "B was decoded before the clear's ack";
+            }
 
-    // The clear itself owes an ack; acking it must NOT resurrect the dropped, parked B.
-    impl->frame_done(0);
-    EXPECT_TRUE(
-        listener.never_within([&] { return listener.decodes.size() >= 2; }, NEGATIVE_WINDOW))
-        << "another image was decoded; decodes: " << listener.decode_count();
-
-    // A fresh stream's frame decodes normally: the gate is IDLE again.
-    impl->handle_stream_start(ServerArtworkStreamObject{});
-    send_frame(*impl, 0, 'C');
-    listener.wait_until([&] { return listener.decodes.size() >= 2; });
-    EXPECT_EQ(listener.decode_marker_at(1), 'C');
+            // A stream/end's marker is still on the list here, so B's stale epoch drops it.
+            impl->frame_done(0);
+            decode_thread_pass();
+            EXPECT_EQ(listener.has_decoded_marker(0, 'B'), next_stream);
+        }
+    }
 }
 
 TEST(ArtworkFrameDoneGate, ClearGateHoldsNextStreamFirstFrame) {
@@ -1706,8 +1739,8 @@ ArtworkDisplayUpdate make_delta(uint8_t slot, int64_t timestamp, uint32_t epoch,
     return delta;
 }
 
-void merge_into(ArtworkDisplayUpdate& current, ArtworkDisplayUpdate delta) {
-    ArtworkRole::Impl::merge_artwork_display_update(current, std::move(delta));
+void merge_into(ArtworkDisplayUpdate& current, const ArtworkDisplayUpdate& delta) {
+    ArtworkRole::Impl::merge_artwork_display_update(current, delta);
 }
 
 }  // namespace
@@ -1915,6 +1948,46 @@ TEST(ArtworkChannelReporting, NoConfiguredChannelsReportsNothing) {
     ClientStateMessage state;
     impl->build_state_fields(state);
     EXPECT_FALSE(state.artwork.has_value());
+}
+
+// The main loop can fold the next stream's display into its holds before it delivers the previous
+// stream's end, when both reach it after that tick's event drain, so the end drops only the holds
+// whose epoch it moved past. A teardown drops every hold: it can be caught up on before cleanup()
+// has bumped the epochs, which its row stages by moving cleanup_generation alone. The hold is
+// written directly (held_displays): nothing public orders the threads that finely.
+TEST(ArtworkDisplayHandOff, AStreamEndKeepsOnlyTheNextStreamsHeldDisplay) {
+    struct Row {
+        const char* name;
+        bool teardown;
+        bool stale_epoch;
+        size_t expected_displays;
+    };
+    const Row rows[] = {{"stream/end, the next stream's display", false, false, 1},
+                        {"stream/end, the ended stream's display", false, true, 0},
+                        {"teardown, epochs not bumped yet", true, false, 0}};
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        auto impl = make_impl(make_single_slot_config(false));
+        RecordingListener listener;
+        impl->listener = &listener;
+        const uint32_t ended_epoch = impl->slot_epochs[0].load();
+        if (row.teardown) {
+            impl->cleanup_generation.fetch_add(1);
+        } else {
+            impl->handle_stream_end();
+        }
+        impl->held_displays.epochs[0] =
+            row.stale_epoch ? ended_epoch : impl->slot_epochs[0].load();
+        impl->held_displays.valid_mask = 0x01;
+
+        if (!row.teardown) {
+            impl->handle_stream_ring_event(ArtworkEventType::STREAM_END);
+        }
+        impl->drain_events();
+
+        EXPECT_EQ(listener.clear_count(), 1U);
+        EXPECT_EQ(listener.display_count(), row.expected_displays);
+    }
 }
 
 // A display the decode thread handed over before a teardown, and which a drain takes on the far
