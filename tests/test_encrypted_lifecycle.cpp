@@ -123,7 +123,7 @@ constexpr uint16_t CLOCK_GATE_SYNCED_TEST_PORT = 19080;
 constexpr uint16_t CLOCK_GATE_UNSYNCED_TEST_PORT = 19081;
 constexpr uint16_t CLOCK_GATE_NO_PLAYER_TEST_PORT = 19082;
 constexpr uint16_t CLOCK_GATE_UNAVAILABLE_TEST_PORT = 19083;
-constexpr uint16_t CLOCK_GATE_LATER_PLAYER_TEST_PORT = 19087;
+constexpr uint16_t CLOCK_GATE_NO_ROLE_TEST_PORT = 19087;
 constexpr uint16_t RESELECT_PAIRING_TEST_PORT = 19015;
 constexpr uint16_t ROLE_STATE_OBJECTS_TEST_PORT = 19016;
 constexpr uint16_t ROLE_ADDED_STATE_TEST_PORT = 19017;
@@ -383,12 +383,15 @@ TEST(EncryptedLifecycle, InBandRehandshakeResumesOperational) {
 
     const Identity& server_identity = bundle.peer.server_identity;
     FakeEncryptedServer server(server_url(RESUME_TEST_PORT), std::string(NOISE_SUITE_CHACHAPOLY),
-                               server_identity, bundle.peer.record.psk_id, bundle.peer.psk);
+                               server_identity, bundle.peer.record.psk_id, bundle.peer.psk,
+                               answering_server_options());
 
     // Initial handshake + hello + activate must bring the connection operational.
     pump_until(client, [&] { return client.is_connected(); });
     EXPECT_EQ(refreshed_server_id(client), server_identity.peer_id());
     EXPECT_EQ(server.client_hello_count(), 1);
+    // The first client/state follows the first time burst, so no time message is in flight below.
+    pump_until(client, [&] { return server.client_state_count() > 0; });
 
     // Trigger the in-band re-handshake on the ADMITTED connection (same PSK: this test isolates
     // resumption from a change of PSK, which is covered separately below).
@@ -926,6 +929,7 @@ TEST(EncryptedLifecycle, ReactivatePairingOnAlreadyAdmittedConnectionSendsPairFi
     // that reproduces the bug: it declares ["pairing"]/pairing_psk on what looks like a FIRST
     // activate from the connection's point of view.
     FakeEncryptedServerOptions options;
+    options.answer_time = true;
     options.second_activities_json = R"(["pairing"])";
     options.second_roles_json = R"([])";
     options.second_pairing_method = "pairing_psk";
@@ -1183,7 +1187,8 @@ TEST(EncryptedLifecycle, AvailabilityIsDeviceStateAndPublishesOnChange) {
         return doc["payload"]["available"].as<bool>();
     };
 
-    auto server = connect_paired_server(bundle.peer, AVAILABILITY_TEST_PORT);
+    auto server =
+        connect_paired_server(bundle.peer, AVAILABILITY_TEST_PORT, answering_server_options());
     pump_until(client, [&] { return !server->client_states().empty(); });
     EXPECT_FALSE(available_in(server->client_states().front()))
         << "the first client/state lost the availability set before the restart";
@@ -1204,33 +1209,24 @@ TEST(EncryptedLifecycle, AvailabilityIsDeviceStateAndPublishesOnChange) {
     pump_for(client, 100);
 }
 
-// messaging.md "Clock Synchronization" and "stream/start": a connection whose player role is active
-// sends no client/state until its clock is synchronized, whatever `available` says, including the
-// update a later activation of the player requires; a client with no active player does not wait.
-// The first row is the control. The second differs from it in answer_time, the third and fourth
-// each differ from the second in one input, and the last adds a later activation to the third.
-TEST(EncryptedLifecycle, ClientStateWaitsForClockSyncWhileAPlayerIsActive) {
+// A connection sends no client/state until its time filter has a measurement, whatever roles it
+// activates and whatever `available` says.
+TEST(EncryptedLifecycle, ClientStateWaitsForClockSync) {
     struct Row {
         const char* name;
         uint16_t port;
-        const char* first_roles;
-        const char* later_roles;  // A second activation once the first state is out, or none.
-        bool answer_time;
+        const char* roles;
         bool available;
-        bool expect_state;
+        bool answer_time;  // Whether the clock syncs, and so whether a client/state goes out.
     };
     const Row rows[] = {
-        {"Control: available player, clock synced", CLOCK_GATE_SYNCED_TEST_PORT, R"(["player@v1"])",
-         nullptr, true, true, true},
-        {"available player, clock never synced", CLOCK_GATE_UNSYNCED_TEST_PORT, R"(["player@v1"])",
-         nullptr, false, true, false},
-        {"no player role, clock never synced", CLOCK_GATE_NO_PLAYER_TEST_PORT, R"(["metadata@v1"])",
-         nullptr, false, true, true},
-        {"unavailable player, clock never synced", CLOCK_GATE_UNAVAILABLE_TEST_PORT,
-         R"(["player@v1"])", nullptr, false, false, false},
-        {"player activated after the first state, clock never synced",
-         CLOCK_GATE_LATER_PLAYER_TEST_PORT, R"(["metadata@v1"])", R"(["metadata@v1","player@v1"])",
-         false, true, true},
+        {"Control: player, clock synced", CLOCK_GATE_SYNCED_TEST_PORT, R"(["player@v1"])", true,
+         true},
+        {"player", CLOCK_GATE_UNSYNCED_TEST_PORT, R"(["player@v1"])", true, false},
+        {"unavailable player", CLOCK_GATE_UNAVAILABLE_TEST_PORT, R"(["player@v1"])", false, false},
+        {"a role that uses no clock", CLOCK_GATE_NO_PLAYER_TEST_PORT, R"(["controller@v1"])", true,
+         false},
+        {"no role", CLOCK_GATE_NO_ROLE_TEST_PORT, "[]", true, false},
     };
     for (const Row& row : rows) {
         SCOPED_TRACE(row.name);
@@ -1243,35 +1239,23 @@ TEST(EncryptedLifecycle, ClientStateWaitsForClockSyncWhileAPlayerIsActive) {
         PairedClientBundle bundle(config);
         SendspinClient& client = bundle.client();
         client.add_player(make_pcm_player_config()).set_listener(&player_listener);
-        client.add_metadata();
+        client.add_controller();
         ASSERT_TRUE(bundle.start());
         client.set_available(row.available);
 
         FakeEncryptedServerOptions options;
         options.answer_time = row.answer_time;
-        options.first_roles_json = row.first_roles;
+        options.first_roles_json = row.roles;
         auto server = connect_paired_server(bundle.peer, row.port, std::move(options));
 
         // The first client/time shows the connection is operational.
         pump_until(client, [&] { return server->got_client_time(); });
-        if (row.expect_state) {
+        if (row.answer_time) {
             pump_until(client, [&] { return server->client_state_count() > 0; });
-            JsonDocument doc;
-            ASSERT_EQ(deserializeJson(doc, server->client_states().front()),
-                      DeserializationError::Ok);
-            EXPECT_EQ(doc["payload"]["available"].as<bool>(), row.available);
         } else {
             pump_for(client, 300);
             EXPECT_EQ(server->client_state_count(), 0)
-                << "an active player sent its initial state before its clock synchronized";
-        }
-        if (row.later_roles != nullptr) {
-            ASSERT_TRUE(server->send_app_json(
-                std::string(R"({"type":"server/activate","payload":{"activities":["playback"],)") +
-                R"("active_roles":)" + row.later_roles + "}}"));
-            pump_for(client, 300);
-            EXPECT_EQ(server->client_state_count(), 1)
-                << "the activated player was reported before its clock synchronized";
+                << "the initial state went out before the clock synchronized";
         }
 
         client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
@@ -1280,12 +1264,12 @@ TEST(EncryptedLifecycle, ClientStateWaitsForClockSyncWhileAPlayerIsActive) {
 }
 
 // messaging.md "Clock Synchronization": only a valid burst, every reply arriving, feeds the
-// filter, so an active player's first client/state, which waits for the filter's first
-// measurement, waits for one. The server loses the fourth reply of the first burst: that burst ends
-// there, and the state follows the next burst's full set of replies rather than a measurement from
-// the first three. The Control row loses no reply, so the state follows the first burst. The
-// default interval gives each reply a second, and the next burst follows a second after the lost
-// reply's wait, long before any burst on the schedule.
+// filter, so the first client/state, which waits for the filter's first measurement, waits for one.
+// The server loses the fourth reply of the first burst: that burst ends there, and the state
+// follows the next burst's full set of replies rather than a measurement from the first three. The
+// Control row loses no reply, so the state follows the first burst. The default interval gives each
+// reply a second, and the next burst follows a second after the lost reply's wait, long before any
+// burst on the schedule.
 TEST(EncryptedLifecycle, ClientStateWaitsForABurstWithEveryReply) {
     constexpr int SIZE = SendspinClientConfig::DEFAULT_BURST_SIZE;
     struct Row {
@@ -1593,7 +1577,7 @@ TEST(EncryptedLifecycle, ClientStateCarriesAnObjectForEachActiveRole) {
     ASSERT_TRUE(bundle.start());
 
     FakeEncryptedServerOptions options;
-    options.answer_time = true;  // An active player's state waits for clock sync.
+    options.answer_time = true;  // The first client/state waits for clock sync.
     options.first_roles_json = R"(["player@v1","visualizer@v1"])";
     auto server = std::make_unique<FakeEncryptedServer>(
         server_url(ROLE_STATE_OBJECTS_TEST_PORT), std::string(NOISE_SUITE_CHACHAPOLY),
@@ -1638,7 +1622,7 @@ TEST(EncryptedLifecycle, ActivateThatAddsARoleSendsItsClientState) {
     ASSERT_TRUE(bundle.start());
 
     FakeEncryptedServerOptions options;
-    options.answer_time = true;  // An active player's state waits for clock sync.
+    options.answer_time = true;  // The first client/state waits for clock sync.
     options.first_roles_json = R"(["player@v1"])";
     auto server = std::make_unique<FakeEncryptedServer>(
         server_url(ROLE_ADDED_STATE_TEST_PORT), std::string(NOISE_SUITE_CHACHAPOLY),
@@ -1709,7 +1693,7 @@ TEST(EncryptedLifecycle, PlayerVolumeAndMuteKnobsRepublishClientState) {
     ASSERT_TRUE(bundle.start());
 
     FakeEncryptedServerOptions options;
-    options.answer_time = true;  // An active player's state waits for clock sync.
+    options.answer_time = true;  // The first client/state waits for clock sync.
     options.first_roles_json = R"(["player@v1"])";
     auto server = std::make_unique<FakeEncryptedServer>(
         server_url(PLAYER_KNOBS_TEST_PORT), std::string(NOISE_SUITE_CHACHAPOLY),
@@ -1833,6 +1817,7 @@ TEST(EncryptedLifecycle, InitialCombinedActivateGoesOperationalAndEntersPairing)
 
     Identity server_identity = Identity::generate().value();
     FakeEncryptedServerOptions options;
+    options.answer_time = true;
     options.psk_category = "pr";
     options.first_activities_json = R"(["playback","pairing"])";
     options.first_roles_json = R"(["controller@v1"])";
@@ -1966,6 +1951,7 @@ TEST(EncryptedLifecycle, CombinedActivateAfterARehandshakeGoesOperationalAndEnte
     ASSERT_TRUE(client.start());
 
     FakeEncryptedServerOptions options;
+    options.answer_time = true;
     options.second_activities_json = R"(["playback","pairing"])";
     options.second_roles_json = R"(["controller@v1"])";
     options.second_pairing_method = "pairing_psk";
@@ -2023,7 +2009,7 @@ TEST(EncryptedLifecycle, PairingActivateAfterARehandshakeThatAddsARoleSendsItsCl
     ASSERT_TRUE(client.start());
 
     FakeEncryptedServerOptions options;
-    // No player: an active player's state also waits for clock sync.
+    options.answer_time = true;
     options.first_roles_json = R"(["visualizer@v1"])";
     options.second_activities_json = R"(["pairing"])";
     options.second_roles_json = R"(["visualizer@v1","artwork@v1"])";
@@ -3245,7 +3231,7 @@ TEST(EncryptedLifecycle, ClientStateCarriesOnlyTheOwnedRoles) {
         conn->last_receive_time_us_.store(static_cast<uint32_t>(platform_time_us()),
                                           std::memory_order_relaxed);
         bundle.client_ref().connection_manager_->install_admitted(conn, row.owned_roles);
-        // A clock measurement, so a player's state does not wait for one.
+        // A clock measurement, which the client/state waits for.
         conn->time_filter().update(0, 1000, platform_time_us());
         bundle.client_ref().set_available(false);
         bundle.pump();
@@ -3300,7 +3286,7 @@ TEST(EncryptedLifecycle, AReplyBuiltInsideAHandlerHasTheArenaToItself) {
     conn->last_receive_time_us_.store(static_cast<uint32_t>(platform_time_us()),
                                       std::memory_order_relaxed);
     bundle.client_ref().connection_manager_->install_admitted(conn, ALL_ROLES_MASK);
-    // A clock measurement, so a player's state does not wait for one.
+    // A clock measurement, which the client/state waits for.
     conn->time_filter().update(0, 1000, platform_time_us());
     bundle.client_ref().set_available(false);
     bundle.pump();
@@ -3318,44 +3304,24 @@ TEST(EncryptedLifecycle, AReplyBuiltInsideAHandlerHasTheArenaToItself) {
         << "parse end " << parse_end << ", smallest reply peak " << smallest_reply_peak;
 }
 
-// A stand-in that records, for each client/state it is asked to send, whether it held the
-// admitted slot at that moment.
-class StateRecordingConnection : public DispatchTestConnection {
-public:
-    SsErr send_text_message(const char* text, size_t len) override {
-        const std::string msg(text, len);
-        if (msg.find("client/state") != std::string::npos) {
-            this->state_sent_while_admitted.push_back(this->is_admitted());
-        }
-        return DispatchTestConnection::send_text_message(text, len);
-    }
-
-    std::vector<bool> state_sent_while_admitted;
-};
-
-// messaging.md "client/state": the first client/state is what lets the server start a role's
-// stream and send its binary data, and the client drops binary from a connection that is not
-// admitted yet. A state sent before the connection is installed in the admitted slot would invite
-// an artwork announce into that gap; the announce is dropped and the part behind it is a malformed
-// sequence the role closes the connection on. A first activate that selects pairing alone still
-// carries active roles on a playback-capable connection (messaging.md "server/activate"), and
-// those are owed the initial state as well.
+// messaging.md "client/state": a connection admitted with active roles owes the initial state,
+// which waits for the clock's first measurement; the next tick then sends it. That holds too for a
+// first activate that selects pairing alone, which still carries active roles on a playback-capable
+// connection (messaging.md "server/activate"): sending its state leaves the attempt running.
 //
-// Driven through the protocol task's own tick from the nursery, so the order under test is the
-// one a real promotion runs. The stand-in sends inline, which makes "was it admitted when the
-// state left" a plain read instead of a race against a socket. Every row runs with unpaired
-// access, the setting that makes its activation admissible on a Sentinel or Pairing PSK session.
-// The pairing row matches the Pairing PSK and selects pairing_psk, whose entry sends
-// client/pair-init and client/pair-finalize at once; those are not client/state, so the count
-// below ignores them.
-TEST(EncryptedLifecycle, TheFirstClientStateLeavesOnlyOnceTheConnectionIsAdmitted) {
+// Driven through the protocol task's own tick from the nursery, with the measurement fed to the
+// filter directly. Every row runs with unpaired access, the setting that makes its activation
+// admissible on a Sentinel or Pairing PSK session. The pairing row matches the Pairing PSK and
+// selects pairing_psk, whose entry sends client/pair-init and client/pair-finalize at once; those
+// are not client/state, so the count below ignores them.
+TEST(EncryptedLifecycle, AnAdmissionOwesTheFirstClientStateOnceTheClockIsMeasured) {
     struct Row {
         const char* label;
         ActivitySet activities;
         std::optional<SendspinPairMethod> pairing_method;
     };
     const Row rows[] = {
-        {"Control: playback", {SendspinActivity::PLAYBACK}, std::nullopt},
+        {"playback", {SendspinActivity::PLAYBACK}, std::nullopt},
         {"pairing alone", {SendspinActivity::PAIRING}, SendspinPairMethod::PAIRING_PSK},
     };
 
@@ -3368,7 +3334,7 @@ TEST(EncryptedLifecycle, TheFirstClientStateLeavesOnlyOnceTheConnectionIsAdmitte
         tick(bundle.client_ref());
         ConnectionManager& manager = *bundle.client_ref().connection_manager_;
 
-        auto conn = std::make_shared<StateRecordingConnection>();
+        auto conn = std::make_shared<StateCapturingConnection>();
         if (row.pairing_method.has_value()) {
             const auto& pairing_psk = bundle.client_ref().record_store_->pairing_psk();
             ASSERT_TRUE(pairing_psk.has_value());
@@ -3377,8 +3343,6 @@ TEST(EncryptedLifecycle, TheFirstClientStateLeavesOnlyOnceTheConnectionIsAdmitte
             // The count the activate-event drain takes for every pairing server/activate.
             conn->bump_pairing_index();
         }
-        // No player in the active set: an active player's state also waits for clock sync, which
-        // lands after admission by itself and would hide the gate under test.
         conn->apply_server_activate(row.activities, ActiveRoles{"metadata@v1"},
                                     row.pairing_method, std::nullopt);
         conn->set_client_hello_sent(true);
@@ -3393,10 +3357,15 @@ TEST(EncryptedLifecycle, TheFirstClientStateLeavesOnlyOnceTheConnectionIsAdmitte
         tick(bundle.client_ref());
 
         ASSERT_TRUE(conn->is_admitted()) << "the tick did not promote and admit the connection";
-        ASSERT_EQ(conn->state_sent_while_admitted.size(), 1u)
-            << "the promotion tick owes exactly one client/state";
-        EXPECT_TRUE(conn->state_sent_while_admitted.front())
-            << "client/state left before the connection could receive the binary data it opens";
+        bundle.client_ref().set_available(false);
+        tick(bundle.client_ref());
+        EXPECT_TRUE(conn->states.empty()) << "the state left before the clock's first measurement";
+
+        conn->time_filter().update(0, 1000, platform_time_us());
+        tick(bundle.client_ref());
+        ASSERT_EQ(conn->states.size(), 1u) << "the measurement releases exactly one client/state";
+        EXPECT_NE(conn->states.front().find(R"("available":false)"), std::string::npos)
+            << "a held state carries the newest snapshot";
         if (row.pairing_method.has_value()) {
             EXPECT_TRUE(conn->is_pairing_in_progress())
                 << "publishing the state ended the pairing attempt the activation started";
@@ -3995,6 +3964,7 @@ TEST(EncryptedLifecycle, PersistedRecencyFollowsPlaybackActivates) {
         ASSERT_TRUE(client.start());
 
         FakeEncryptedServerOptions options;
+        options.answer_time = true;
         options.first_activities_json = row.first_activities;
         options.first_roles_json = "[]";
         FakeEncryptedServer server(server_url(row.port), std::string(NOISE_SUITE_CHACHAPOLY),
@@ -4214,7 +4184,7 @@ TEST(EncryptedLifecycle, UnpairedSessionOffersSetOutputDelayOnlyWithoutARecord) 
         player.set_output_delay_adjustable(true);
 
         FakeEncryptedServerOptions options;
-        options.answer_time = true;  // An active player's state waits for clock sync.
+        options.answer_time = true;  // The first client/state waits for clock sync.
         options.first_roles_json = R"(["player@v1"])";
         FakeEncryptedServer server(server_url(row.port), std::string(NOISE_SUITE_CHACHAPOLY),
                                    Identity::generate().value(), std::string(SENTINEL_PSK_ID),
@@ -4259,7 +4229,7 @@ TEST(EncryptedLifecycle, PairingWithdrawsSetOutputDelayUntilTheSessionIsPaired) 
 
     FakeEncryptedServerOptions options;
     options.psk_category = "pr";
-    options.answer_time = true;  // An active player's state waits for clock sync.
+    options.answer_time = true;  // The first client/state waits for clock sync.
     options.first_roles_json = R"(["player@v1"])";
     options.second_roles_json = R"(["player@v1"])";
     FakeEncryptedServer server(server_url(PAIRING_WITHDRAWS_DELAY_TEST_PORT),
@@ -4883,7 +4853,8 @@ TEST(EncryptedLifecycle, AServerRenamesTheClientOnlyWhileItsNameIsAdjustable) {
         EXPECT_EQ(client.name(), first);
         {
             FakeEncryptedServer server(server_url(row.port), std::string(NOISE_SUITE_CHACHAPOLY),
-                                       peer.server_identity, peer.record.psk_id, peer.psk);
+                                       peer.server_identity, peer.record.psk_id, peer.psk,
+                                       answering_server_options());
             pump_until(client, [&] { return server.client_state_count() > 0; });
             EXPECT_EQ(hello_name(server), first);
             const auto reported = reported_client(server);
@@ -4912,7 +4883,8 @@ TEST(EncryptedLifecycle, AServerRenamesTheClientOnlyWhileItsNameIsAdjustable) {
         }
         {
             FakeEncryptedServer server(server_url(row.port), std::string(NOISE_SUITE_CHACHAPOLY),
-                                       peer.server_identity, peer.record.psk_id, peer.psk);
+                                       peer.server_identity, peer.record.psk_id, peer.psk,
+                                       answering_server_options());
             pump_until(client, [&] { return server.client_state_count() > 0; });
             EXPECT_EQ(hello_name(server), renamed) << "the next client/hello";
             client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
@@ -4958,7 +4930,7 @@ TEST(EncryptedLifecycle, ASetNameOverItsCapClosesTheConnection) {
         ASSERT_TRUE(bundle.start());
         FakeEncryptedServer server(server_url(row.port), std::string(NOISE_SUITE_CHACHAPOLY),
                                    bundle.peer.server_identity, bundle.peer.record.psk_id,
-                                   bundle.peer.psk);
+                                   bundle.peer.psk, answering_server_options());
         pump_until(client, [&] { return server.client_state_count() > 0; });
 
         const std::string name(row.length, 'n');
@@ -5078,7 +5050,7 @@ TEST(EncryptedLifecycle, AClientThatHoldsARecordOffersSetNameOnlyOnPairedSession
         ASSERT_TRUE(client.start());
         FakeEncryptedServer server(server_url(row.port), std::string(NOISE_SUITE_CHACHAPOLY),
                                    Identity::generate().value(), std::string(SENTINEL_PSK_ID),
-                                   SENTINEL_PSK);
+                                   SENTINEL_PSK, answering_server_options());
         pump_until(client, [&] { return server.client_state_count() > 0; });
         const auto reported = reported_client(server);
         ASSERT_TRUE(reported.has_value()) << "the client object is reported on every session";
@@ -5127,6 +5099,7 @@ TEST(EncryptedLifecycle, OnlyAConnectionWithAnActiveRoleIsOfferedSetName) {
         client.set_listener(&listener);
         ASSERT_TRUE(bundle.start());
         FakeEncryptedServerOptions options;
+        options.answer_time = true;
         options.first_roles_json = row.roles_json;
         FakeEncryptedServer server(server_url(row.port), std::string(NOISE_SUITE_CHACHAPOLY),
                                    bundle.peer.server_identity, bundle.peer.record.psk_id,
@@ -5187,7 +5160,7 @@ TEST(EncryptedLifecycle, ASetNameTheClientCouldNotSendBackIsRefused) {
         ASSERT_TRUE(bundle.start());
         FakeEncryptedServer server(server_url(row.port), std::string(NOISE_SUITE_CHACHAPOLY),
                                    bundle.peer.server_identity, bundle.peer.record.psk_id,
-                                   bundle.peer.psk);
+                                   bundle.peer.psk, answering_server_options());
         pump_until(client, [&] { return server.client_state_count() > 0; });
 
         ASSERT_TRUE(server.send_app_json(set_name_json(row.name_json)));
@@ -5308,6 +5281,7 @@ TEST(EncryptedLifecycle, AnUnofferedSetNameIsIgnoredUnread) {
         config.name_adjustable = row.adjustable;
         config.server_port = row.port;
         FakeEncryptedServerOptions options;
+        options.answer_time = true;
         options.first_roles_json = row.roles_json;
         if (row.unpaired_with_record) {
             auto provider = make_record_store_provider({make_record_for(Identity::generate().value())});
@@ -5386,6 +5360,7 @@ TEST(EncryptedLifecycle, ActivatingOnlyAnApplicationRoleOffersSetName) {
         client.set_persistence_provider(row.provider ? &persistence : nullptr);
         ASSERT_TRUE(client.start());
         FakeEncryptedServerOptions options;
+        options.answer_time = true;
         options.first_roles_json = "[]";
         FakeEncryptedServer server(server_url(row.port), std::string(NOISE_SUITE_CHACHAPOLY),
                                    Identity::generate().value(), std::string(SENTINEL_PSK_ID),
@@ -5464,7 +5439,7 @@ TEST(EncryptedLifecycle, SetNameIsOfferedOnlyWithAPersistenceProvider) {
         ASSERT_TRUE(client.start());
         FakeEncryptedServer server(server_url(row.port), std::string(NOISE_SUITE_CHACHAPOLY),
                                    Identity::generate().value(), std::string(SENTINEL_PSK_ID),
-                                   SENTINEL_PSK);
+                                   SENTINEL_PSK, answering_server_options());
         pump_until(client, [&] { return server.client_state_count() > 0; });
         const auto reported = reported_client(server);
         ASSERT_EQ(reported.has_value(), row.provider);
@@ -5489,8 +5464,8 @@ TEST(EncryptedLifecycle, SetNameIsOfferedOnlyWithAPersistenceProvider) {
 }
 
 // messaging.md "server/command": set_name MUST be listed in the latest client object the server
-// received, so one that arrives while an active player holds the connection's first client/state
-// for its clock (messaging.md "Clock Synchronization") is ignored unread, even over its cap.
+// received, so one that arrives while the connection's first client/state waits for its clock
+// (messaging.md "Clock Synchronization") is ignored unread, even over its cap.
 TEST(EncryptedLifecycle, ASetNameBeforeTheFirstClientStateIsIgnoredUnread) {
     struct Row {
         const char* name;
@@ -5564,6 +5539,7 @@ TEST(EncryptedLifecycle, PairingWithdrawsSetNameUntilTheSessionIsPaired) {
     ASSERT_TRUE(client.start());
 
     FakeEncryptedServerOptions options;
+    options.answer_time = true;
     options.psk_category = "pr";
     options.first_roles_json = R"(["controller@v1"])";
     options.second_roles_json = R"(["controller@v1"])";
@@ -5624,6 +5600,7 @@ TEST(EncryptedLifecycle, ARehandshakeOntoThePairingPskWithdrawsSetName) {
     client.set_persistence_provider(&persistence);
     ASSERT_TRUE(client.start());
     FakeEncryptedServerOptions options;
+    options.answer_time = true;
     options.second_activities_json = R"(["pairing"])";
     options.second_roles_json = "";  // Omitted: the roles stay as they are
     options.second_pairing_method = "pairing_psk";

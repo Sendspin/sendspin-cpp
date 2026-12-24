@@ -1399,7 +1399,8 @@ TEST_F(PairingStateMachineTest, TrafficContinuesWhileActivitiesDeclarePairing) {
     conn->time_burst().reset();
     this->pump_until_time_frame(conn);
 
-    // Any change publishes.
+    // Any change publishes, once the clock has a measurement.
+    conn->time_filter().update(0, 1000, platform_time_us());
     this->client_->set_available(false);
     this->pump();
     EXPECT_TRUE(any_frame_of_type(conn->sent_text_, "client/state"))

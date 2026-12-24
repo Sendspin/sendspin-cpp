@@ -2359,6 +2359,8 @@ TEST(NoiseTransport, ASendFailureAfterTheEncryptDropsTheConnectionInItsTick) {
         conn->set_server_hello_received(true);
         conn->apply_server_activate({SendspinActivity::PLAYBACK}, ActiveRoles{"controller@v1"},
                                     std::nullopt, std::nullopt);
+        // A clock measurement, which the client/state waits for.
+        conn->time_filter().update(0, 1000, platform_time_us());
         // Not due until the row opens it, so only the row's own site sends.
         conn->time_burst().next_burst_due_time_ =
             platform_time_us() / 1000 + SendspinClientConfig::DEFAULT_BURST_INTERVAL_MS;

@@ -908,7 +908,7 @@ if (!client.start()) {
 client.connect_to("ws://192.168.1.10:8928/sendspin");
 
 // Main loop: call loop() periodically to deliver callbacks. Connection work runs on the library's
-// protocol task and does not wait for it.
+// protocol task.
 while (running) {
     client.loop();
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -936,7 +936,7 @@ A pairing attempt in flight is cut short the same way: `on_clear_pairing_code()`
 
 Listener callbacks fire from inside `stop()`, after every role and the group state have been reset, so a callback that reads the client through its getters sees the stopped state; one that calls `connect_to()` or `disconnect()` is ignored. `is_started()` reads `false` throughout and is safe to call from any thread. Call `start()` and `stop()` only from the main loop thread, and never from a callback (see [Thread Safety Summary](#thread-safety-summary)).
 
-`on_request_high_performance()` and `on_release_high_performance()` fire from the main loop with no internal lock held, and their bodies should only toggle the platform networking mode rather than calling back into the client or a role. A time burst waits for the request to have been delivered before it sends its first time message, so a main loop that stalls delays the next clock measurement rather than measuring it in power-save mode; a release is never delayed that way.
+`on_request_high_performance()` and `on_release_high_performance()` fire from the main loop with no internal lock held, and their bodies should only toggle the platform networking mode rather than calling back into the client or a role. A time burst waits for the request to have been delivered before it sends its first time message, so a main loop that stalls delays the next clock measurement rather than measuring it in power-save mode. On a new connection that also delays the first `client/state`, which the server waits for before it starts a stream. A release is never delayed that way.
 
 Destroying a running client performs the transport half of `stop()` (goodbye, close, join) and dispatches no role teardown or clear callback; the only listener call is `on_release_high_performance()`, once for each hold the main loop granted and has not released. A request the main loop never delivered is dropped unheard, so the listener never sees a release without its request. Role-thread callbacks (`on_audio_output()`, `on_image_decode()`, visualizer deliveries) can still run until the destructor joins their role, so listeners must outlive the client as described in Step 5. Call `stop()` first when the clear callbacks matter.
 
@@ -1339,7 +1339,8 @@ Using a deprecated member draws a `-Wdeprecated-declarations` warning.
 
 The library runs its connection work on its own protocol task (`SsProto`): every handshake,
 admission, pairing exchange, time sync, watchdog and send. `loop()` only delivers what that task
-and the role threads produced, so a slow main loop delays callbacks but not connections.
+and the role threads produced, so a slow main loop delays callbacks, and the time bursts that wait
+for [`on_request_high_performance()`](#stopping-and-restarting), but not admission.
 
 Most listener callbacks fire on the main loop thread (the thread calling `client.loop()`). The exceptions are:
 
