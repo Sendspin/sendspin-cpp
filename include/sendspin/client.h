@@ -103,9 +103,9 @@ public:
     ///
     /// server_id is the base64url public key of the server entering pairing. Fires at most
     /// once per pairing server/activate, whatever the method; the exchange ends at on_paired or
-    /// on_pairing_aborted, or at neither when the server cancels it with a server/activate
-    /// (pairing.md "Entering and leaving pairing") or its connection closes without an abort, such
-    /// as a loss, disconnect() or stop().
+    /// on_pairing_aborted, or at neither when the server cancels it with a server/activate the
+    /// client accepts (pairing.md "Entering and leaving pairing") or its connection closes without
+    /// an abort, such as a loss, disconnect() or stop().
     virtual void on_pairing_attempt(std::string_view /*server_id*/) {}
 
     /// @brief Called when a pairing exchange completes and a long-term record is stored

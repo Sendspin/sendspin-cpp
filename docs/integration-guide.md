@@ -992,10 +992,10 @@ observes pairing via `SendspinClientListener` callbacks:
    Either way, do not treat this callback as a disconnect notification; poll `is_connected()`
    if the application needs to track that.
 
-A server can also end an attempt with a `server/activate` in place of the next pairing message
-(`pairing.md` "Entering and leaving pairing"), and an attempt also ends when its connection closes
-without an abort, such as a loss, `disconnect()` or `stop()`. Neither `on_paired` nor
-`on_pairing_aborted` fires then, but `on_clear_pairing_code` / `on_close_pairing_window` still
+A server can also end an attempt with a `server/activate` the client accepts, in place of the next
+pairing message (`pairing.md` "Entering and leaving pairing"), and an attempt also ends when its
+connection closes without an abort, such as a loss, `disconnect()` or `stop()`. Neither `on_paired`
+nor `on_pairing_aborted` fires then, but `on_clear_pairing_code` / `on_close_pairing_window` still
 withdraw any prompt the attempt showed. A pairing window the operator opened stays open, except
 across `stop()`.
 
@@ -1698,7 +1698,8 @@ The capture buffer and an encoder's chunk scratch are allocated by the first `st
 
 Delivered via `SendspinClientListener::on_pairing_aborted`. An activation naming a pairing
 method or format the client does not offer is answered with a `pair/abort` carrying
-`method_not_supported` and no listener callback at all; the connection stays open.
+`method_not_supported`, and the connection stays open. The callback fires only if that ends an
+attempt an earlier activation began.
 
 ### SendspinPairingCodeChannel
 
