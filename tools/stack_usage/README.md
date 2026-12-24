@@ -8,10 +8,30 @@ call graphs GCC writes with `-fcallgraph-info=su`. The `DEFAULT_*_STACK_SIZE` de
   sends, `std::function` callbacks, esp_http_server, esp_transport and esp_event callbacks), plus
   frames for precompiled newlib functions, read from their xtensa `entry` instruction with
   `xtensa-esp32-elf-objdump -d libc.a`.
-- `tasks.json`: each task's root, the function its FreeRTOS task starts in, plus
-  `source_flac_encode`, the FLAC encode's own root (see the source, FLAC note below).
+- `tasks.json`: each task's root, the function its FreeRTOS task starts in, and for the source
+  task without Opus or without any encoder, the functions that configuration leaves out.
+- `compare.sh`: builds two commits and measures both with this checkout's tables.
+- `report.py`: writes what changed between them as Markdown.
+
+## Comparing two commits
+
+CI (`.github/workflows/stack-usage.yml`) runs `compare.sh` on every pull request that can change a
+stack, posts the report as a comment, and fails when a task no longer fits its default with the
+margin. A pull request from a fork has the report in the job summary only. To run it locally, in an
+ESP-IDF environment (`. $IDF_PATH/export.sh`):
+
+```bash
+tools/stack_usage/compare.sh main HEAD /path/to/scratch
+```
+
+It builds with micro-opus in floating point, whose chains are at least as deep as fixed point's in
+the current figures. Still done by hand: updating the figures below, and the default itself, when
+the report says they no longer match or fit, and adding the `edges.json` targets of a new indirect
+call, which the report cannot see (see [Keeping the tables current](#keeping-the-tables-current)).
 
 ## Recipe
+
+`compare.sh` does the first three steps for each commit. To measure one build by hand:
 
 1. Create a scratch ESP-IDF project that depends on this repository:
 
@@ -136,11 +156,14 @@ Measured on xtensa-esp32 with ESP-IDF 5.5 and GCC 14.2, at `-Os` (ESPHome's defa
 | --- | --- | --- | --- | --- | --- | --- |
 | httpd | `httpd_thread` | esp_http_server's own WebSocket upgrade response (544 to 576 bytes) | 4,032 | 3,968 | 4,608 (`DEFAULT_HTTPD_STACK_SIZE`) | shared ESP-IDF tail |
 | websocket client | `esp_websocket_client_task` | library event handler (3,520 / 3,616) closing on a stalled protocol task via `fail_inbound()` through the inbound transport's close | 3,904 | 3,984 | 4,608 (`DEFAULT_WEBSOCKET_STACK_SIZE`) | shared ESP-IDF tail |
-| protocol task | task entry | as bounded: an esp_websocket_client send error into the event handler, `handle_data()`, `fail_inbound()` and `httpd_sess_trigger_close` (unreachable); reachable: a pairing confirm dropping an outbound connection whose goodbye send fails (6,032 at -Os, 6,240 at -Og) | 6,656 | 6,800 | 7,680 (`DEFAULT_PROTOCOL_TASK_STACK_SIZE`) | shared ESP-IDF tail |
+| protocol task | task entry | as bounded: an esp_websocket_client send error into the event handler, `handle_data()`, `fail_inbound()` and `httpd_sess_trigger_close` (unreachable); reachable: a pairing confirm dropping an outbound connection whose goodbye send fails (6,016 at -Os, 6,208 at -Og) | 6,640 | 6,768 | 7,680 (`DEFAULT_PROTOCOL_TASK_STACK_SIZE`) | shared ESP-IDF tail |
 | sync task | `thread_entry()` | the Opus decode, `quant_partition()` charged one pass | 4,400 | 4,464 | 6,192 (`SYNC_TASK_STACK_SIZE` in `src/sync_task.cpp`) | shared ESP-IDF tail |
-| source, PCM | `thread_entry()` | `begin_chunk()`'s outbound acquire | 1,104 | 1,168 | 2,048 (`DEFAULT_SOURCE_TASK_STACK_SIZE`) | FreeRTOS critical-section assert |
+| source, PCM | `thread_entry()` | `begin_chunk()`'s outbound acquire | 1,088 | 1,152 | 2,048 (`DEFAULT_SOURCE_TASK_STACK_SIZE`) | FreeRTOS critical-section assert |
 | source, Opus | `thread_entry()` | the FLAC encode it falls back to at -Os, the Opus warm-up encode in floating point at -Og | 4,464 | 4,448 | 5,632 (`DEFAULT_OPUS_SOURCE_TASK_STACK_SIZE`) | libgcc `__divdi3` / shared ESP-IDF tail |
 | source, FLAC | `thread_entry()` | the FLAC encode through micro-flac's LPC design | 4,464 | 4,432 | 5,120 (`DEFAULT_FLAC_SOURCE_TASK_STACK_SIZE`) | libgcc `__divdi3` |
+
+The sync and source totals start at `thread_entry()`. The two frames above it, `pthread_task_func()`
+and `std::thread`'s `_M_run()`, add 64 bytes at either level, which the notes and `report.py` count.
 
 Notes per task:
 
@@ -151,27 +174,25 @@ Notes per task:
   connection takes. 3,984 + 384 = 4,368, rounded up.
 - protocol task: noise-c and libsodium included. The bounded chain's tail cannot execute (an
   outbound connection never reaches the server connection's close override), but the default
-  covers it anyway: 6,800 + 384 = 7,184, rounded up to 7,680. The reachable chain alone needs
-  6,240 + 384 = 6,624.
+  covers it anyway: 6,768 + 384 = 7,152, rounded up to 7,680. The reachable chain alone needs
+  6,208 + 384 = 6,592.
 - sync task: the larger of micro-opus's fixed- and floating-point builds. With `quant_partition()`'s
-  other four levels, 4,464 + 576 + 384 = 5,424. The listener's `on_audio_output()` runs on this
-  task and is not counted; the rest of the stack, 768 bytes, is for it.
-- source, PCM: the task sends nothing itself and logs nothing. The `std::thread` entry frames
-  above `thread_entry()` are not counted and come out of the rounding slack. 1,168 + 384 = 1,552,
+  other four levels, 4,464 + 64 + 576 + 384 = 5,488. The listener's `on_audio_output()` runs on
+  this task and is not counted; the rest of the stack, 704 bytes, is for it.
+- source, PCM: the task sends nothing itself and logs nothing. 1,152 + 64 + 384 = 1,600,
   rounded up.
 - source, Opus: the larger of micro-opus's fixed- and floating-point builds. In floating point the
   graph also reaches SILK, over 18 KB that the CELT-only encoder never runs; delete the build's
-  `silk/enc_API.c.ci` before measuring. `quant_partition()` nests four levels deeper than charged,
-  576 bytes more, added here whether or not the deepest chain runs through it: 4,464 + 576 + 384 =
-  5,424, rounded up.
+  `silk/enc_API.c.ci` before measuring, as `compare.sh` does. `quant_partition()` nests four
+  levels deeper than charged, 576 bytes more, added here whether or not the deepest chain runs
+  through it: 4,464 + 64 + 576 + 384 = 5,488, rounded up.
 - source, FLAC: the task's whole bound can be the Opus encode, which a FLAC config never runs (GCC
-  devirtualizes the encoder calls speculatively, so `edges.json` cannot leave it out), so the
-  FLAC chain is measured from its own root, `FlacSourceEncoder::encode()` (`tasks.json`'s
-  `source_flac_encode`: 4,272 / 4,256), plus the frames above it, `thread_entry()`, `run()`,
-  `process()` and `finish_chunk()` (192 / 176). It runs through micro-flac's LPC code, compiled in
-  by default (`MICRO_FLAC_ENCODER_ENABLE_LPC`) though the source never turns LPC on. micro-flac's
-  component builds its own sources at `-O2` under either optimization level, so its frames are
-  the same in both columns. 4,464 + 384 = 4,848, rounded up.
+  devirtualizes the encoder calls speculatively, so `edges.json` cannot leave it out), so
+  `tasks.json`'s `source_flac` leaves out `OpusSourceEncoder`'s functions. The chain runs through
+  micro-flac's LPC code, compiled in by default (`MICRO_FLAC_ENCODER_ENABLE_LPC`) though the
+  source never turns LPC on. micro-flac's component builds its own sources at `-O2` under either
+  optimization level, so its frames are the same in both columns. 4,464 + 64 + 384 = 4,912,
+  rounded up.
 
 ## Margin and rounding
 

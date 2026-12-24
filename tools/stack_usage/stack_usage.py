@@ -62,6 +62,8 @@ class Graph:
         self.edges = collections.defaultdict(set)
         # Functions given call targets by edges.json.
         self.patched = set()
+        # Functions the task being measured never runs (tasks.json's "without").
+        self.excluded = set()
 
     def load(self, build_dir):
         for root, _, files in os.walk(build_dir):
@@ -192,7 +194,8 @@ class Graph:
                     self.edges[src].update(dsts)
 
     def callees(self, sym):
-        return sorted(t for t in self.edges.get(sym, ()) if t != INDIRECT)
+        return sorted(t for t in self.edges.get(sym, ())
+                      if t != INDIRECT and t not in self.excluded)
 
     def reachable(self, root):
         seen, pending = set(), [root]
@@ -369,6 +372,10 @@ def main():
     for task, roots in tasks.items():
         if args.task and task not in args.task:
             continue
+        without = []
+        if isinstance(roots, dict):
+            roots, without = roots["roots"], roots["without"]
+        graph.excluded = {sym for name in without for sym in graph.resolve(name)}
         for root_name in roots:
             for root in graph.resolve(root_name):
                 total, path = graph.deepest(root)
