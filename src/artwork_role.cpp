@@ -571,41 +571,24 @@ void ArtworkRole::Impl::handle_stream_end() {
     this->stream_active = false;
     this->discard_all_pending();
     // The decode thread drops every channel's parked or half-assembled image when it reaches the
-    // marker; the main loop's STREAM_END clears the channels.
+    // marker; the main loop clears the channels.
     this->hand_marker(ArtworkItemType::DISCARD, ARTWORK_ALL_CHANNELS, generation);
 
-    this->enqueue_stream_event(ArtworkEventType::STREAM_END, generation);
-}
-
-void ArtworkRole::Impl::enqueue_stream_event(ArtworkEventType event, uint32_t generation) const {
-    push_event_or_log(this->inbox, InboxEventType::ARTWORK_STREAM, static_cast<uint8_t>(event), TAG,
-                      "STREAM_END", generation);
+    // Through the slot the displays use rather than the event ring, so a drain that takes a display
+    // of the next stream always takes this end with it. The write replaces the ended stream's
+    // displays still in the slot.
+    this->event_state->display_slot.write(ArtworkDisplayUpdate{.stream_ended = true}, generation);
 }
 
 // ============================================================================
-// Event dispatch (main thread) - lifecycle via the ring, scheduled displays via polling
+// Display drain (main thread)
 // ============================================================================
-
-void ArtworkRole::Impl::handle_stream_ring_event(ArtworkEventType event) {
-    switch (event) {
-        case ArtworkEventType::STREAM_END:
-            this->clear_every_channel();
-            break;
-    }
-}
 
 void ArtworkRole::Impl::clear_every_channel() {
-    // The end bumped every slot epoch (discard_all_pending()), which tells the ended stream's
-    // images from any the next stream has already delivered. A held display with a stale epoch is
-    // dropped here. One still in display_slot is left to the deadline check, and one parked behind
-    // the gate to deliver(): each drops the ended stream's and lets the next stream's through,
-    // after these clears.
-    for (uint8_t slot = 0; slot < ARTWORK_MAX_SLOTS; ++slot) {
-        if (this->held_displays.epochs[slot] !=
-            this->slot_epochs[slot].load(std::memory_order_relaxed)) {
-            this->held_displays.valid_mask &= static_cast<uint8_t>(~(1U << slot));
-        }
-    }
+    // Every hold belongs to the stream that ended: the drain clears before it folds the update that
+    // carried the end. An image parked behind a gate is left to its slot epoch, which deliver()
+    // checks: it can be the next stream's.
+    this->held_displays = {};
     {
         // A clear is itself a delivery that must be acked: it may drive a fade-out, and it
         // supersedes any un-acked frame for the slot, so exactly one frame_done() is owed
@@ -628,14 +611,16 @@ void ArtworkRole::Impl::clear_every_channel() {
 }
 
 void ArtworkRole::Impl::drain_events() {
-    // Fold any newly published display update into the held displays, latest-wins per slot. A
-    // stream end or teardown drained this tick has already dropped the holds it ended
-    // (clear_every_channel()).
+    // Deliver a stream end the slot carries, then fold the displays, which are later than it, into
+    // the held displays.
     ArtworkDisplayUpdate update{};
     bool have_update = false;
     take_current_payload(*this, this->event_state->display_slot, update, have_update, TAG,
                          "artwork displays");
     if (have_update) {
+        if (update.stream_ended) {
+            this->clear_every_channel();
+        }
         merge_artwork_display_update(this->held_displays, update);
     }
 
@@ -687,18 +672,24 @@ void ArtworkRole::Impl::drain_events() {
         if (overdue_us < 0) {
             continue;
         }
-        this->held_displays.valid_mask &= static_cast<uint8_t>(~bit);
-        // A per-channel clear is scheduled exactly like a frame, offset shift included, so a
-        // consumer can fade out on the same lead it would have faded in on.
-        const bool is_clear = (this->held_displays.clear_mask & bit) != 0;
         if (this->ack_enabled(slot)) {
             // Arm the "awaiting frame_done()" state before the callback fires and release the
             // mutex before invoking it: frame_done() may be called synchronously from inside
             // on_image_display()/on_image_clear(), which would deadlock if this mutex were still
             // held.
             std::lock_guard<std::mutex> lock(this->drain_task->slot_mutex);
-            this->drain_task->slot_gates[slot].ack_state = SlotAckState::PRESENTED;
+            auto& gate = this->drain_task->slot_gates[slot];
+            if (gate.ack_state == SlotAckState::PRESENTED) {
+                // A stream end's clear took the gate over after this image was decoded, so the
+                // display waits, still held, for the frame_done() the clear is owed.
+                continue;
+            }
+            gate.ack_state = SlotAckState::PRESENTED;
         }
+        this->held_displays.valid_mask &= static_cast<uint8_t>(~bit);
+        // A per-channel clear is scheduled exactly like a frame, offset shift included, so a
+        // consumer can fade out on the same lead it would have faded in on.
+        const bool is_clear = (this->held_displays.clear_mask & bit) != 0;
         if (this->listener) {
             if (is_clear) {
                 this->listener->on_image_clear(slot);
@@ -711,9 +702,7 @@ void ArtworkRole::Impl::drain_events() {
 
 void ArtworkRole::Impl::complete_teardown() {
     // A teardown ends the stream like a stream/end, ahead of anything the next connection's stream
-    // displays. Every hold predates it, since drain_events() catches up before it folds, and is
-    // dropped whatever its epoch: cleanup() moves the generation on before it bumps the epochs.
-    this->held_displays = {};
+    // displays.
     this->clear_every_channel();
 }
 
@@ -722,12 +711,14 @@ void ArtworkRole::Impl::complete_teardown() {
 // ============================================================================
 
 void ArtworkRole::Impl::cleanup() {
-    // Stamps every event queued from here on, so an event queued for the stream this teardown
-    // ends is discarded at the drain (see event_is_current()).
+    this->stream_active = false;
+    // Ahead of the generation, so a thread that acts on the new generation also sees the parked and
+    // displayed images of the old stream as stale.
+    this->discard_all_pending();
+    // Stamps every event queued from here on, so one queued for the stream this teardown ends is
+    // discarded at the drain (see event_is_current()).
     const uint32_t generation =
         this->cleanup_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
-    this->stream_active = false;
-    this->discard_all_pending();
 
     // Return the items the decode thread has not taken; one it takes before this carries the
     // earlier stamp, which its take() discards. The wake has it drop the images it parks or

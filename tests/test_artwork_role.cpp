@@ -180,7 +180,7 @@ public:
         // Deliberately outside the lock above: frame_done() takes the Impl's own slot_mutex, and
         // this call must not be made while holding this listener's mutex (which nothing else
         // needs, but keeping the pattern lock-then-release-then-reenter is the safe shape the
-        // production code itself uses: see drain_events()/handle_stream_ring_event()).
+        // production code itself uses: see drain_events()).
         if (this->frame_done_on_display && this->impl != nullptr) {
             this->impl->frame_done(slot);
         }
@@ -464,11 +464,10 @@ void poll_drain_until(ArtworkRole::Impl& impl, Pred pred) {
 // Asserts pred() stays false for the whole window while the main loop keeps draining: the
 // drain-driving counterpart of RecordingListener::never_within(). A negative check on clears or
 // displays must use this one rather than never_within(), because on_image_clear()/
-// on_image_display() fire only from drain_events() and handle_stream_ring_event(), both on this
-// (main loop) thread: a window that parks the test thread instead of driving the loop freezes
-// the very counter it is watching, so the assertion could never fail. never_within() stays correct
-// for decodes, which the decode thread produces on its own. Returns true if pred() never became
-// true (the expected outcome).
+// on_image_display() fire only from drain_events(), on this (main loop) thread: a window that parks
+// the test thread instead of driving the loop freezes the very counter it is watching, so the
+// assertion could never fail. never_within() stays correct for decodes, which the decode thread
+// produces on its own. Returns true if pred() never became true (the expected outcome).
 template <typename Pred>
 bool poll_drain_never(ArtworkRole::Impl& impl, Pred pred, std::chrono::milliseconds window) {
     const auto deadline = std::chrono::steady_clock::now() + window;
@@ -1218,17 +1217,10 @@ TEST(ArtworkFrameDoneGate, AStreamEndDropsOnlyItsOwnParkedImage) {
     struct End {
         const char* name;
         void (*protocol_half)(ArtworkRole::Impl&);
-        void (*main_half)(ArtworkRole::Impl&);
     };
     const End ends[] = {
-        {"stream/end", [](ArtworkRole::Impl& impl) { impl.handle_stream_end(); },
-         [](ArtworkRole::Impl& impl) {
-             impl.handle_stream_ring_event(ArtworkEventType::STREAM_END);
-         }},
-        {"teardown", [](ArtworkRole::Impl& impl) { impl.cleanup(); },
-         [](ArtworkRole::Impl& impl) {
-             catch_up_teardown(impl, impl.cleanup_generation.load());
-         }},
+        {"stream/end", [](ArtworkRole::Impl& impl) { impl.handle_stream_end(); }},
+        {"teardown", [](ArtworkRole::Impl& impl) { impl.cleanup(); }},
     };
     for (const End& end : ends) {
         for (const bool next_stream : {false, true}) {
@@ -1261,7 +1253,7 @@ TEST(ArtworkFrameDoneGate, AStreamEndDropsOnlyItsOwnParkedImage) {
                 end.protocol_half(*impl);
             }
 
-            end.main_half(*impl);
+            impl->drain_events();
             EXPECT_EQ(listener.clear_count(), 1U);
             if (next_stream) {
                 decode_thread_pass();
@@ -1288,8 +1280,9 @@ TEST(ArtworkFrameDoneGate, ClearGateHoldsNextStreamFirstFrame) {
     poll_drain_until(*impl, [&] { return listener.display_count() >= 1; });
 
     // stream/end fires the clear callback but the clear's own ack is still outstanding.
-    impl->handle_stream_ring_event(ArtworkEventType::STREAM_END);
-    listener.wait_until([&] { return listener.clears.size() >= 1; });
+    impl->handle_stream_end();
+    impl->drain_events();
+    ASSERT_EQ(listener.clear_count(), 1U);
 
     impl->handle_stream_start(ServerArtworkStreamObject{});
     send_frame(*impl, 0, 'B');
@@ -1473,8 +1466,9 @@ TEST(ArtworkChannelClear, StreamEndOnTopOfUnackedChannelClearFiresAgain) {
     // The queue then ends. stream/end is a distinct lifecycle event, so it fires on_image_clear()
     // again rather than being swallowed because a clear is already outstanding: it supersedes
     // that clear the same way it supersedes an un-acked frame.
-    impl->handle_stream_ring_event(ArtworkEventType::STREAM_END);
-    listener.wait_until([&] { return listener.clears.size() >= 2; });
+    impl->handle_stream_end();
+    impl->drain_events();
+    ASSERT_EQ(listener.clear_count(), 2U);
 
     // Superseded, not stacked: exactly one ack is owed for the two clears, so a single frame_done()
     // releases the gate for the next stream's first frame.
@@ -1950,43 +1944,32 @@ TEST(ArtworkChannelReporting, NoConfiguredChannelsReportsNothing) {
     EXPECT_FALSE(state.artwork.has_value());
 }
 
-// The main loop can fold the next stream's display into its holds before it delivers the previous
-// stream's end, when both reach it after that tick's event drain, so the end drops only the holds
-// whose epoch it moved past. A teardown drops every hold: it can be caught up on before cleanup()
-// has bumped the epochs, which its row stages by moving cleanup_generation alone. The hold is
-// written directly (held_displays): nothing public orders the threads that finely.
-TEST(ArtworkDisplayHandOff, AStreamEndKeepsOnlyTheNextStreamsHeldDisplay) {
-    struct Row {
-        const char* name;
-        bool teardown;
-        bool stale_epoch;
-        size_t expected_displays;
-    };
-    const Row rows[] = {{"stream/end, the next stream's display", false, false, 1},
-                        {"stream/end, the ended stream's display", false, true, 0},
-                        {"teardown, epochs not bumped yet", true, false, 0}};
-    for (const Row& row : rows) {
-        SCOPED_TRACE(row.name);
-        auto impl = make_impl(make_single_slot_config(false));
+// A stream's end and the next stream's image can both be waiting when the main loop drains. The end
+// is delivered first, so the image outlives its clear; on a gated channel the image then waits for
+// the clear's frame_done(), though it was decoded, and so passed the gate, before the clear armed
+// it. The decode thread's step runs on the test thread, which puts the decode ahead of the drain.
+TEST(ArtworkDisplayHandOff, AStreamEndIsDeliveredBeforeTheNextStreamsDisplay) {
+    for (const bool gated : {false, true}) {
+        SCOPED_TRACE(gated ? "gated" : "ungated");
         RecordingListener listener;
+        auto impl = make_impl(make_single_slot_config(gated));
         impl->listener = &listener;
-        const uint32_t ended_epoch = impl->slot_epochs[0].load();
-        if (row.teardown) {
-            impl->cleanup_generation.fetch_add(1);
-        } else {
-            impl->handle_stream_end();
-        }
-        impl->held_displays.epochs[0] =
-            row.stale_epoch ? ended_epoch : impl->slot_epochs[0].load();
-        impl->held_displays.valid_mask = 0x01;
+        ThreadlessBinding binding(*impl);
+        impl->handle_stream_start(ServerArtworkStreamObject{});
+        impl->handle_stream_end();
+        impl->handle_stream_start(ServerArtworkStreamObject{});
+        send_frame(*impl, 0, 'A');
+        run_decode_steps(*impl);
+        ASSERT_EQ(listener.decode_count(), 1U);
 
-        if (!row.teardown) {
-            impl->handle_stream_ring_event(ArtworkEventType::STREAM_END);
-        }
         impl->drain_events();
-
         EXPECT_EQ(listener.clear_count(), 1U);
-        EXPECT_EQ(listener.display_count(), row.expected_displays);
+        EXPECT_EQ(listener.display_count(), gated ? 0U : 1U);
+
+        impl->frame_done(0);
+        impl->drain_events();
+        EXPECT_EQ(listener.display_count(), 1U);
+        EXPECT_EQ(listener.clear_count(), 1U) << "the end was delivered again";
     }
 }
 
@@ -2260,10 +2243,10 @@ TEST(ArtworkHandOff, APartAfterAMarkerForItsChannelIsDropped) {
     }
 }
 
-// An item handed over before a teardown, which the decode thread takes after the teardown moved
-// the role's generation on but before its recall, is returned by its take unprocessed. Staged by
-// moving cleanup_generation on directly, as cleanup() does first, with the decode thread's step
-// run on the test thread: no public call stops a teardown between its bump and its recall.
+// An item handed over before a teardown, which the decode thread takes after the teardown moved the
+// role's generation on but before its recall, is returned by its take unprocessed. Staged by moving
+// cleanup_generation on directly, as cleanup() does before its recall, with the decode thread's
+// step run on the test thread: no public call stops a teardown between its bump and its recall.
 TEST(ArtworkHandOff, AnItemStampedBeforeATeardownIsDiscardedAtItsTake) {
     struct Row {
         const char* name;
