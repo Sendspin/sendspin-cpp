@@ -80,8 +80,8 @@ bool SendspinDecoder::process_header(const uint8_t* data, size_t data_size, Chun
             // Constructed in its buffer on the first FLAC header; reset_decoders() readies it for
             // each later one. micro-flac allocates the rest of its state with FLAC_MALLOC, which
             // fails without aborting; its operator new allocations, an Ogg demuxer and stored
-            // metadata blocks, never run here, as the parser admits only a codec_header of fLaC
-            // and a last STREAMINFO block (decode_flac_codec_header() in protocol.cpp).
+            // metadata blocks, never run here, as the parser hands on only fLaC and a STREAMINFO
+            // block marked last (decode_flac_codec_header() in protocol.cpp).
             micro_flac::FLACDecoder* flac = this->flac_decoder();
             if (flac == nullptr) {
                 if (!this->flac_decoder_buf_.allocate(sizeof(micro_flac::FLACDecoder),

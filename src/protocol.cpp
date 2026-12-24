@@ -215,10 +215,7 @@ static bool read_enum_list(JsonArrayConst list, const char* name,
 }
 
 // roles/player/v1.md "Codec framing": a FLAC codec_header carries the fLaC marker followed by the
-// STREAMINFO block, in standard Base64, so it is exactly the bytes FlacCodecHeader holds. With no
-// block after it, STREAMINFO is the last metadata block, and RFC 9639 section 8.1 "Metadata Block
-// Header" requires its block header to say so; one with the flag clear claims blocks the header
-// does not carry (and leaves micro-flac waiting for them).
+// STREAMINFO block, in standard Base64, so it is exactly the bytes FlacCodecHeader holds.
 static constexpr std::array<uint8_t, 8> FLAC_CODEC_HEADER_PREFIX = {
     'f',  'L',  'a',  'C',
     0x80,              // last-metadata-block flag, block type 0 (STREAMINFO)
@@ -240,6 +237,10 @@ static bool decode_flac_codec_header(std::string_view encoded, FlacCodecHeader* 
         decoded != header->size()) {
         return false;
     }
+    // The 42 bytes leave no room for another metadata block, so the last-metadata-block flag (RFC
+    // 9639 section 8.1 "Metadata Block Header") is ignored, and set here because micro-flac waits
+    // for another block when it is clear.
+    (*header)[4] |= 0x80;
     return std::equal(FLAC_CODEC_HEADER_PREFIX.begin(), FLAC_CODEC_HEADER_PREFIX.end(),
                       header->begin());
 }

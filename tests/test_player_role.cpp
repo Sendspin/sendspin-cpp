@@ -1060,7 +1060,7 @@ TEST(PlayerStreamStart, AFormatThePlayerDidNotListIsRefused) {
 
 namespace {
 
-// A FLAC codec header as stream/start carries it: "fLaC", a last STREAMINFO block header, and a
+// A FLAC codec header as the parse hands it on: "fLaC", a last STREAMINFO block header, and a
 // STREAMINFO (RFC 9639 section 8.2) of 4096-sample blocks in the given format, its MD5 left
 // distinct so a copy that drops or moves a byte shows.
 FlacCodecHeader flac_codec_header(uint32_t sample_rate, uint8_t channels, uint8_t bits) {
