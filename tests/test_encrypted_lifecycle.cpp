@@ -2241,7 +2241,8 @@ public:
         ASSERT_NE(owned, nullptr) << "admit() takes a connection from connection()";
         ConnectionManager& manager = *this->client_storage->connection_manager_;
         manager.install_admitted(owned, owned_roles);
-        // The listing the client/state the stand-in is never sent would have recorded
+        // The listing the client/state the stand-in is never sent would have recorded, taken from
+        // the private build_client_state() so that it is what the client offers
         const ClientStateMessage state =
             client_state_for_roles(this->client_storage->build_client_state(), owned_roles);
         if (state.player.has_value()) {
@@ -4160,18 +4161,18 @@ bool last_state_offers_output_delay(const FakeEncryptedServer& server) {
 }  // namespace
 
 // roles/player/v1.md "Output delay": a client that holds a pairing record does not list
-// 'set_output_delay' on an unpaired session, so a set_output_delay sent there is ignored, whatever
-// its value; one that holds none may offer it and honours it.
+// 'set_output_delay' on an unpaired session, so a set_output_delay sent there is ignored, in range
+// or not; one that holds none may offer it and honours it.
 TEST(EncryptedLifecycle, UnpairedSessionOffersSetOutputDelayOnlyWithoutARecord) {
     struct Row {
         const char* name;
         bool holds_record;
-        int sent_delay_ms;
+        std::vector<int> sent_delays_ms;
         uint16_t port;
     };
     const Row rows[] = {
-        {"Control: no record held", false, 300, UNPAIRED_DELAY_NO_RECORD_TEST_PORT},
-        {"a record held, the delay out of range", true, 5001, UNPAIRED_DELAY_RECORD_TEST_PORT},
+        {"Control: no record held", false, {300}, UNPAIRED_DELAY_NO_RECORD_TEST_PORT},
+        {"a record held", true, {300, 5001}, UNPAIRED_DELAY_RECORD_TEST_PORT},
     };
     for (const Row& row : rows) {
         SCOPED_TRACE(row.name);
@@ -4202,11 +4203,13 @@ TEST(EncryptedLifecycle, UnpairedSessionOffersSetOutputDelayOnlyWithoutARecord) 
         pump_until(client, [&] { return server.client_state_count() > 0; });
         EXPECT_EQ(last_state_offers_output_delay(server), !row.holds_record);
 
-        // The volume command is the barrier: both arrive on one connection, in order.
-        ASSERT_TRUE(server.send_app_json(
-            R"({"type":"server/command","payload":{"player":{"command":"set_output_delay",)"
-            R"("output_delay_ms":)" +
-            std::to_string(row.sent_delay_ms) + "}}}"));
+        // The volume command is the barrier: all arrive on one connection, in order.
+        for (const int delay_ms : row.sent_delays_ms) {
+            ASSERT_TRUE(server.send_app_json(
+                R"({"type":"server/command","payload":{"player":{"command":"set_output_delay",)"
+                R"("output_delay_ms":)" +
+                std::to_string(delay_ms) + "}}}"));
+        }
         ASSERT_TRUE(server.send_app_json(
             R"({"type":"server/command","payload":{"player":{"command":"volume","volume":55}}})"));
         pump_until(client, [&] { return player.get_volume() == 55 || server.closed(); });

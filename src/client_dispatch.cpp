@@ -765,9 +765,8 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
                 player_commands =
                     this->connection_manager_->find_admitted(conn)->player_commands_listed;
                 if (this->withholds_paired_only_commands(*conn)) {
-                    // roles/player/v1.md "Output delay": a re-handshake can unpair the session
-                    // after the listing
-                    player_commands.erase(SendspinPlayerCommand::SET_OUTPUT_DELAY);
+                    // A re-handshake can unpair the session after the listing
+                    withhold_paired_only_commands(player_commands);
                 }
             }
             ServerCommandMessage cmd_msg;

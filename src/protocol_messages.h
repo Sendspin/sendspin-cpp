@@ -1066,13 +1066,10 @@ inline ClientStateMessage client_state_for_roles(const ClientStateMessage& snaps
     return msg;
 }
 
-/// @brief Removes from `msg` the commands a client that holds a pairing record lists only on
+/// @brief Removes from `commands` those a client that holds a pairing record offers only on
 /// paired sessions (roles/player/v1.md "Output delay"): set_output_delay
-/// @param msg One connection's client/state, as client_state_for_roles() built it.
-inline void withhold_paired_only_commands(ClientStateMessage& msg) {
-    if (msg.player.has_value()) {
-        msg.player->supported_commands.erase(SendspinPlayerCommand::SET_OUTPUT_DELAY);
-    }
+inline void withhold_paired_only_commands(EnumSet<SendspinPlayerCommand>& commands) {
+    commands.erase(SendspinPlayerCommand::SET_OUTPUT_DELAY);
 }
 
 /// @brief Outgoing client-stream/start message announcing the source's input stream format
