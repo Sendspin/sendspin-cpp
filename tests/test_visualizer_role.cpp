@@ -1261,10 +1261,10 @@ std::unique_ptr<VisualizerRole::Impl> make_impl_with_stream(VisualizerStreamConf
 }  // namespace
 
 // roles/visualizer/v1.md "client/state visualizer object": a types list carrying 'spectrum'
-// without a spectrum object, a rate_max of zero while asking for data, or a spectrum object with
-// no bins or with f_min at or above f_max, is a protocol error the server closes the connection
-// for, so the role refuses the configuration rather than letting the consumer discover it as a
-// disconnect. client/state reports a spectrum object without the spectrum type too, so its limits
+// without a spectrum object, a rate_max of zero, or a spectrum object with no bins or with f_min
+// at or above f_max, is a protocol error the server closes the connection for, so the role refuses
+// the configuration rather than letting the consumer discover it as a disconnect. client/state
+// reports rate_max without types, and a spectrum object without the spectrum type, so their limits
 // hold either way.
 TEST(VisualizerStartValidation, SpecInvalidStreamConfigRefusesToStart) {
     const VisualizerSpectrumConfig spectrum{
@@ -1297,6 +1297,8 @@ TEST(VisualizerStartValidation, SpecInvalidStreamConfigRefusesToStart) {
          VisualizerStreamConfig{.types = {VisualizerDataType::SPECTRUM}, .rate_max = 25}, false},
         {"zero rate_max while requesting a type",
          VisualizerStreamConfig{.types = {VisualizerDataType::BEAT}, .rate_max = 0}, false},
+        {"zero rate_max while requesting no type", VisualizerStreamConfig{}, false},
+        {"Control: no type and a positive rate", VisualizerStreamConfig{.rate_max = 25}, true},
         {"Control: f_min just below f_max",
          VisualizerStreamConfig{.types = {VisualizerDataType::SPECTRUM},
                                 .rate_max = 25,

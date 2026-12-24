@@ -429,7 +429,7 @@ struct PlayerRoleConfig {
     /// which the ring is sized to include. The client advertises the two thirds of it that hold
     /// encoded frames at the smallest chunk size to the server as buffer_capacity. The advertised
     /// value is at most the ring's largest item so that any single chunk the server may send
-    /// fits.
+    /// fits. At least 2; start() fails and logs otherwise.
     size_t audio_buffer_capacity{DEFAULT_AUDIO_BUFFER_CAPACITY};
     int32_t fixed_delay_us{0};
     /// @brief Output delay used until one is persisted, clamped to 5000 like update_output_delay()
@@ -562,7 +562,8 @@ struct ImageSlotPreference {
 
     SendspinImageSource source{};
     SendspinImageFormat format{};
-    /// @brief Pixel dimensions the server delivers this channel's images at.
+    /// @brief Pixel dimensions the server delivers this channel's images at, each at least 1
+    /// unless source is NONE; start() fails and logs otherwise.
     uint16_t width{};
     uint16_t height{};
 
@@ -671,7 +672,8 @@ struct VisualizerStreamConfig {
     /// stream serves outside them is dropped (docs/integration-guide.md, VisualizerStreamConfig)
     std::vector<VisualizerDataType> types{};
     /// @brief Maximum periodic visualization frames per second (applies to LOUDNESS, F_PEAK,
-    /// SPECTRUM). Event types (BEAT, PEAK) are not throttled. Set to the display refresh rate
+    /// SPECTRUM). Event types (BEAT, PEAK) are not throttled. Set to the display refresh rate.
+    /// At least 1, even with no types; start() fails and logs otherwise.
     uint16_t rate_max{};
     /// @brief Spectrum configuration, required if types includes SPECTRUM. A served spectrum that
     /// does not match it is dropped (docs/integration-guide.md, VisualizerStreamConfig)

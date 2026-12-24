@@ -981,6 +981,29 @@ TEST(PlayerHello, TheAdvertisedShareOfTheQuotaHoldsEncodedFrames) {
     }
 }
 
+// A buffer_capacity of 0 admits no audio (roles/player/v1.md "Player Buffer Accounting"), so
+// start() refuses a quota whose advertised share rounds down to it.
+TEST(PlayerHello, StartRefusesAQuotaThatAdvertisesNothing) {
+    struct Row {
+        const char* name;
+        size_t quota;
+        bool starts;
+    };
+    const Row rows[] = {
+        {"no quota", 0, false},
+        {"a quota whose share rounds down to 0", 1, false},
+        {"Control: the smallest quota with a share", 2, true},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        PlayerRoleConfig config = make_player_config();
+        config.audio_buffer_capacity = row.quota;
+        SendspinClient client(make_client_config(row.name));
+        client.add_player(std::move(config));
+        EXPECT_EQ(client.start(), row.starts);
+    }
+}
+
 // roles/player/v1.md "stream/start player object" ignores bit_depth for opus, which decodes to
 // 16-bit samples whatever the server sent. The codec header the sync task decodes with and the
 // params stream_info() reports both carry the decoded depth.

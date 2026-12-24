@@ -183,13 +183,13 @@ bool VisualizerRole::Impl::start(InboundRing* ring) {
     // roles/visualizer/v1.md "client/state visualizer object": rate_max is a positive integer,
     // n_disp_bins is at least 1, and a types list containing 'spectrum' without a spectrum object,
     // or a spectrum object with f_min at or above f_max, is a protocol error the server MUST close
-    // the connection for. The configuration is reported as given, a spectrum object even without
-    // the spectrum type, so a config the spec forbids refuses to start here rather than being
-    // discovered as an unexplained disconnect, the same posture the player takes on its format
-    // list.
+    // the connection for. The configuration is reported as given, rate_max even without types and
+    // a spectrum object even without the spectrum type, so a config the spec forbids refuses to
+    // start here rather than being discovered as an unexplained disconnect, the same posture the
+    // player takes on its format list.
     const VisualizerStreamConfig& stream = this->config.stream;
-    if (stream.rate_max == 0 && !stream.types.empty()) {
-        SS_LOGE(TAG, "VisualizerStreamConfig::rate_max must be positive while types are requested");
+    if (stream.rate_max == 0) {
+        SS_LOGE(TAG, "VisualizerStreamConfig::rate_max must be at least 1");
         return false;
     }
     // A quota that advertises less than one frame (or cannot store one) drops every frame;
