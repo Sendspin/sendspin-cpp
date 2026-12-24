@@ -1127,8 +1127,9 @@ void SendspinClient::drain_inbox() {
     notes.clear();
 
     // --- Role events: bit-gated so an idle tick performs zero inbox mutex acquisitions here ---
-    // Each role drain takes its slot first and catches the role up on its teardowns before
-    // applying anything (see TeardownTracker).
+    // Each role drain but the visualizer's, which skips the held events a teardown has overtaken,
+    // takes its slot first and catches the role up on its teardowns before applying anything (see
+    // TeardownTracker).
 #ifdef SENDSPIN_ENABLE_PLAYER
     if (this->player_ && this->player_->impl_->needs_drain(slot_bits)) {
         this->player_->impl_->drain_events();
