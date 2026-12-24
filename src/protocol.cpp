@@ -1478,12 +1478,8 @@ bool process_pair_abort_message(JsonObject root, PairAbortMessage* abort_msg) {
         SS_LOGE(TAG, "Invalid pair/abort message: missing reason");
         return false;
     }
-    const auto reason =
+    abort_msg->reason =
         read_enum_field(reason_var, "pair/abort reason", pair_abort_reason_from_string);
-    if (!reason.has_value()) {
-        return false;
-    }
-    abort_msg->reason = reason.value();
     return true;
 }
 

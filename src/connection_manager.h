@@ -173,17 +173,17 @@ enum class PairingDropAction : uint8_t {
     CLOSE_WITH_GOODBYE,  ///< Drop the connection, sending client/goodbye first.
 };
 
-/// @brief Which server-to-client pairing-code message arrived.
+/// @brief Which server-to-client pairing message arrived.
 enum class PairingMessageKind : uint8_t {
-    PAIR_INIT,     ///< server/pair-init: begins a round, carrying nonce_A in the first
-    PAIR_AUTH,     ///< server/pair-auth: pake_msg_1
-    PAIR_CONFIRM,  ///< server/pair-confirm: server_kc
-    MALFORMED,     ///< a pairing message failed to parse; a spec Protocol Error when a
-                   ///< pairing-code session is active (silent close, no pair/abort), ignored
-                   ///< otherwise
+    PAIR_INIT,      ///< server/pair-init: begins a round, carrying nonce_A in the first
+    PAIR_AUTH,      ///< server/pair-auth: pake_msg_1
+    PAIR_CONFIRM,   ///< server/pair-confirm: server_kc
+    PAIR_FINALIZE,  ///< server/pair-finalize: acks client/pair-finalize, no fields
+    MALFORMED,      ///< a pairing message, pair/abort included, failed to parse: a protocol error
+                    ///< during an attempt (silent close, no pair/abort), ignored otherwise
 };
 
-/// @brief A parsed server pairing-code message, handed to ConnectionManager::on_pairing_message()
+/// @brief A parsed server pairing message, handed to ConnectionManager::on_pairing_message()
 struct ServerPairingMessage {
     PairingMessageKind kind{};  ///< Which pairing message arrived
 
@@ -484,23 +484,19 @@ public:
     /// admission before this returns.
     void on_server_activate(SendspinConnection* conn, const ServerActivateMessage& msg);
 
-    /// @brief Handles a pair/abort from the server (an unrecognized reason arrives as
-    /// METHOD_NOT_SUPPORTED). Only an admitted connection hosts a pairing attempt.
-    void on_pair_abort(SendspinConnection* conn, PairAbortReason reason);
+    /// @brief Handles a pair/abort from the server; nullopt is a reason the client does not
+    /// recognize. Only an admitted connection hosts a pairing attempt.
+    void on_pair_abort(SendspinConnection* conn, std::optional<PairAbortReason> reason);
 
     /// @brief Handles server/unpair on an admitted connection.
     void on_server_unpair(SendspinConnection* conn);
 
-    /// @brief Advances the pairing-code state machine of an admitted connection.
+    /// @brief Advances the pairing attempt of an admitted connection.
     void on_pairing_message(SendspinConnection* conn, const ServerPairingMessage& message);
 
     /// @brief Closes a connection that sent a malformed message, silently; a pairing attempt it
     /// ends is reported as UNKNOWN.
     void close_on_malformed_message(SendspinConnection* conn);
-
-    /// @brief Records a completed pairing: the server/pair-finalize handler stored the long-term
-    /// record for `conn`. Closes the pairing window the attempt ran under and queues on_paired.
-    void on_pairing_succeeded(SendspinConnection* conn);
 
     /// @brief Drops a lost connection (the transport closed with every message it sent processed,
     /// or its inbound gate was detached). A connection the manager no longer manages is a no-op.
@@ -663,9 +659,8 @@ private:
     /// a pairing-finalize rekey within REPROVE_TIMEOUT_US is closed without a goodbye: one of
     /// those windows starts at Noise message 1, where connection.md "Re-handshake" allows no
     /// application message), and the pairing-attempt timeout (PAIRING_ATTEMPT_TIMEOUT_US,
-    /// suppressed once the pairing is finalized and while the connection awaits a
-    /// server/activate, where connection.md "Re-handshake" lets the client start no application
-    /// message).
+    /// suppressed while the connection awaits a server/activate, where connection.md
+    /// "Re-handshake" lets the client start no application message).
     /// @return Milliseconds until the earliest of those deadlines.
     uint32_t scan_admitted(int64_t now_us);
 
@@ -836,8 +831,8 @@ private:
     /// concurrent_attempt. A pair/abort that arrives after the attempt has already ended
     /// (is_pairing_in_progress() false) is silently ignored (stale).
     /// @param conn The connection on which the abort arrived. Must be non-null.
-    /// @param reason The abort reason.
-    void handle_pair_abort(SendspinConnection* conn, PairAbortReason reason);
+    /// @param reason The abort reason; nullopt is one the client does not recognize.
+    void handle_pair_abort(SendspinConnection* conn, std::optional<PairAbortReason> reason);
 
     /// @brief Shared cleanup for every path that locally ends a pairing attempt on `conn`.
     ///
@@ -859,8 +854,8 @@ private:
         PairingDropAction drop_action, SendspinPairAbortReason public_reason,
         SendspinGoodbyeReason goodbye_reason = SendspinGoodbyeReason::UNAUTHORIZED);
 
-    /// @brief Handle a server pairing-code message: advances the PairingStep state machine for
-    /// the connection. `conn` must be non-null.
+    /// @brief Handles a server pairing message: discards it with no attempt in progress, and
+    /// otherwise advances the attempt. `conn` must be non-null.
     void handle_pairing_message(SendspinConnection* conn, const ServerPairingMessage& message);
 
     /// @brief Handles PairingMessageKind::PAIR_INIT: begins a round (pairing.md "Rounds"),
@@ -884,6 +879,12 @@ private:
     /// @param conn The connection that received the message.
     /// @param message The parsed server pairing message; server_kc is used here.
     void handle_pair_confirm(SendspinConnection* conn, const ServerPairingMessage& message);
+
+    /// @brief Handles PairingMessageKind::PAIR_FINALIZE, in every flow: commits the pending record,
+    /// queues on_paired and ends the attempt. One that no client/pair-finalize is waiting for is
+    /// out of sequence.
+    /// @param conn The connection that received the message.
+    void handle_pair_finalize(SendspinConnection* conn);
 
     /// @brief Abort the current pairing-code session: send pair/abort, notify, and close the
     /// connection only for reason concurrent_attempt (pairing.md "pair/abort").

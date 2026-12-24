@@ -946,8 +946,7 @@ private:
 
     /// @brief Hands a pairing message that failed to parse to the pairing state machine.
     ///
-    /// Shared by the pair-init, pair-auth and pair-confirm arms of process_json_message(), which
-    /// differ only in the payload they parse.
+    /// Shared by the arms of process_json_message() that parse a pairing message's payload.
     void report_malformed_pairing_message(SendspinConnection* conn, const char* type_name);
 
     /// @brief Processes a binary message from a connection. Protocol task only.

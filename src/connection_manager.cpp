@@ -814,12 +814,13 @@ void ConnectionManager::on_server_activate(SendspinConnection* conn,
     }
 }
 
-void ConnectionManager::on_pair_abort(SendspinConnection* conn, PairAbortReason reason) {
+void ConnectionManager::on_pair_abort(SendspinConnection* conn,
+                                      std::optional<PairAbortReason> reason) {
     // A pairing attempt only ever runs on an admitted connection (see the pairing branch in
     // promote_or_arbitrate_nursery_entry()).
     if (this->find_admitted(conn) == nullptr) {
-        SS_LOGD(TAG, "Discarding pair/abort (reason=%s) for server_id=%s: not admitted",
-                to_cstr(reason), conn->get_server_id().c_str());
+        SS_LOGD(TAG, "Discarding pair/abort for server_id=%s: not admitted",
+                conn->get_server_id().c_str());
         return;
     }
     this->handle_pair_abort(conn, reason);
@@ -840,28 +841,13 @@ void ConnectionManager::on_server_unpair(SendspinConnection* conn) {
 
 void ConnectionManager::on_pairing_message(SendspinConnection* conn,
                                            const ServerPairingMessage& message) {
-    // Only ever targets an admitted connection: a pairing-code session only exists on a
-    // connection that already won admission.
+    // Only ever targets an admitted connection: a pairing attempt only runs on one.
     if (this->find_admitted(conn) == nullptr) {
         SS_LOGD(TAG, "Discarding pairing message (kind=%d) for server_id=%s: not admitted",
                 static_cast<int>(message.kind), conn->get_server_id().c_str());
         return;
     }
     this->handle_pairing_message(conn, message);
-}
-
-void ConnectionManager::on_pairing_succeeded(SendspinConnection* conn) {
-    // A completed pairing closes the pairing window (pairing.md "Pairing Window"). The pairing is
-    // complete here and not a message earlier: pairing.md "Entering and leaving pairing" has a
-    // client that sent client/pair-finalize and then received server/activate in place of
-    // server/pair-finalize persist nothing, so the attempt only becomes a pairing when that ack
-    // arrives and the record is stored, which is what calls this. The window is closed only when
-    // it is the one this connection's attempt ran under: an attempt it never admitted has not
-    // spent the operator's gesture.
-    if (this->pairing_window_conn_ != nullptr && this->pairing_window_conn_ == conn) {
-        this->close_pairing_window();
-    }
-    this->client_->note_pairing_succeeded(conn->get_server_id().view());
 }
 
 void ConnectionManager::on_connection_lost(SendspinConnection* conn) {
@@ -1371,11 +1357,7 @@ uint32_t ConnectionManager::scan_admitted(int64_t now_us) {
         }
 
         // Pairing attempt timeout (pairing.md "Entering and leaving pairing"); local_abort_pairing
-        // also withdraws an emitted code. Between the server's pair-finalize ack and the
-        // post-rekey activate that reaches clear_pairing_state(), pairing_session_ still reports
-        // its last pre-ack step and attempt_deadline_us keeps counting down against an exchange
-        // that has already succeeded, so the check is skipped for that window: a slow rekey must
-        // not abort a completed pairing. connection.md "Re-handshake": between Noise message 1 and
+        // also withdraws an emitted code. connection.md "Re-handshake": between Noise message 1 and
         // the new server/activate the client starts no application message but the handshake,
         // which a pair/abort would be. first_activate_received() is false for exactly that window,
         // so the abort waits for the activation; if it never comes, the re-prove check above

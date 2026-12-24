@@ -2568,23 +2568,30 @@ TEST(Protocol, PairAbortMessageParseRoundTrip) {
     }
 }
 
-// process_pair_abort_message: missing reason field returns false.
-TEST(Protocol, PairAbortMessageMissingReason) {
-    JsonDocument doc;
-    JsonObject root;
-    ASSERT_TRUE(parse(R"({"type":"pair/abort","payload":{}})", doc, root));
-    PairAbortMessage msg;
-    EXPECT_FALSE(process_pair_abort_message(root, &msg));
-}
-
-// process_pair_abort_message: unrecognized reason returns false.
-TEST(Protocol, PairAbortMessageUnknownReason) {
-    JsonDocument doc;
-    JsonObject root;
-    ASSERT_TRUE(parse(R"({"type":"pair/abort","payload":{"reason":"not_a_reason"}})", doc, root));
-    PairAbortMessage msg;
-    EXPECT_FALSE(process_pair_abort_message(root, &msg))
-        << "unrecognized reason should return false";
+// pairing.md "Protocol errors" names a missing field, so a pair/abort without its reason does not
+// parse; an unrecognized reason still aborts, and parses to none.
+TEST(Protocol, PairAbortMessageWithoutARecognizedReason) {
+    struct Row {
+        const char* name;
+        const char* payload;
+        bool parsed;
+    };
+    const Row rows[] = {
+        {"missing", "{}", false},
+        {"null", R"({"reason":null})", false},
+        {"not a string", R"({"reason":5})", false},
+        {"unrecognized", R"({"reason":"not_a_reason"})", true},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        JsonDocument doc;
+        JsonObject root;
+        ASSERT_TRUE(parse(std::string(R"({"type":"pair/abort","payload":)") + row.payload + "}",
+                          doc, root));
+        PairAbortMessage msg;
+        EXPECT_EQ(process_pair_abort_message(root, &msg), row.parsed);
+        EXPECT_FALSE(msg.reason.has_value());
+    }
 }
 
 // ============================================================================
