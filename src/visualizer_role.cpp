@@ -513,11 +513,9 @@ void VisualizerRole::Impl::enqueue_stream_event(VisualizerEventType event, uint3
     }
     // A dropped event never fires, so it is acknowledged here, or the drain thread would hold
     // every later frame for it until each is dropped late. The stream keeps its frames but loses
-    // their order against the dropped event's callback, so the drop logs at ERROR, as the
-    // player's stream events do.
+    // their order against the dropped event's callback.
     if (!push_event_or_log(this->inbox, InboxEventType::VISUALIZER_STREAM,
-                           static_cast<uint8_t>(event), TAG, name, generation,
-                           /*error_level=*/true, ordinal)) {
+                           static_cast<uint8_t>(event), TAG, name, generation, ordinal)) {
         this->acknowledge(acknowledged_through(event, ordinal));
     }
 }
@@ -706,8 +704,7 @@ void VisualizerRole::Impl::cleanup() {
 
     // Stamps every event queued from here on, so an event queued for the stream this teardown
     // ends is discarded (see cleanup_generation).
-    const uint32_t generation =
-        this->cleanup_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+    this->cleanup_generation.fetch_add(1, std::memory_order_acq_rel);
     this->stream_active = false;
     this->negotiated_types_mask = 0;
 
@@ -721,8 +718,6 @@ void VisualizerRole::Impl::cleanup() {
     // and on the deactivation path, which leaves the ring alone for the roles that stay active,
     // they carry the generation this teardown just left behind and the drain discards them (see
     // event_is_current()).
-    push_event_or_log(this->inbox, InboxEventType::VISUALIZER_CLEARED, 0, TAG,
-                      "visualizer cleared event", generation);
 }
 
 void VisualizerRole::Impl::complete_teardown() {

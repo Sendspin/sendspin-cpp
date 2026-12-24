@@ -50,7 +50,7 @@ struct ControllerRole::Impl : RoleTeardown {
     // Internal integration methods (called by SendspinClient)
     // ========================================
 
-    void attach_inbox(Inbox& inbox);
+    void attach_inbox(Inbox& inbox) const;
     void build_hello_fields(ClientHelloMessage& msg);
     void handle_server_state(const ControllerStatePayload& state) const;
     // True if a controller-state delta is waiting in the inbox slot.
@@ -66,9 +66,8 @@ struct ControllerRole::Impl : RoleTeardown {
     ///
     /// Shared by the two paths that take the role out of service: a connection being torn down
     /// (SendspinClient::cleanup_connection_state()) and a server/activate that removes the role
-    /// from active_roles (SendspinClient::apply_role_removals()). Queues a CONTROLLER_CLEARED
-    /// event stamped with the new generation; the main loop runs complete_teardown() for it
-    /// (catch_up_teardown()).
+    /// from active_roles (SendspinClient::apply_role_removals()). The main loop catches up on it
+    /// (catch_up_teardown()) with complete_teardown().
     void cleanup();
 
     /// @brief The main-loop teardown half: resets the state only the main loop touches and fires
@@ -97,7 +96,6 @@ struct ControllerRole::Impl : RoleTeardown {
     // Pointer fields
     SendspinClient* client;
     std::unique_ptr<EventState> event_state;
-    Inbox* inbox{nullptr};
     ControllerRoleListener* listener{nullptr};
 
     // 32-bit fields

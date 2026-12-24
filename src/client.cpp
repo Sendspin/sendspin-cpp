@@ -213,29 +213,6 @@ struct HighPerformanceRequests {
     uint32_t releases{0};
 };
 
-/// @brief Whether `type` is the *_CLEARED event `role`'s cleanup() queues
-[[maybe_unused]] constexpr bool is_cleared_event_of(InboxEventType type, SendspinRole role) {
-    switch (role) {
-        case SendspinRole::PLAYER:
-            return type == InboxEventType::PLAYER_CLEARED;
-        case SendspinRole::CONTROLLER:
-            return type == InboxEventType::CONTROLLER_CLEARED;
-        case SendspinRole::METADATA:
-            return type == InboxEventType::METADATA_CLEARED;
-        case SendspinRole::ARTWORK:
-            return type == InboxEventType::ARTWORK_CLEARED;
-        case SendspinRole::VISUALIZER:
-            return type == InboxEventType::VISUALIZER_CLEARED;
-        case SendspinRole::COLOR:
-            return type == InboxEventType::COLOR_CLEARED;
-        case SendspinRole::SOURCE:
-            return type == InboxEventType::SOURCE_CLEARED;
-        case SendspinRole::COUNT:
-            break;
-    }
-    return false;
-}
-
 /// @brief Whether `event`, a stream event of `impl`'s role, carries the role's current teardown
 /// generation (logged as `what` when not), catching the role up on that teardown when it does
 template <typename RoleImpl>
@@ -988,18 +965,6 @@ void SendspinClient::drain_inbox() {
     // writes poll for themselves right before the pairing notes.
     auto& es = *this->event_state_;
 
-    // Catches each role up on a teardown: with `cleared` null, to the role's current generation;
-    // otherwise only the role a *_CLEARED event names, to the generation it carries.
-    const auto catch_up_roles = [this](const InboxEvent* cleared) {
-        this->for_each_role([cleared](auto& impl, SendspinRole role) {
-            if (cleared == nullptr) {
-                catch_up_teardown(impl, impl.cleanup_generation.load(std::memory_order_acquire));
-            } else if (is_cleared_event_of(cleared->type, role)) {
-                catch_up_teardown(impl, cleared->epoch);
-            }
-        });
-    };
-
     // --- Server information ---
     // First, ahead of the teardown catch-up's clear callbacks, so every callback this drain makes
     // reads the server as of the drain's start. A later tick can change it while the drain runs,
@@ -1010,13 +975,12 @@ void SendspinClient::drain_inbox() {
     }
 
     // Each role catches up on the teardowns the protocol task ran since the last drain: one
-    // acquire load per role. Event dispatch and the role drains catch up on their own, at the
-    // stamp they act on; this pass covers a teardown whose stamped *_CLEARED event the full event
-    // ring dropped, which would otherwise leave the role's clear undelivered and the role holding
-    // the torn-down connection's state (and the player its playback hold). It can only run a
-    // teardown half earlier, never apply anything: a slot payload is still applied only when its
-    // stamp is the current generation.
-    catch_up_roles(nullptr);
+    // acquire load per role. This is what delivers the clear of a teardown nothing follows; the
+    // event dispatch and the role drains below also catch up, at the stamp they act on, so a
+    // teardown that lands mid-drain still precedes what the next connection sends.
+    this->for_each_role([](auto& impl, SendspinRole) {
+        catch_up_teardown(impl, impl.cleanup_generation.load(std::memory_order_acquire));
+    });
 
     const uint32_t inbox_bits = es.inbox.poll();
 
@@ -1048,9 +1012,8 @@ void SendspinClient::drain_inbox() {
             for (size_t i = 0; i < event_count; ++i) {
                 const InboxEvent& event = events[i];
                 // Every event is stamped with its role's teardown generation. The role catches up
-                // on that teardown before the event is acted on (catch_up_teardown()), so the
-                // reset, and for a state role its clear callback, lands ahead of what the event
-                // starts and of any state the next connection sends.
+                // on that teardown before the event is acted on (catch_up_teardown()), so the reset
+                // lands ahead of what the event starts: run later, it would discard it.
                 switch (event.type) {
                     // Stream lifecycle events from the player role, appended to
                     // awaiting_sync_idle_events (the sync-idle gate itself is untouched).
@@ -1063,19 +1026,6 @@ void SendspinClient::drain_inbox() {
 #endif
                         break;
                     }
-                    // *_CLEARED: pushed by each role's cleanup(). The clear callback is the role's
-                    // main-loop teardown half, so the event only catches the role up; a stale one
-                    // (a later teardown, or a drain that took the next connection's state, already
-                    // caught up past it) is a no-op.
-                    case InboxEventType::PLAYER_CLEARED:
-                    case InboxEventType::CONTROLLER_CLEARED:
-                    case InboxEventType::METADATA_CLEARED:
-                    case InboxEventType::COLOR_CLEARED:
-                    case InboxEventType::ARTWORK_CLEARED:
-                    case InboxEventType::VISUALIZER_CLEARED:
-                    case InboxEventType::SOURCE_CLEARED:
-                        catch_up_roles(&event);
-                        break;
                     // VISUALIZER_STREAM: code is the role-local VisualizerEventType, appended to
                     // the role's held_events, which its role drain fires.
                     case InboxEventType::VISUALIZER_STREAM: {
@@ -1115,12 +1065,12 @@ void SendspinClient::drain_inbox() {
     const uint32_t slot_bits = es.inbox.poll();
 
     // --- Pairing notifications, and the deferred provider writes ---
-    // After the event ring, so a role's clear can precede a pairing note queued before it. The
-    // two never describe the same listener state (role state against the pairing UI).
-    // The one ordering that matters is a record's provider write ahead of on_paired:
-    // the protocol task requests the write before it queues the PAIRING_SUCCEEDED note, so the
-    // flush (which polls for itself) runs after the notes are taken and before they are
-    // dispatched, and every note taken finds its write performed.
+    // After the teardown catch-up, so a role's clear can precede a pairing note queued before it.
+    // The two never describe the same listener state (role state against the pairing UI). The one
+    // ordering that matters is a record's provider write ahead of on_paired: the protocol task
+    // requests the write before it queues the PAIRING_SUCCEEDED note, so the flush (which polls for
+    // itself) runs after the notes are taken and before they are dispatched, and every note taken
+    // finds its write performed.
     std::vector<PairingNote>& notes = es.drained_pairing_notes;
     const bool notes_taken =
         (slot_bits & INBOX_TOPIC_PAIRING) != 0 && es.pairing_slot.exchange(notes);
@@ -1177,8 +1127,9 @@ void SendspinClient::drain_inbox() {
     notes.clear();
 
     // --- Role events: bit-gated so an idle tick performs zero inbox mutex acquisitions here ---
-    // Each role drain takes its slot first and catches the role up on its teardowns before
-    // applying anything (see TeardownTracker).
+    // Each role drain but the visualizer's, which skips the held events a teardown has overtaken,
+    // takes its slot first and catches the role up on its teardowns before applying anything (see
+    // TeardownTracker).
 #ifdef SENDSPIN_ENABLE_PLAYER
     if (this->player_ && this->player_->impl_->needs_drain(slot_bits)) {
         this->player_->impl_->drain_events();
@@ -1508,11 +1459,7 @@ void SendspinClient::cleanup_connection_state(uint16_t teardown_roles) {
     // A narrower teardown (a connection that owned a subset while another stays admitted) leaves
     // the survivor's events, group and time-sync report in place.
     if (teardown_roles == ALL_ROLES_MASK) {
-        // A second teardown before the main loop drains (a handoff chain can displace two
-        // connections in one tick) wipes the first teardown's just-pushed *_CLEARED events here
-        // before they are ever drained. Nothing is lost: every role's cleanup() below pushes its
-        // own again, and the teardowns the two stamp collapse into one main-loop half, which the
-        // head of every drain runs from the role's generation even without the event.
+        // Every role discards what it has in the ring by its stamp; this only frees the room.
         this->event_state_->inbox.reset_events();
         this->event_state_->group_slot.reset();
         this->event_state_->time_sync_slot.reset();

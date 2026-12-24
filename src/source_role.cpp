@@ -377,15 +377,12 @@ void SourceRole::Impl::send_chunks(SendspinConnection* owner) {
 
 void SourceRole::Impl::cleanup() {
     // Bumped first: an event queued before this teardown is void from here on.
-    const uint32_t generation =
-        this->cleanup_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+    this->cleanup_generation.fetch_add(1, std::memory_order_acq_rel);
     this->authorized_connection_id = 0;
     this->owed_end_connection_id = 0;
     if (this->open_connection_id != 0) {
         this->close_gate();
     }
-    push_event_or_log(this->inbox, InboxEventType::SOURCE_CLEARED, 0, TAG, "source cleared event",
-                      generation);
 }
 
 // ============================================================================
@@ -503,12 +500,10 @@ void SourceRole::Impl::close_gate() {
 }
 
 void SourceRole::Impl::enqueue_stream_event(SourceStreamEventType event) const {
-    // A drop leaves the listener out of step with the stream, so it logs at ERROR
     push_event_or_log(this->inbox, InboxEventType::SOURCE_STREAM, static_cast<uint8_t>(event), TAG,
                       event == SourceStreamEventType::STREAMING_STARTED ? "STREAMING_STARTED"
                                                                         : "STREAMING_STOPPED",
-                      this->cleanup_generation.load(std::memory_order_acquire),
-                      /*error_level=*/true);
+                      this->cleanup_generation.load(std::memory_order_acquire));
 }
 
 void SourceRole::Impl::send_stream_end(SendspinConnection& conn) const {

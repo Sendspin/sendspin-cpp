@@ -727,8 +727,7 @@ void PlayerRole::Impl::drain_events() {
 void PlayerRole::Impl::cleanup() {
     // Flag the teardown before anything else: it stamps every event queued from here on, so a
     // START this teardown just invalidated is discarded (see cleanup_generation).
-    const uint32_t generation =
-        this->cleanup_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+    this->cleanup_generation.fetch_add(1, std::memory_order_acq_rel);
 
     // Return the items the sync task has not taken; one it takes before this carries the earlier
     // stamp, which its take() discards.
@@ -746,9 +745,6 @@ void PlayerRole::Impl::cleanup() {
     // discards them (see event_is_current()).
     this->event_state->stream_params_slot.reset();
     this->event_state->command_slot.reset();
-
-    push_event_or_log(this->inbox, InboxEventType::PLAYER_CLEARED, 0, TAG, "player cleared event",
-                      generation);
 }
 
 void PlayerRole::Impl::complete_teardown() {
@@ -771,14 +767,10 @@ void PlayerRole::Impl::complete_teardown() {
 
 void PlayerRole::Impl::enqueue_stream_event(PlayerStreamCallbackType event, uint32_t generation,
                                             uint16_t ordinal) const {
-    // A dropped STREAM_START would leave the sync task waiting for its start signal forever;
-    // a dropped STREAM_END would leave the consumer believing the stream is still active. Both
-    // wedge the stream, so log the drop at ERROR (the helper defaults to WARN, which suits the
-    // idempotent CLEARED events but understates a wedged player stream).
     push_event_or_log(
         this->inbox, InboxEventType::PLAYER_STREAM, static_cast<uint8_t>(event), TAG,
         event == PlayerStreamCallbackType::STREAM_START ? "STREAM_START" : "STREAM_END", generation,
-        /*error_level=*/true, ordinal);
+        ordinal);
 }
 
 void PlayerRole::Impl::load_output_delay() {

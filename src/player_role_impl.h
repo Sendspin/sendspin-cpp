@@ -146,8 +146,8 @@ struct PlayerRole::Impl : RoleTeardown {
     ///
     /// Shared by the two paths that take the role out of service: a connection being torn down
     /// (SendspinClient::cleanup_connection_state()) and a server/activate that removes the role
-    /// from active_roles (SendspinClient::apply_role_removals()). Queues PLAYER_CLEARED, stamped
-    /// with the new generation, for the main loop to catch up on (catch_up_teardown()).
+    /// from active_roles (SendspinClient::apply_role_removals()). The main loop catches up on it
+    /// (catch_up_teardown()) with complete_teardown().
     void cleanup();
 
     /// @brief The main-loop teardown half: replaces the stream events the teardown overtook with

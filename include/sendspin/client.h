@@ -817,10 +817,9 @@ private:
     /// @brief The protocol-task half of a teardown: when `teardown_roles` covers every role, wipes
     /// the event ring, the pending group and time-sync slots, and the pairing notes that end
     /// nothing the listener was told of; and runs cleanup() on each role in
-    /// `teardown_roles`, each of which queues its stamped clear for the main loop. Protocol task,
-    /// or the main loop in stop() once every other thread is joined. Each role's main-loop half
-    /// runs in drain_inbox() before anything stamped with the new generation is acted on
-    /// (catch_up_teardown() in src/teardown_tracker.h).
+    /// `teardown_roles`. Protocol task, or the main loop in stop() once every other thread is
+    /// joined. Each role's main-loop half runs in drain_inbox() before anything stamped with the
+    /// new generation is acted on (catch_up_teardown() in src/teardown_tracker.h).
     /// @param teardown_roles The roles to tear down, as role_mask_bit() bits: the roles no
     ///        remaining admitted connection owns.
     void cleanup_connection_state(uint16_t teardown_roles);

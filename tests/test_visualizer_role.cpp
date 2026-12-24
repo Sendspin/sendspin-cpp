@@ -485,10 +485,10 @@ void dispatch_stream_events(VisualizerRole::Impl& impl) {
     impl.drain_events();
 }
 
-/// Fills `impl`'s inbox event ring with events no role acts on, so the next push is dropped.
+/// Fills `impl`'s inbox event ring with events it does not act on, so the next push is dropped.
 void fill_event_ring(VisualizerRole::Impl& impl) {
     InboxEvent filler{};
-    filler.type = InboxEventType::CONTROLLER_CLEARED;
+    filler.type = InboxEventType::PLAYER_STREAM;
     while (impl.inbox->push_event(filler)) {
     }
 }

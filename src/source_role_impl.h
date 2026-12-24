@@ -93,9 +93,8 @@ struct SourceRole::Impl : RoleTeardown {
     /// sends the chunks the source task completed, at most OUTBOUND_RING_ITEM_COUNT per tick.
     /// @param owner The admitted connection that owns the role, or nullptr.
     void send_chunks(SendspinConnection* owner);
-    /// @brief Closes the gate without a message, clears the authorization and queues
-    /// SOURCE_CLEARED stamped with the new teardown generation. Recalls nothing: the source holds
-    /// no inbound ring item.
+    /// @brief Closes the gate without a message and clears the authorization. Recalls nothing: the
+    /// source holds no inbound ring item.
     void cleanup();
 
     // The main-loop half.

@@ -104,8 +104,7 @@ ArtworkRole::Impl::~Impl() {
     this->stop();
 }
 
-void ArtworkRole::Impl::attach_inbox(Inbox& inbox) {
-    this->inbox = &inbox;
+void ArtworkRole::Impl::attach_inbox(Inbox& inbox) const {
     this->event_state->display_slot.bind(inbox, INBOX_TOPIC_ARTWORK_DISPLAY);
 }
 
@@ -715,19 +714,15 @@ void ArtworkRole::Impl::cleanup() {
     // Ahead of the generation, so a thread that acts on the new generation also sees an image
     // parked for the old stream as stale.
     this->discard_all_pending();
-    // Stamps every event queued from here on, so one queued for the stream this teardown ends is
-    // discarded at the drain (see event_is_current()).
-    const uint32_t generation =
-        this->cleanup_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+    // Stamps every payload written from here on, so one of the stream this teardown ends is dropped
+    // at the drain (see keep_current_payload()).
+    this->cleanup_generation.fetch_add(1, std::memory_order_acq_rel);
 
     // Return the items the decode thread has not taken; one it takes before this carries the
     // earlier stamp, which its take() discards. The wake has it drop the images it parks or
     // assembles for the stream this teardown ends (see DrainTask::assembly_generation).
     this->drain_task->inbound.recall();
     this->wake_drain_thread();
-
-    push_event_or_log(this->inbox, InboxEventType::ARTWORK_CLEARED, 0, TAG, "artwork cleared event",
-                      generation);
 }
 
 // ============================================================================
