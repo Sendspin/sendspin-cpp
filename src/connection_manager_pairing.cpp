@@ -169,15 +169,11 @@ static std::span<const uint8_t> pake_ad(const char (&text)[N]) {
     return {reinterpret_cast<const uint8_t*>(text), N - 1};
 }
 
-/// @brief Whether `conn` runs a gesture-gated attempt past its gesture wait and short of its
-/// success: AWAIT_PAIRING_WINDOW has not started, a Pairing PSK attempt never leaves IDLE, and an
-/// attempt whose server/pair-finalize was acked has succeeded. Read from the session, not
-/// is_pairing_in_progress(): an in-band re-handshake clears that flag while the attempt and its
-/// code stand until the next server/activate clears the session.
+/// @brief Whether `conn` runs a gesture-gated attempt: a started one other than a Pairing PSK
+/// attempt, whose step never leaves IDLE.
 static bool runs_gated_attempt(SendspinConnection& conn) {
-    const auto step = conn.pairing_session().step;
-    return !conn.is_pairing_finalized() && step != SendspinConnection::PairingStep::IDLE &&
-           step != SendspinConnection::PairingStep::AWAIT_PAIRING_WINDOW;
+    return conn.has_started_pairing_attempt() &&
+           conn.pairing_session().step != SendspinConnection::PairingStep::IDLE;
 }
 
 PairingUiSnapshot snapshot_pairing_ui(SendspinConnection* conn) {
@@ -200,7 +196,7 @@ void ConnectionManager::handle_enter_pairing(SendspinConnection* conn) {
     conn->clear_pairing_state();
     this->client_->note_pairing_ui_dismissals(ui);
 
-    // An attempt is in flight from here until it finalizes or aborts: pairing messages are only
+    // Pairing is in progress from here until it finalizes or aborts: pairing messages are only
     // routed while it is (pairing.md "Entering and leaving pairing"). Playback is untouched.
     conn->set_pairing_in_progress(true);
     // Queued before any other note of the attempt, so the queue-order drain delivers it ahead of
@@ -381,15 +377,18 @@ void ConnectionManager::abort_pairing_attempt(SendspinConnection* conn,
     // Snapshot before clear_pairing_state()/drop_connection() clear it (see PairingUiSnapshot).
     const PairingUiSnapshot ui = snapshot_pairing_ui(conn);
 
-    if (wire_abort_reason.has_value()) {
+    // A re-handshake clears is_pairing_in_progress() while the session stands, and connection.md
+    // "Re-handshake" bars a pair/abort until the next server/activate.
+    if (wire_abort_reason.has_value() && conn->is_pairing_in_progress()) {
         JsonDocument json = make_json_document(this->json_arena());
         build_pair_abort_message(wire_abort_reason.value(), json);
         conn->send_json(json);
     }
 
-    // On the admitted path drop_connection() -> cleanup_connection_state() clears the queued
-    // pairing notes, so the note_* calls below must come after it.
     conn->clear_pairing_state();
+    // Queued ahead of the drop's teardown (see retain_delivered_endings()).
+    this->client_->note_pairing_failed(server_id.view(), public_reason);
+    this->client_->note_pairing_ui_dismissals(ui);
     if (drop_action != PairingDropAction::KEEP_OPEN) {
         const std::optional<SendspinGoodbyeReason> drop_goodbye_reason =
             drop_action == PairingDropAction::CLOSE_WITH_GOODBYE
@@ -397,10 +396,6 @@ void ConnectionManager::abort_pairing_attempt(SendspinConnection* conn,
                 : std::nullopt;
         this->drop_connection(conn, drop_goodbye_reason);
     }
-
-    // Queued after any drop_connection() so they survive to be dispatched on the main loop.
-    this->client_->note_pairing_failed(server_id.view(), public_reason);
-    this->client_->note_pairing_ui_dismissals(ui);
 }
 
 // ============================================================================
@@ -907,10 +902,12 @@ void ConnectionManager::open_pairing_window() {
             return;
         }
     }
-    // Otherwise the gesture starts the first attempt it finds waiting.
+    // Otherwise the gesture starts the first attempt it finds waiting. During a re-handshake, which
+    // clears is_pairing_in_progress(), connection.md "Re-handshake" bars the client/pair-init: the
+    // window stands open for the server/activate that ends it.
     for (const auto& entry : this->admitted_) {
         SendspinConnection* conn = entry.conn.get();
-        if (conn != nullptr &&
+        if (conn != nullptr && conn->is_pairing_in_progress() &&
             conn->pairing_session().step == SendspinConnection::PairingStep::AWAIT_PAIRING_WINDOW) {
             SS_LOGI(TAG, "Pairing window opened: starting the waiting %s attempt for server_id=%s",
                     to_cstr(conn->pairing_session().method), conn->get_server_id().c_str());

@@ -102,6 +102,7 @@ public:
     void disconnect(SendspinGoodbyeReason reason) override {
         this->last_disconnect_reason_ = reason;
         this->disconnect_count_++;
+        this->sent_text_before_goodbye_ = this->sent_text_;
     }
     void close_transport_now() override {
         this->close_transport_now_count_++;
@@ -130,6 +131,7 @@ public:
     // Accumulated outgoing messages / disconnect bookkeeping
 
     std::vector<std::string> sent_text_;
+    std::vector<std::string> sent_text_before_goodbye_;
     std::vector<std::vector<uint8_t>> sent_binary_;
     int disconnect_count_{0};
     int close_transport_now_count_{0};
@@ -550,7 +552,11 @@ protected:
         const std::string& server_id, SendspinPairMethod method,
         SendspinPairingCodeFormat format = SendspinPairingCodeFormat::DIGITS) {
         auto conn = std::make_shared<FakeConnection>();
-        conn->set_noise_handshake_result(id_text(server_id), PskCategory::SENTINEL,
+        // pairing_psk pairs iff the matched PSK is the Pairing PSK (messaging.md "server/activate").
+        conn->set_noise_handshake_result(id_text(server_id),
+                                         method == SendspinPairMethod::PAIRING_PSK
+                                             ? PskCategory::PAIRING
+                                             : PskCategory::SENTINEL,
                                          /*psk_id=*/IdText{});
         conn->apply_server_activate({SendspinActivity::PAIRING}, std::nullopt, method,
                                     method == SendspinPairMethod::DYNAMIC_PAIRING_CODE
@@ -593,6 +599,42 @@ protected:
     void enter_pairing(SendspinConnection* conn) {
         conn->bump_pairing_index();
         this->client_->connection_manager_->handle_enter_pairing(conn);
+    }
+
+    /// An operational newcomer from a paired server that activates playback.
+    static std::shared_ptr<FakeConnection> playback_newcomer(const std::string& server_id) {
+        return operational_newcomer(server_id, PskCategory::LONG_TERM,
+                                    {SendspinActivity::PLAYBACK}, std::nullopt, std::nullopt);
+    }
+
+    /// An operational newcomer that activates pairing with a dynamic code.
+    static std::shared_ptr<FakeConnection> pairing_newcomer(const std::string& server_id) {
+        return operational_newcomer(server_id, PskCategory::SENTINEL, {SendspinActivity::PAIRING},
+                                    SendspinPairMethod::DYNAMIC_PAIRING_CODE,
+                                    SendspinPairingCodeFormat::DIGITS);
+    }
+
+    static std::shared_ptr<FakeConnection> operational_newcomer(
+        const std::string& server_id, PskCategory category, ActivitySet activities,
+        std::optional<SendspinPairMethod> method, std::optional<SendspinPairingCodeFormat> format) {
+        auto conn = std::make_shared<FakeConnection>();
+        conn->set_noise_handshake_result(
+            id_text(server_id), category,
+            category == PskCategory::LONG_TERM ? id_text("psk-" + server_id) : IdText{});
+        conn->set_client_hello_sent(true);
+        conn->set_server_hello_received(true);
+        conn->apply_server_activate(activities, std::nullopt, method, format);
+        return conn;
+    }
+
+    /// Arbitrates `newcomer` against the admitted connection as the nursery scan does: enters it in
+    /// ConnectionManager::nursery_ and promotes it (promote_or_arbitrate_nursery_entry()), both
+    /// private.
+    void arbitrate(const std::shared_ptr<FakeConnection>& newcomer) {
+        ASSERT_TRUE(newcomer->is_operational());
+        auto& mgr = *this->client_->connection_manager_;
+        mgr.nursery_.push_back(NurseryEntry{.conn = newcomer});
+        mgr.promote_or_arbitrate_nursery_entry(mgr.nursery_.begin());
     }
 
     /// Simulate the connection being lost (the protocol task's loss pass), exercising
@@ -688,6 +730,12 @@ protected:
     /// record_store_ rather than a fake transport, since this harness never installs a real
     /// Noise session to decrypt a frame through.
     void deliver_pair_finalize_ack(FakeConnection* conn) {
+        ASSERT_NO_FATAL_FAILURE(this->apply_pair_finalize_ack(conn));
+        this->pump();
+    }
+
+    /// deliver_pair_finalize_ack() without the drain that follows it.
+    void apply_pair_finalize_ack(FakeConnection* conn) {
         auto record = conn->take_pending_pairing_record();
         ASSERT_TRUE(record.has_value()) << "no record was staged for the ack to commit";
         ASSERT_TRUE(this->client_->record_store_->store_record_superseding(
@@ -695,7 +743,6 @@ protected:
             this->client_->connection_manager_->open_connection_psk_ids()));
         this->client_->connection_manager_->on_pairing_succeeded(conn);
         conn->note_pairing_finalize_ack();
-        this->pump();
     }
 
     /// Read the connection the open window is bound to (nullptr until it admits its first
@@ -1844,6 +1891,30 @@ TEST_F(PairingStateMachineTest, CodePairingAttemptsAreGestureGated) {
     }
 }
 
+// connection.md "Re-handshake" bars every new application message until the next server/activate, so
+// a gesture made there starts nothing: the window stands open, and the pairing activate that ends
+// the re-handshake starts its attempt without a further gesture.
+TEST_F(PairingStateMachineTest, AGestureDuringARehandshakeWaitsForTheNextActivate) {
+    FakeConnection* conn =
+        this->inject_current_connection("server-rekey", SendspinPairMethod::DYNAMIC_PAIRING_CODE);
+    this->enter_pairing(conn);
+    this->pump();
+    this->leave_as_after_rehandshake(conn);
+    const size_t sent_before = conn->sent_text_.size();
+
+    this->make_gesture();
+    EXPECT_EQ(conn->sent_text_.size(), sent_before);
+    EXPECT_GT(this->window_deadline(), 0);
+    EXPECT_EQ(this->window_connection(), nullptr);
+
+    this->post_activate({SendspinActivity::PAIRING}, std::nullopt,
+                        SendspinPairMethod::DYNAMIC_PAIRING_CODE,
+                        SendspinPairingCodeFormat::DIGITS);
+    ASSERT_EQ(conn->sent_text_.size(), sent_before + 1);
+    EXPECT_EQ(last_frame_type(conn->sent_text_), "client/pair-init");
+    EXPECT_EQ(this->window_connection(), conn);
+}
+
 // A pairing window opened by the operator BEFORE the pairing activate arrives is standing
 // state: a gated attempt arriving within its lifetime proceeds without a further gesture
 // (and without a client/pair-pending).
@@ -2599,36 +2670,32 @@ TEST_F(PairingStateMachineTest, ConnectionLossWhileEmittingCodeWithdrawsIt) {
 }
 
 // ============================================================================
-// Abort ordering survives cleanup_connection_state()
+// A received pair/abort that keeps the connection open
 // ============================================================================
 
-TEST_F(PairingStateMachineTest, CurrentConnectionAbortOrderingSurvivesCleanup) {
+TEST_F(PairingStateMachineTest, ReceivedAbortReportsAndWithdrawsTheCode) {
     // A current-connection abort (pair/abort from the server) must still deliver
-    // on_pairing_aborted AND on_clear_pairing_code even though cleanup_connection_state() wipes
-    // the EventState pending-notification vectors: the note_* calls in
-    // ConnectionManager::handle_pair_abort() must run strictly AFTER that wipe.
+    // on_pairing_aborted AND on_clear_pairing_code, whose attempt and code the listener saw.
     FakeConnection* conn = this->enter_dynamic_code_pairing("server-dyn-8");
 
     CodeEmissionResult display;
     ASSERT_NO_FATAL_FAILURE(this->drive_to_code_emitted(conn, /*nonce_a_seed=*/4, display));
 
     // The server aborts the exchange directly (pair/abort), which drives
-    // ConnectionManager::handle_pair_abort() -> cleanup_connection_state() -> deferred note_*.
+    // ConnectionManager::handle_pair_abort().
     this->client_->connection_manager_->on_pair_abort(this->injected_conn_.get(),
                                                       PairAbortReason::USER_CANCELLED);
     this->pump();
 
-    ASSERT_TRUE(this->listener_.fired(PairingEventKind::FAILED))
-        << "on_pairing_aborted must survive cleanup_connection_state()";
+    ASSERT_TRUE(this->listener_.fired(PairingEventKind::FAILED));
     EXPECT_EQ(this->listener_.last_failed_reason(), SendspinPairAbortReason::USER_CANCELLED);
-    EXPECT_TRUE(this->listener_.fired(PairingEventKind::CLEAR_CODE))
-        << "on_clear_pairing_code must survive cleanup_connection_state()";
+    EXPECT_TRUE(this->listener_.fired(PairingEventKind::CLEAR_CODE));
     // pairing.md "pair/abort": only reason concurrent_attempt closes the connection; user_cancelled
     // leaves it open (pairing state is still cleared above).
     EXPECT_EQ(conn->disconnect_count_, 0);
 }
 
-TEST_F(PairingStateMachineTest, CurrentConnectionAbortOrderingSurvivesCleanupStaticWindow) {
+TEST_F(PairingStateMachineTest, ReceivedAbortReportsAndClosesTheWindowPrompt) {
     // Static flavor: abort while AWAIT_PAIRING_WINDOW (before any PAKE exchange even starts)
     // must still fire on_pairing_aborted + on_close_pairing_window.
     this->configure_static_pairing_code("13572468");
@@ -3171,6 +3238,199 @@ TEST_F(PairingStateMachineTest, FinalizedPairingIsNotEvictedByRankZeroLastPlayba
                                     std::nullopt);
     EXPECT_TRUE(this->would_switch_to(current, playback.get(), "old-playback-server"))
         << "a finalized pairing must stop blocking a higher-ranked incoming connection";
+}
+
+// connection.md "Multiple servers (server-initiated)" shields a pairing attempt in progress, which
+// pairing.md "Entering and leaving pairing" runs from client/pair-init to success or pair/abort. A
+// playback newcomer outranks a pairing-only incumbent, so the shield alone decides each row.
+TEST_F(PairingStateMachineTest, OnlyAStartedAttemptShieldsItsConnectionFromDisplacement) {
+    struct Row {
+        const char* name;
+        SendspinPairMethod method;
+        std::function<void(FakeConnection*)> after_enter;
+        bool displaced;
+        std::optional<std::string> pair_abort;           // last one the incumbent was sent
+        std::optional<SendspinPairAbortReason> failure;  // the one on_pairing_aborted, if any
+        int prompts_dismissed;
+    };
+    const auto nothing = [](FakeConnection*) {};
+    const Row rows[] = {
+        {"waiting for the gesture", SendspinPairMethod::DYNAMIC_PAIRING_CODE, nothing, true,
+         "concurrent_attempt", SendspinPairAbortReason::CONCURRENT_ATTEMPT, 1},
+        {"aborted, still declaring pairing", SendspinPairMethod::DYNAMIC_PAIRING_CODE,
+         [this](FakeConnection*) {
+             this->client_->cancel_pairing_window();
+             this->pump();
+         },
+         true, "user_cancelled", SendspinPairAbortReason::USER_CANCELLED, 1},
+        // connection.md "Re-handshake" bars a pair/abort until the next server/activate; the
+        // goodbye goes out as on any drop, and the listener hears the attempt end.
+        {"waiting, then re-handshaking", SendspinPairMethod::DYNAMIC_PAIRING_CODE,
+         [this](FakeConnection* conn) { this->leave_as_after_rehandshake(conn); }, true,
+         std::nullopt, SendspinPairAbortReason::CONCURRENT_ATTEMPT, 1},
+        {"waiting, then re-handshaking and cancelled", SendspinPairMethod::DYNAMIC_PAIRING_CODE,
+         [this](FakeConnection* conn) {
+             this->leave_as_after_rehandshake(conn);
+             this->client_->cancel_pairing_window();
+             this->pump();
+         },
+         true, std::nullopt, SendspinPairAbortReason::USER_CANCELLED, 1},
+        // Its pairing succeeded, so the listener must not hear it aborted.
+        {"finalized, awaiting the re-handshake", SendspinPairMethod::PAIRING_PSK,
+         [this](FakeConnection* conn) { this->deliver_pair_finalize_ack(conn); }, true,
+         std::nullopt, std::nullopt, 0},
+        {"Control: started by the gesture", SendspinPairMethod::DYNAMIC_PAIRING_CODE,
+         [this](FakeConnection*) { this->make_gesture(); }, false, std::nullopt, std::nullopt, 0},
+        {"Control: started, then re-handshaking", SendspinPairMethod::DYNAMIC_PAIRING_CODE,
+         [this](FakeConnection* conn) {
+             this->make_gesture();
+             this->leave_as_after_rehandshake(conn);
+         },
+         false, std::nullopt, std::nullopt, 0},
+        {"Control: started without a gesture", SendspinPairMethod::PAIRING_PSK, nothing, false,
+         std::nullopt, std::nullopt, 0},
+    };
+
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        this->build_client();
+        this->listener_.events_.clear();
+        FakeConnection* incumbent = this->inject_current_connection("server-pairing", row.method);
+        this->enter_pairing(incumbent);
+        this->pump();
+        row.after_enter(incumbent);
+
+        const auto newcomer = playback_newcomer("server-playback");
+        ASSERT_NO_FATAL_FAILURE(this->arbitrate(newcomer));
+        this->client_->loop();
+
+        EXPECT_EQ(this->current_connection(),
+                  row.displaced ? static_cast<SendspinConnection*>(newcomer.get()) : incumbent);
+        EXPECT_EQ(incumbent->last_disconnect_reason_,
+                  row.displaced ? std::optional(SendspinGoodbyeReason::ANOTHER_SERVER)
+                                : std::nullopt);
+        EXPECT_EQ(newcomer->last_disconnect_reason_,
+                  row.displaced ? std::nullopt
+                                : std::optional(SendspinGoodbyeReason::CONCURRENT_ATTEMPT));
+        // Read as of the goodbye, which closes the transport: a pair/abort after it reaches no one.
+        EXPECT_EQ(last_pair_abort_reason(row.displaced ? incumbent->sent_text_before_goodbye_
+                                                       : incumbent->sent_text_),
+                  row.pair_abort.value_or(""));
+        EXPECT_EQ(this->listener_.count(PairingEventKind::FAILED), row.failure.has_value() ? 1 : 0);
+        EXPECT_EQ(this->listener_.last_failed_reason(), row.failure);
+        EXPECT_EQ(this->listener_.count(PairingEventKind::CLOSE_WINDOW), row.prompts_dismissed);
+    }
+}
+
+// A teardown wipes the pending notes, and the listener still hears the end of exactly the attempts
+// and prompts it heard begin: an attempt it never heard of ends silently with its connection, and
+// one it did hear of is not lost to a later teardown in the same main-loop gap. A completed pairing
+// is always heard of, since its record is stored. Each row runs with no drain between its steps; the
+// events are those of the one drain that follows. SUCCEEDED and FAILED rows name the server, so an
+// outcome of the wrong attempt fails. The steps call ConnectionManager's window and shutdown methods
+// through SendspinClient::connection_manager_ (private): the client's own calls take effect in a
+// tick, and pump() drains with each one.
+TEST_F(PairingStateMachineTest, ATeardownKeepsTheEndOfWhatTheListenerSawBegin) {
+    using Events = std::vector<std::pair<PairingEventKind, std::string>>;
+    struct Row {
+        const char* name;
+        SendspinPairMethod method;
+        bool start_delivered;
+        std::function<void(FakeConnection*)> steps;
+        Events expected;
+    };
+    const auto playback_takes_over = [this](FakeConnection*) {
+        ASSERT_NO_FATAL_FAILURE(this->arbitrate(playback_newcomer("server-playback")));
+    };
+    const auto lost = [this](FakeConnection* conn) { this->simulate_connection_lost(conn); };
+    // The fixture's protocol task is stopped, so the shutdown pass of its final tick
+    // (ConnectionManager::shutdown()) runs here, ahead of stop().
+    const auto stopped = [this](FakeConnection*) {
+        this->client_->connection_manager_->shutdown();
+        this->client_->stop();
+    };
+    const Events aborted = {{PairingEventKind::FAILED, "server-a"},
+                            {PairingEventKind::CLOSE_WINDOW, ""}};
+    const Row rows[] = {
+        {"unseen, displaced", SendspinPairMethod::DYNAMIC_PAIRING_CODE, false, playback_takes_over,
+         {}},
+        {"unseen, lost", SendspinPairMethod::DYNAMIC_PAIRING_CODE, false, lost, {}},
+        {"seen, displaced by an unseen pairing that is displaced too",
+         SendspinPairMethod::DYNAMIC_PAIRING_CODE, true,
+         [&](FakeConnection* conn) {
+             const auto second = pairing_newcomer("server-b");
+             ASSERT_NO_FATAL_FAILURE(this->arbitrate(second));
+             ASSERT_EQ(this->current_connection(), second.get());
+             playback_takes_over(conn);
+         },
+         aborted},
+        {"unseen, paired and lost, then an unseen second peer lost", SendspinPairMethod::PAIRING_PSK,
+         false,
+         [&](FakeConnection* conn) {
+             ASSERT_NO_FATAL_FAILURE(this->apply_pair_finalize_ack(conn));
+             lost(conn);
+             const auto second = pairing_newcomer("server-b");
+             ASSERT_NO_FATAL_FAILURE(this->arbitrate(second));
+             ASSERT_EQ(this->current_connection(), second.get());
+             lost(second.get());
+         },
+         {{PairingEventKind::STARTED, "server-a"}, {PairingEventKind::SUCCEEDED, "server-a"}}},
+        {"unseen, held by a gesture, paired, then lost", SendspinPairMethod::PAIRING_PSK, false,
+         [&](FakeConnection* conn) {
+             this->client_->connection_manager_->open_pairing_window();
+             ASSERT_NO_FATAL_FAILURE(this->apply_pair_finalize_ack(conn));
+             lost(conn);
+         },
+         {{PairingEventKind::HOLD_OUTPUT, ""},
+          {PairingEventKind::STARTED, "server-a"},
+          {PairingEventKind::SUCCEEDED, "server-a"}}},
+        {"seen, cancelled, then lost", SendspinPairMethod::DYNAMIC_PAIRING_CODE, true,
+         [&](FakeConnection* conn) {
+             this->client_->connection_manager_->cancel_pairing_window();
+             lost(conn);
+         },
+         aborted},
+        {"seen, paired, then lost", SendspinPairMethod::PAIRING_PSK, true,
+         [&](FakeConnection* conn) {
+             ASSERT_NO_FATAL_FAILURE(this->apply_pair_finalize_ack(conn));
+             lost(conn);
+         },
+         {{PairingEventKind::SUCCEEDED, "server-a"}}},
+        {"unseen, paired, then lost", SendspinPairMethod::PAIRING_PSK, false,
+         [&](FakeConnection* conn) {
+             ASSERT_NO_FATAL_FAILURE(this->apply_pair_finalize_ack(conn));
+             lost(conn);
+         },
+         {{PairingEventKind::STARTED, "server-a"}, {PairingEventKind::SUCCEEDED, "server-a"}}},
+        {"unseen, stopped", SendspinPairMethod::DYNAMIC_PAIRING_CODE, false, stopped, {}},
+        {"seen, stopped", SendspinPairMethod::DYNAMIC_PAIRING_CODE, true, stopped,
+         {{PairingEventKind::CLOSE_WINDOW, ""}}},
+        {"Control: seen, displaced", SendspinPairMethod::DYNAMIC_PAIRING_CODE, true,
+         playback_takes_over, aborted},
+        {"Control: unseen, not torn down", SendspinPairMethod::DYNAMIC_PAIRING_CODE, false,
+         [](FakeConnection*) {},
+         {{PairingEventKind::STARTED, "server-a"}, {PairingEventKind::OPEN_WINDOW, ""}}},
+    };
+
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        this->build_client();
+        FakeConnection* conn = this->inject_current_connection("server-a", row.method);
+        this->enter_pairing(conn);
+        if (row.start_delivered) {
+            this->client_->loop();
+        }
+        this->listener_.events_.clear();
+
+        ASSERT_NO_FATAL_FAILURE(row.steps(conn));
+        this->client_->loop();
+
+        Events actual;
+        for (const PairingEvent& event : this->listener_.events_) {
+            actual.emplace_back(event.kind, event.server_id);
+        }
+        EXPECT_EQ(actual, row.expected);
+    }
 }
 
 // ============================================================================

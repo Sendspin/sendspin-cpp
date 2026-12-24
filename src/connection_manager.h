@@ -359,9 +359,8 @@ public:
     /// task to exit, and an outbound connection's transport stop is synchronous
     /// (esp_websocket_client_stop() / ix::WebSocket::stop()). An outbound attempt still connecting
     /// is never joined here: it stays parked for reaping.
-    /// @return The pairing prompts the dropped connections left showing. The caller dismisses
-    ///         them (SendspinClient::note_pairing_ui_dismissals()) after its own
-    ///         cleanup_connection_state(), which would otherwise wipe the queued notes.
+    /// @return The pairing prompts the dropped connections left showing, for the caller to
+    ///         dismiss (SendspinClient::note_pairing_ui_dismissals()).
     PairingUiSnapshot finish_stop();
 
     /// @brief Drops the connections parked for reaping whose transport has closed, so their
@@ -446,10 +445,10 @@ public:
     void connect_to(std::string url);
 
     /// @brief Goodbyes and drops every connected managed connection (SendspinClient::disconnect())
-    /// through drop_connection(), so the goodbye is the last thing on the wire (the pairing
-    /// dismissal follows it in the inbox). An admitted connection whose transport is already gone
-    /// is left to the loss pass; an outbound attempt still connecting is released at once, without
-    /// a goodbye or waiting for its transport (see ReapEntry).
+    /// through drop_connection(), so the goodbye is the last thing on the wire. An admitted
+    /// connection whose transport is already gone is left to the loss pass; an outbound attempt
+    /// still connecting is released at once, without a goodbye or waiting for its transport (see
+    /// ReapEntry).
     /// @param reason The goodbye reason to send before closing.
     void disconnect(SendspinGoodbyeReason reason);
 
@@ -465,8 +464,8 @@ public:
     /// @brief Opens a fresh pairing window (SendspinClient::confirm_pairing_window(), the operator
     /// gesture), replacing any open one with new counts. If a gated attempt is already under way,
     /// the window binds to it; else if one is waiting in AWAIT_PAIRING_WINDOW, the window admits it
-    /// immediately; otherwise it stands open for WINDOW_LIFETIME_US (5 minutes) awaiting a
-    /// pairing activate.
+    /// immediately, unless its connection is mid re-handshake; otherwise it stands open for
+    /// WINDOW_LIFETIME_US (5 minutes) awaiting a pairing activate.
     void open_pairing_window();
 
     /// @brief Closes the pairing window (SendspinClient::cancel_pairing_window()).
@@ -769,7 +768,8 @@ private:
     /// Erases the entry from the nursery unconditionally (it never returns to the nursery). The
     /// incoming side is always operational; an incumbent may be in its re-proving window, where
     /// its activities are still rank-correct, so arbitration on them stays valid. On the winning
-    /// outcome, notifies the client, publishes state, and records playback activity.
+    /// outcome, drops the displaced connections, ending an attempt that waits for the gesture with
+    /// an abort, notifies the client, publishes state, and records playback activity.
     /// Runs inside the protocol tick, whose ConnectionSnapshot keeps the connection alive when a
     /// step here drops it.
     /// @param it Valid iterator into nursery_ whose connection satisfies is_operational().
@@ -842,16 +842,14 @@ private:
     /// @brief Shared cleanup for every path that locally ends a pairing attempt on `conn`.
     ///
     /// Captures the code-emission / pairing-window flags before clear_pairing_state() resets
-    /// them, optionally sends a wire pair/abort, clears the pairing state, optionally drops the
-    /// connection, then queues on_pairing_aborted and dismisses any pairing UI left showing (via
-    /// SendspinClient::note_pairing_ui_dismissals()). When `drop_action` is not KEEP_OPEN,
-    /// drop_connection() -> the admitted-slot cleanup runs before the note_* calls, matching the
-    /// ordering every call site needs (the cleanup wipes the queued pairing notes). `conn` must be
-    /// non-null.
+    /// them, optionally sends a wire pair/abort, clears the pairing state, queues
+    /// on_pairing_aborted and dismisses any pairing UI left showing (via
+    /// SendspinClient::note_pairing_ui_dismissals()), then optionally drops the connection. `conn`
+    /// must be non-null.
     ///
     /// @param wire_abort_reason  If set, sends pair/abort(wire_abort_reason) to the peer first
-    ///        (best-effort). Leave nullopt when the abort was received from the peer, or when
-    ///        pairing.md "Protocol Errors" forbids sending one.
+    ///        (best-effort, and not during a re-handshake). Leave nullopt when the abort was
+    ///        received from the peer, or when pairing.md "Protocol Errors" forbids sending one.
     /// @param drop_action        Disposition for the connection; see PairingDropAction.
     /// @param public_reason      Reason delivered to the application via on_pairing_aborted.
     /// @param goodbye_reason     Read only when drop_action is CLOSE_WITH_GOODBYE, so callers for

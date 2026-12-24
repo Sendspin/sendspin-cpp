@@ -545,6 +545,15 @@ public:
         return this->pairing_finalized_;
     }
 
+    /// @brief Returns true while a pairing attempt is in progress: from client/pair-init, which
+    /// arms the attempt deadline, until success or pair/abort (pairing.md "Entering and leaving
+    /// pairing"). An attempt still waiting for the pairing-window gesture has not started.
+    /// Unlike is_pairing_in_progress(), it holds across a re-handshake, where the attempt and its
+    /// code stand until the next server/activate. Protocol task only.
+    bool has_started_pairing_attempt() const {
+        return this->pairing_session_.attempt_deadline_us != 0 && !this->pairing_finalized_;
+    }
+
     /// @brief Sets the pairing-in-progress flag. Protocol task only.
     void set_pairing_in_progress(bool value) {
         this->pairing_in_progress_ = value;

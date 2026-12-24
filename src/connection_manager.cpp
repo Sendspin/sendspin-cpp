@@ -387,7 +387,9 @@ void ConnectionManager::accept(std::shared_ptr<SendspinConnection> conn) {
     }
     if (inbound_count >= NURSERY_CAPACITY) {
         SS_LOGW(TAG, "Nursery full of live connections, rejecting new connection");
-        this->release_connection(std::move(conn), SendspinGoodbyeReason::ANOTHER_SERVER);
+        // connection.md "Multiple servers (server-initiated)": past the cap on provisional
+        // connections a newcomer is rejected as if it were lower priority.
+        this->release_connection(std::move(conn), SendspinGoodbyeReason::CONCURRENT_ATTEMPT);
         return;
     }
 
@@ -1081,9 +1083,8 @@ bool ConnectionManager::shutdown_pending() const {
 void ConnectionManager::shutdown() {
     this->shutdown_done_ = true;
 
-    // A code or pairing-window prompt still showing must be dismissed once the client has reset
-    // its state; the flags live on the connections, so capture them before they go (see
-    // PairingUiSnapshot). stop() queues the dismissal after its own cleanup.
+    // A code or pairing-window prompt still showing must be dismissed, which stop() does; the
+    // flags live on the connections, so capture them before they go (see PairingUiSnapshot).
     PairingUiSnapshot ui{false, false};
     InlineVector<std::shared_ptr<SendspinConnection>, MAX_OPEN_CONNECTIONS> to_goodbye;
     for (auto& entry : this->admitted_) {
@@ -1382,9 +1383,8 @@ uint32_t ConnectionManager::scan_admitted(int64_t now_us) {
         // leaving pairing" bounds an attempt with a timeout "on expiry it sends pair/abort"; the
         // re-handshake rule is the narrower MUST NOT, and the wait it imposes is bounded by
         // REPROVE_TIMEOUT_US.
-        const int64_t attempt_deadline_us = conn->pairing_session().attempt_deadline_us;
-        if (attempt_deadline_us != 0 && !conn->is_pairing_finalized() &&
-            conn->first_activate_received()) {
+        if (conn->has_started_pairing_attempt() && conn->first_activate_received()) {
+            const int64_t attempt_deadline_us = conn->pairing_session().attempt_deadline_us;
             if (now_us >= attempt_deadline_us) {
                 SS_LOGW(TAG, "Pairing attempt timed out for server_id=%s; aborting",
                         conn->get_server_id().c_str());
@@ -1613,9 +1613,8 @@ void ConnectionManager::drop_connection(SendspinConnection* conn,
         // remaining admitted connection owns. The slot stays empty; the next nursery
         // establishment is admitted into it.
         //
-        // Snapshot before cleanup_connection_state() clears the queued pairing notes (see
-        // PairingUiSnapshot), then queue the note_* calls after it.
-        const PairingUiSnapshot ui = snapshot_pairing_ui(conn);
+        // The dismissals are queued ahead of the teardown (see retain_delivered_endings()).
+        this->client_->note_pairing_ui_dismissals(snapshot_pairing_ui(conn));
         std::shared_ptr<SendspinConnection> dropped = this->vacate_admitted(*entry);
         // Ahead of the slot refresh below: the teardown commands the stream to end before the
         // published clock stops being this connection's (see docs/internals.md "Time Filter
@@ -1624,7 +1623,6 @@ void ConnectionManager::drop_connection(SendspinConnection* conn,
             static_cast<uint16_t>(ALL_ROLES_MASK & ~this->roles_owned_by_others(nullptr)));
         this->refresh_published_state();
         this->release_connection(std::move(dropped), goodbye);
-        this->client_->note_pairing_ui_dismissals(ui);
         return;
     }
 
@@ -1632,7 +1630,7 @@ void ConnectionManager::drop_connection(SendspinConnection* conn,
         // Dropping an unproven connection: no client-state cleanup (it was never admitted). A
         // code session only ever exists on an admitted connection, so no prompt can be showing
         // here; the dismissal is kept for symmetry with the other drop paths and costs two bool
-        // reads. Snapshot before release for the same reason as the admitted path above.
+        // reads. Snapshot before the release, which may destroy the connection.
         const PairingUiSnapshot ui = snapshot_pairing_ui(conn);
         this->release_nursery_entry(it, goodbye);
         this->client_->note_pairing_ui_dismissals(ui);
@@ -1646,10 +1644,9 @@ bool ConnectionManager::should_switch_to_new_server(const SendspinConnection* ad
     // may be null (nothing to displace); the pure function's has_admitted=false path always
     // admits.
     const bool has_admitted = admitted != nullptr;
-    // An incumbent whose pair-finalize was acked still reports the pre-finalize [PAIRING] set,
-    // so tell rule 2 the pairing is no longer in flight rather than rewriting the activities
-    // (see admission.h).
-    const bool pairing_in_flight = !has_admitted || !admitted->is_pairing_finalized();
+    // An incumbent declares PAIRING before its attempt starts and after it ends, so rule 2 is told
+    // whether one is in flight rather than the activities being rewritten (see admission.h).
+    const bool pairing_in_flight = has_admitted && admitted->has_started_pairing_attempt();
     return should_admit_connection(
         /*incoming_activities=*/new_conn->get_activities(),
         /*incoming_server_id=*/new_conn->get_server_id().view(),
@@ -1727,9 +1724,20 @@ NurseryEntry* ConnectionManager::promote_or_arbitrate_nursery_entry(NurseryEntry
         }
         SS_LOGI(TAG, "Admission arbitration: switch to new server");
         for (size_t i = 0; i < MAX_ADMITTED; ++i) {
-            if ((conflicts & (1U << i)) != 0) {
-                this->drop_connection(this->admitted_[i].conn.get(),
-                                      SendspinGoodbyeReason::ANOTHER_SERVER);
+            if ((conflicts & (1U << i)) == 0) {
+                continue;
+            }
+            SendspinConnection* displaced = this->admitted_[i].conn.get();
+            // connection.md "Multiple servers (server-initiated)": a started attempt is never
+            // displaced, so only one still waiting for the gesture is left for a pair/abort to end.
+            if (displaced->pairing_session().step ==
+                SendspinConnection::PairingStep::AWAIT_PAIRING_WINDOW) {
+                this->abort_pairing_attempt(displaced, PairAbortReason::CONCURRENT_ATTEMPT,
+                                            PairingDropAction::CLOSE_WITH_GOODBYE,
+                                            SendspinPairAbortReason::CONCURRENT_ATTEMPT,
+                                            SendspinGoodbyeReason::ANOTHER_SERVER);
+            } else {
+                this->drop_connection(displaced, SendspinGoodbyeReason::ANOTHER_SERVER);
             }
         }
     }
