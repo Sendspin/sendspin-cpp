@@ -267,9 +267,9 @@ Every string the library hands you from a server is that server's own text: `Tra
 fields (`artwork_url` among them), `GroupState::group_name`, `ServerInformation::name`, a name a
 server set (`SendspinClient::name()`, `on_name_changed()`) and, with the message trace, each traced
 message's `plaintext`. With unpaired access on, any server on the network can send it. The library
-bounds each field and checks that it is UTF-8. In all of them but `artwork_url` and `plaintext` it
-also replaces every control character with a space (U+0000-U+001F and U+007F) or two (U+0080-U+009F),
-but it escapes nothing. Before you use one:
+bounds each field and checks that it is UTF-8, except `plaintext`, which is traced as it arrived. In
+the others, `artwork_url` aside, it also replaces each control character with a space (U+0000-U+001F
+and U+007F) or two (U+0080-U+009F), but it escapes nothing. Before you use one:
 
 - Escape it for whatever shows it: HTML-escape it for a web page, never act on links or markup in
   it, and drop or replace what a display cannot draw.

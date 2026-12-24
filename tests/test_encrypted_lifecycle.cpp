@@ -5259,7 +5259,10 @@ TEST(EncryptedLifecycle, AStoredNameLoadsCleanedOrNotAtAll) {
         {"Control: a stored name", client_name_blob("Stored Name"), "Stored Name"},
         {"Control: a raw blob of the longest name", raw_blob(64), std::string(64, 'n')},
         {"a lone lead byte at the end", client_name_blob("Stored Name\xC3"), "Configured Name"},
-        {"control characters", client_name_blob("Stored\tName\xC2\x9B"), "Stored Name  "},
+        {"control characters",
+         client_name_blob("Stored\x01"
+                          "Name\xC2\x9B"),
+         "Stored Name  "},
         {"a length byte of 65", raw_blob(65), "Configured Name"},
         {"a length byte of 255", raw_blob(255), "Configured Name"},
     };
