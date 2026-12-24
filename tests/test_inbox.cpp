@@ -165,7 +165,7 @@ TEST(Inbox, OverflowDropsNewestPushKeepsExistingContentsIntact) {
 
     for (size_t i = 0; i < Inbox::EVENT_CAPACITY; ++i) {
         InboxEvent event{};
-        event.type = InboxEventType::PLAYER_STREAM;
+        event.type = InboxEventType::VISUALIZER_STREAM;
         event.code = static_cast<uint8_t>(i);
         ASSERT_TRUE(inbox.push_event(event)) << "push " << i << " should have succeeded";
     }
@@ -179,7 +179,7 @@ TEST(Inbox, OverflowDropsNewestPushKeepsExistingContentsIntact) {
     InboxEvent out[Inbox::EVENT_CAPACITY];
     ASSERT_EQ(inbox.take_events(out, Inbox::EVENT_CAPACITY), Inbox::EVENT_CAPACITY);
     for (size_t i = 0; i < Inbox::EVENT_CAPACITY; ++i) {
-        EXPECT_EQ(out[i].type, InboxEventType::PLAYER_STREAM);
+        EXPECT_EQ(out[i].type, InboxEventType::VISUALIZER_STREAM);
         EXPECT_EQ(out[i].code, static_cast<uint8_t>(i));
     }
 }

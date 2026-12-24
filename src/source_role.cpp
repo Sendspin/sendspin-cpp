@@ -500,12 +500,10 @@ void SourceRole::Impl::close_gate() {
 }
 
 void SourceRole::Impl::enqueue_stream_event(SourceStreamEventType event) const {
-    // A drop leaves the listener out of step with the stream, so it logs at ERROR
     push_event_or_log(this->inbox, InboxEventType::SOURCE_STREAM, static_cast<uint8_t>(event), TAG,
                       event == SourceStreamEventType::STREAMING_STARTED ? "STREAMING_STARTED"
                                                                         : "STREAMING_STOPPED",
-                      this->cleanup_generation.load(std::memory_order_acquire),
-                      /*error_level=*/true);
+                      this->cleanup_generation.load(std::memory_order_acquire));
 }
 
 void SourceRole::Impl::send_stream_end(SendspinConnection& conn) const {

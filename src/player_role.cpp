@@ -767,13 +767,10 @@ void PlayerRole::Impl::complete_teardown() {
 
 void PlayerRole::Impl::enqueue_stream_event(PlayerStreamCallbackType event, uint32_t generation,
                                             uint16_t ordinal) const {
-    // A dropped STREAM_START would leave the sync task waiting for its start signal forever;
-    // a dropped STREAM_END would leave the consumer believing the stream is still active. Both
-    // wedge the stream, so log the drop at ERROR.
     push_event_or_log(
         this->inbox, InboxEventType::PLAYER_STREAM, static_cast<uint8_t>(event), TAG,
         event == PlayerStreamCallbackType::STREAM_START ? "STREAM_START" : "STREAM_END", generation,
-        /*error_level=*/true, ordinal);
+        ordinal);
 }
 
 void PlayerRole::Impl::load_output_delay() {

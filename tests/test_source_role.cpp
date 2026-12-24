@@ -101,6 +101,19 @@ public:
     int stops{0};
 };
 
+/// Runs `during_time_sync`, once: drain_inbox() reports the time sync after the teardown catch-up
+/// that heads it and before it reads the event ring.
+class MidDrainHook : public SendspinClientListener {
+public:
+    void on_time_sync_updated(float /*error*/) override {
+        if (this->during_time_sync) {
+            std::exchange(this->during_time_sync, nullptr)();
+        }
+    }
+
+    std::function<void()> during_time_sync;
+};
+
 /// Never reports the network ready, so a started client opens no listening socket.
 class NotReadyNetworkProvider : public SendspinNetworkProvider {
 public:
@@ -862,6 +875,7 @@ public:
         config.name = "Source Stand-in Client";
         this->client = std::make_unique<SendspinClient>(config);
         this->client->set_network_provider(&this->network);
+        this->client->set_listener(&this->mid_drain);
         if (!add_after_start) {
             this->source = &this->client->add_source(source_config);
         }
@@ -1017,6 +1031,7 @@ public:
 
     NotReadyNetworkProvider network;
     RecordingSourceListener listener;
+    MidDrainHook mid_drain;
     std::unique_ptr<SendspinClient> client;
     SourceRole* source{nullptr};
     std::vector<Peer> peers;
@@ -1035,7 +1050,10 @@ public:
 // one the source task completed with the stream's generation (or the previous stream's). The
 // listener's callbacks stay paired, and an open stream holds high-performance networking. A quiet
 // window clears SendspinConnection's first_activate_received_ as a re-handshake's message 1 does,
-// which handle_noise_rehandshake() needs a whole re-handshake to reach.
+// which handle_noise_rehandshake() needs a whole re-handshake to reach. RECONNECT_MID_DRAIN loses the
+// connection and starts the next one's stream between the drain's teardown catch-up and its event
+// ring, from the time sync callback (post_time_sync_error()), with an event no role takes already
+// in the ring (impl_->inbox) so this drain reads it.
 TEST(SourceStream, CommandsOpenAndCloseTheStream) {
     enum class Step : uint8_t {
         START,
@@ -1051,6 +1069,7 @@ TEST(SourceStream, CommandsOpenAndCloseTheStream) {
         QUIET_WINDOW,
         ACTIVATE,
         LOSE_CONNECTION,
+        RECONNECT_MID_DRAIN,
     };
     using enum Step;
     struct Row {
@@ -1089,6 +1108,8 @@ TEST(SourceStream, CommandsOpenAndCloseTheStream) {
          {START, LOSE_CONNECTION, CHUNK}, {"0 start"}, 1, 1},
         {"the next connection opens on its own start", true, {START, LOSE_CONNECTION, START},
          {"0 start", "2 start"}, 2, 1},
+        {"the next connection opens while the main loop drains", true, {START, RECONNECT_MID_DRAIN},
+         {"0 start", "1 start"}, 2, 1},
         {"a start before the time sync opens at the first measurement", false, {START, SYNC},
          {"1 start"}, 1, 0},
         {"an opening waits for a quiet window to end", true, {QUIET_WINDOW, START, ACTIVATE},
@@ -1152,6 +1173,20 @@ TEST(SourceStream, CommandsOpenAndCloseTheStream) {
                     rig.tick();
                     rig.connect(true);
                     break;
+                case RECONNECT_MID_DRAIN: {
+                    InboxEvent unclaimed{};
+                    unclaimed.type = InboxEventType::PLAYER_STREAM;  // The client has no player
+                    ASSERT_TRUE(rig.source->impl_->inbox->push_event(unclaimed));
+                    rig.client->post_time_sync_error(0.0);
+                    rig.mid_drain.during_time_sync = [&rig] {
+                        rig.conn().detach_inbound();
+                        (void)rig.client->protocol_tick();
+                        rig.connect(true);
+                        rig.deliver(source_command_json("start"));
+                        (void)rig.client->protocol_tick();
+                    };
+                    break;
+                }
             }
             rig.tick();
             rig.collect(static_cast<int>(i));

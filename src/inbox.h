@@ -237,28 +237,23 @@ private:
     std::atomic<uint32_t> pending_{0};
 };
 
-/// @brief Pushes a payload-free lifecycle event, logging a drop if the ring is full
+/// @brief Pushes a payload-free lifecycle event, logging a drop at ERROR if the ring is full
 ///
-/// Shared by the role stream-event producers. `epoch` stamps the producing role's teardown
-/// generation onto the event for event_is_current() to check; it is required, not defaulted,
-/// because an event stamped 0 by omission reads as "the role was never torn down".
-/// `error_level` logs the drop at ERROR rather than WARN: use it for events whose loss wedges the
-/// stream (player START/END). `serial` is the event's InboxEvent::serial.
+/// Shared by the role stream-event producers, whose listener or role thread falls out of step with
+/// the stream when one is lost: a dropped player STREAM_START leaves the sync task waiting for its
+/// start. `epoch` stamps the producing role's teardown generation onto the event for
+/// event_is_current() to check; it is required, not defaulted, because an event stamped 0 by
+/// omission reads as "the role was never torn down". `serial` is the event's InboxEvent::serial.
 /// @return false when the event was dropped, for a producer that must make up for its loss.
 inline bool push_event_or_log(Inbox* inbox, InboxEventType type, uint8_t code, const char* tag,
-                              const char* what, uint32_t epoch, bool error_level = false,
-                              uint16_t serial = 0) {
+                              const char* what, uint32_t epoch, uint16_t serial = 0) {
     InboxEvent event{};
     event.type = type;
     event.code = code;
     event.serial = serial;
     event.epoch = epoch;
     if (inbox == nullptr || !inbox->push_event(event)) {
-        if (error_level) {
-            SS_LOGE(tag, "Inbox event ring full; dropping %s", what);
-        } else {
-            SS_LOGW(tag, "Inbox event ring full; dropping %s", what);
-        }
+        SS_LOGE(tag, "Inbox event ring full; dropping %s", what);
         return false;
     }
     return true;

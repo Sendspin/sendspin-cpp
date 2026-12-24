@@ -4219,7 +4219,8 @@ TEST(HighPerformanceGrant, TheGrantWakesTheBurstThatWaitsForIt) {
     SendspinClient client(make_config(0));
     client.set_network_provider(&network);
     client.set_listener(&log);
-    // Only for its slot's handle on the client's Inbox, which the wait below polls.
+    // Only for the client's Inbox, which the wait below polls: the slot (impl_->event_state->slot)
+    // wraps an InboxSlot (slot_) that points at it (inbox_).
     client.add_controller();
     ASSERT_TRUE(client.start());
     client.protocol_task_->stop();
