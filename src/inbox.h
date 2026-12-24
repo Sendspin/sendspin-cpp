@@ -77,7 +77,6 @@ enum class InboxEventType : uint8_t {
     CONTROLLER_CLEARED,  // Controller state cleared; epoch = the teardown's generation
     METADATA_CLEARED,    // Metadata cleared; epoch = the teardown's generation
     COLOR_CLEARED,       // Color state cleared; epoch = the teardown's generation
-    ARTWORK_STREAM,      // Artwork stream lifecycle; code = ArtworkEventType
     ARTWORK_CLEARED,     // Artwork torn down; epoch = the teardown's generation
     VISUALIZER_STREAM,   // Visualizer stream lifecycle; code = VisualizerEventType
     VISUALIZER_CLEARED,  // Visualizer torn down; epoch = the teardown's generation

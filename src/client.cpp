@@ -1076,19 +1076,8 @@ void SendspinClient::drain_inbox() {
                     case InboxEventType::SOURCE_CLEARED:
                         catch_up_roles(&event);
                         break;
-                    // ARTWORK_STREAM / VISUALIZER_STREAM: code is the role-local
-                    // ArtworkEventType/VisualizerEventType. The visualizer's are appended to its
-                    // held_events, which its role drain fires.
-                    case InboxEventType::ARTWORK_STREAM: {
-#ifdef SENDSPIN_ENABLE_ARTWORK
-                        if (this->artwork_ && take_stream_event(*this->artwork_->impl_, event,
-                                                                "an artwork stream event")) {
-                            this->artwork_->impl_->handle_stream_ring_event(
-                                static_cast<ArtworkEventType>(event.code));
-                        }
-#endif
-                        break;
-                    }
+                    // VISUALIZER_STREAM: code is the role-local VisualizerEventType, appended to
+                    // the role's held_events, which its role drain fires.
                     case InboxEventType::VISUALIZER_STREAM: {
 #ifdef SENDSPIN_ENABLE_VISUALIZER
                         if (this->visualizer_ && take_stream_event(*this->visualizer_->impl_, event,
