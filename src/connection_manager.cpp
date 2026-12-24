@@ -639,10 +639,15 @@ void ConnectionManager::on_server_activate(SendspinConnection* conn,
         msg.active_roles.value_or(playback_capable ? conn->get_active_roles() : ActiveRoles{});
     const bool has_roles = !effective_roles.empty();
 
+    // README.md "Priority and activation": a server must not activate a role or version the client
+    // did not list in supported_roles.
+    const bool roles_listed = !effective_roles.names_unlisted_role(this->client_->listed_roles());
+
     // The admissibility check against the PSK category the Noise handshake resolved for this
     // connection. Every connection has one: no server/activate can arrive before the
     // handshake completes.
     const bool activation_admissible =
+        roles_listed &&
         admissible(conn->get_psk_category(), msg.activities, has_roles, unpaired_access);
 
     const char* pairing_refusal =
@@ -651,9 +656,9 @@ void ConnectionManager::on_server_activate(SendspinConnection* conn,
     if (!activation_admissible) {
         const SendspinGoodbyeReason reject_reason =
             inadmissible_reject_reason(conn->get_psk_category(), msg.activities, has_roles,
-                                       unpaired_access, pairing_refusal == nullptr);
-        SS_LOGW(TAG, "server/activate inadmissible (psk_category=%s): closing with %s",
-                to_cstr(conn->get_psk_category()),
+                                       unpaired_access, roles_listed && pairing_refusal == nullptr);
+        SS_LOGW(TAG, "server/activate inadmissible (psk_category=%s%s): closing with %s",
+                to_cstr(conn->get_psk_category()), roles_listed ? "" : ", names an unlisted role",
                 reject_reason == SendspinGoodbyeReason::PAIRING_REQUIRED ? "pairing_required"
                                                                          : "unauthorized");
         this->drop_connection(conn, reject_reason);

@@ -469,13 +469,11 @@ protected:
 };
 
 struct FakeEncryptedServerOptions {
-    // Sent in the FIRST server/activate, the one that follows client/hello. The role set is every
-    // role this library implements: the client acts on a role's traffic only while that role is
-    // active (messaging.md "server/activate"), so a narrower default would silence the role a test
-    // drives. A test that needs one names it.
+    // Sent in the FIRST server/activate, the one that follows client/hello. Unset roles activate
+    // every role that client/hello listed: the client acts on a role's traffic only while that role
+    // is active (messaging.md "server/activate"), and closes on a role it did not list.
     std::string first_activities_json{R"(["playback"])"};
-    std::string first_roles_json{
-        R"(["player@v1","controller@v1","metadata@v1","color@v1","artwork@v1","visualizer@v1"])"};
+    std::optional<std::string> first_roles_json;
     // The psk_category the server declares in its Noise message 1 payload. Unset means the
     // default for the psk_id (see default_psk_category_code); tests that hand the fixture a
     // pairing PSK set "pr".
@@ -484,11 +482,11 @@ struct FakeEncryptedServerOptions {
     // "pairing_psk"), emitted as the nested payload.pairing object.
     std::optional<std::string> first_pairing_method;
     // Sent in the SECOND server/activate, the one connection.md "Re-handshake" makes the
-    // server's first message under the new keys after a trigger_rehandshake() call. An empty
-    // roles string omits active_roles from the message (see send_activate_locked()).
+    // server's first message under the new keys after a trigger_rehandshake() call. Unset roles
+    // are the listed ones again, and an empty roles string omits active_roles from the message (see
+    // send_activate_locked()).
     std::string second_activities_json{R"(["playback"])"};
-    std::string second_roles_json{
-        R"(["player@v1","controller@v1","metadata@v1","color@v1","artwork@v1","visualizer@v1"])"};
+    std::optional<std::string> second_roles_json;
     // Mirrors first_pairing_method for the SECOND server/activate: present only when it should
     // select a pairing method too (an in-band re-handshake onto a pairing PSK, mid-connection).
     std::optional<std::string> second_pairing_method;
@@ -873,6 +871,7 @@ private:
 
         if (std::strcmp(type, "client/hello") == 0) {
             this->client_hello_count_.fetch_add(1);
+            this->hello_roles_json_ = doc["payload"]["supported_roles"].as<std::string>();
             {
                 std::lock_guard<std::mutex> plock(this->pair_methods_mutex_);
                 this->hello_pair_methods_.clear();
@@ -1047,8 +1046,9 @@ private:
         const bool first = this->activate_count_.fetch_add(1) == 0;
         const std::string& activities = first ? this->options_.first_activities_json
                                               : this->options_.second_activities_json;
-        const std::string& roles =
-            first ? this->options_.first_roles_json : this->options_.second_roles_json;
+        const std::string roles =
+            (first ? this->options_.first_roles_json : this->options_.second_roles_json)
+                .value_or(this->hello_roles_json_);
         std::string activate = std::string(R"({"type":"server/activate","payload":{)") +
                                R"("activities":)" + activities;
         // An empty roles string means the activate omits active_roles entirely, which is the
@@ -1072,6 +1072,8 @@ private:
     // pending in-band re-handshake; guarded by crypto_mutex_ (declared on the base class).
     NoiseHandshakeState* rehandshake_hs_{nullptr};
 
+    // supported_roles of the latest client/hello, serialized; guarded by crypto_mutex_.
+    std::string hello_roles_json_{"[]"};
     std::atomic<int> client_hello_count_{0};
     std::atomic<int> activate_count_{0};
     mutable std::mutex pair_methods_mutex_;
@@ -1117,7 +1119,7 @@ public:
     FakeOutboundEncryptedServer(uint16_t port, std::string suite_name, Identity server_identity,
                                 std::string psk_id, std::array<uint8_t, NOISE_PSK_SIZE> psk,
                                 std::string activate_payload =
-                                    R"({"activities":["playback"],"active_roles":["player@v1"]})")
+                                    R"({"activities":["playback"],"active_roles":[]})")
         : NoiseInitiatorFixtureBase(std::move(suite_name), server_identity, std::move(psk_id), psk,
                                     "Fake Outbound Encrypted Server"),
           activate_payload_(std::move(activate_payload)),

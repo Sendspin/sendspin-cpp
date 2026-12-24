@@ -175,19 +175,19 @@ inline const char* pairing_method_refusal(PskCategory category, const ServerActi
 /// admitted gets pairing_required, anything else unauthorized. Only an unpaired session reaches
 /// pairing_required, since unpaired_access gates nothing in the long-term row.
 ///
-/// Callers must only use this for an activate that admissible() already rejected: for an
-/// admissible one the return value is meaningless.
+/// Callers must only use this for an activate already rejected, by admissible() or for an unlisted
+/// role: for an admissible one the return value is meaningless.
 ///
 /// @param category, activities, has_roles, unpaired_access  Same as admissible().
-/// @param pairing_ok  Whether pairing_method_refusal() accepts the activation's pairing object.
-///                    Unpaired access does not gate it, so enabling unpaired access cannot fix a
-///                    refused one.
+/// @param rest_ok     Whether the activation passes every check unpaired access does not gate, so
+///                    that enabling it could admit the activation: pairing_method_refusal()
+///                    accepts its pairing object and client/hello lists every role it names
+///                    (ActiveRoles::names_unlisted_role()).
 /// @return PAIRING_REQUIRED if enabling unpaired access would have admitted it, else UNAUTHORIZED.
 inline SendspinGoodbyeReason inadmissible_reject_reason(PskCategory category,
                                                         ActivitySet activities, bool has_roles,
-                                                        bool unpaired_access, bool pairing_ok) {
-    if (!unpaired_access && pairing_ok &&
-        relies_on_unpaired_access(category, activities, has_roles)) {
+                                                        bool unpaired_access, bool rest_ok) {
+    if (!unpaired_access && rest_ok && relies_on_unpaired_access(category, activities, has_roles)) {
         return SendspinGoodbyeReason::PAIRING_REQUIRED;
     }
     return SendspinGoodbyeReason::UNAUTHORIZED;

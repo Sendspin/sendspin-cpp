@@ -191,7 +191,7 @@ TEST(RejectReason, PairingRequiredOnlyWhereUnpairedAccessWouldHaveAdmitted) {
         Acts activities;
         bool has_roles;
         bool unpaired_access;
-        bool pairing_ok;
+        bool rest_ok;
         SendspinGoodbyeReason expected;
     };
     const auto PAIRING_REQUIRED = SendspinGoodbyeReason::PAIRING_REQUIRED;
@@ -222,7 +222,7 @@ TEST(RejectReason, PairingRequiredOnlyWhereUnpairedAccessWouldHaveAdmitted) {
         // Call the production function the activate handler calls: a local reimplementation of the
         // same condition would keep this test green no matter what the handler does.
         EXPECT_EQ(inadmissible_reject_reason(row.category, row.activities, row.has_roles,
-                                             row.unpaired_access, row.pairing_ok),
+                                             row.unpaired_access, row.rest_ok),
                   row.expected);
     }
 }

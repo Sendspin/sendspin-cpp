@@ -212,10 +212,8 @@ static constexpr uint16_t ALL_ROLES_MASK =
 
 /// @brief The role this library implements under a versioned role name, or nullopt
 ///
-/// The comparison is on the exact versioned name this library implements, not the family, because
-/// messaging.md "server/activate" counts "replacement of an active role version" as removal of the
-/// version that was active: a client offered `player@v1` that is handed `player@v2` implements
-/// neither the new version's behavior nor, any longer, the old one's.
+/// The comparison is on the exact versioned name this library implements, not the family: a client
+/// that lists `player@v1` has not listed `player@v2`.
 inline std::optional<SendspinRole> role_from_string(std::string_view name) {
     constexpr auto LAST = static_cast<SendspinRole>(static_cast<uint8_t>(SendspinRole::COUNT) - 1);
     return enum_from_string<LAST>(name);
@@ -233,13 +231,13 @@ inline bool is_within_role_id_limits(std::string_view id) {
 }
 
 /// @brief A server/activate active_roles set, as the client acts on it: the roles this library
-/// implements that it names, whether it names one of the client's application roles, and whether
-/// it has any entry at all
+/// implements that it names, whether it has any entry at all, and whether an entry is neither such
+/// a role nor one of the client's application roles
 ///
 /// The mask is what the receive and send gates, the client/state role objects and role removal
-/// all read, so none of them can disagree. A role this library does not implement still makes
-/// the set non-empty: messaging.md "Playback-capable connections" requires an empty set of a
-/// connection that is not playback-capable, whatever it names.
+/// all read, so none of them can disagree. An application role still makes the set non-empty:
+/// messaging.md "Playback-capable connections" requires an empty set of a connection that is not
+/// playback-capable, whatever it names.
 class ActiveRoles {
 public:
     ActiveRoles() = default;
@@ -259,9 +257,9 @@ public:
             this->mask_ |= role_mask_bit(role.value());
             return;
         }
-        for (const SendspinApplicationRole& application_role : application_roles) {
-            this->names_application_role_ |= application_role.role == name;
-        }
+        this->names_unknown_ |= std::none_of(
+            application_roles.begin(), application_roles.end(),
+            [name](const SendspinApplicationRole& known) { return known.role == name; });
     }
 
     /// @brief The named roles this library implements, as role_mask_bit() bits.
@@ -274,9 +272,11 @@ public:
         return !this->names_any_;
     }
 
-    /// @brief Whether it names one of the application roles add() was given.
-    bool names_application_role() const {
-        return this->names_application_role_;
+    /// @brief Whether an entry is outside `listed`, the library's roles that client/hello lists
+    /// (as role_mask_bit() bits), and outside the application roles add() was given, all of which
+    /// it lists.
+    bool names_unlisted_role(uint16_t listed) const {
+        return this->names_unknown_ || (this->mask_ & ~listed) != 0;
     }
 
     bool operator==(const ActiveRoles&) const = default;
@@ -284,7 +284,7 @@ public:
 private:
     uint16_t mask_{0};
     bool names_any_{false};
-    bool names_application_role_{false};
+    bool names_unknown_{false};
 };
 
 /// @brief Activity declared in a server/activate message.
@@ -1219,7 +1219,7 @@ ParseOutcome process_server_hello_message(JsonObject root, ServerHelloMessage* h
 
 /// @brief Parses a server/activate JSON message into the provided struct.
 /// @param application_roles The client's application roles, which active_roles may name
-///        (ActiveRoles::names_application_role()).
+///        (ActiveRoles::names_unlisted_role()).
 ParseOutcome process_server_activate_message(
     JsonObject root, ServerActivateMessage* activate_msg,
     std::span<const SendspinApplicationRole> application_roles = {});
