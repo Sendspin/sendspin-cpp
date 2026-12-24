@@ -294,7 +294,9 @@ struct ArtworkRole::Impl : RoleTeardown {
     // testing: nothing observable distinguishes a timestamp read wrongly while the client has no
     // connection.
     static ArtworkAnnounce parse_announce(const uint8_t* body);
-    // True if `slot` is within range and configured with require_frame_done.
+    // True if `slot` is within range and configured with require_frame_done, and there is a
+    // listener to call frame_done(). The listener is set before start() (see set_listener()), so
+    // any thread may read it.
     bool ack_enabled(uint8_t slot) const;
     // Largest encoded image the role will hold for `slot`: the channel's configured
     // ImageSlotPreference::max_image_bytes, or 0 for a slot the role declared no channel for.

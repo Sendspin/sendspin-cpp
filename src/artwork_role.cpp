@@ -241,7 +241,7 @@ uint32_t ArtworkRole::Impl::display_lateness_ms(int64_t client_ts, int64_t overd
 }
 
 bool ArtworkRole::Impl::ack_enabled(uint8_t slot) const {
-    return slot < this->config.preferred_formats.size() &&
+    return this->listener != nullptr && slot < this->config.preferred_formats.size() &&
            this->config.preferred_formats[slot].require_frame_done;
 }
 
@@ -873,10 +873,7 @@ void ArtworkRole::Impl::deliver(uint8_t slot) {
         // Ack gate: a slot with require_frame_done set allows only one un-acked delivery in flight.
         // If one is outstanding the complete image parks here, latest-wins, until the gate reopens;
         // otherwise the gate is armed (DECODE_DELIVERED) before the decode, so a later image for
-        // this slot parks rather than delivering behind this un-acked one. Arming gates on
-        // ack_enabled() alone, matching drain_events() and clear_every_channel(); the listener is
-        // set before start() (see set_listener), and the callback below is the crash-guard for that
-        // pointer.
+        // this slot parks rather than delivering behind this un-acked one.
         std::lock_guard<std::mutex> lock(this->drain_task->slot_mutex);
         auto& gate = this->drain_task->slot_gates[slot];
         if (this->ack_enabled(slot)) {

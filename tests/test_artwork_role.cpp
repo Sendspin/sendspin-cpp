@@ -1503,6 +1503,27 @@ TEST(ArtworkChannelClear, ClearIgnoredWithoutActiveStream) {
 // frame_done() edge cases
 // ============================================================================
 
+// Without a listener nobody can call frame_done(), so the gate stays out of the way: a per-channel
+// clear decoded ahead of a stream end's drain, and one after it, are both consumed rather than left
+// waiting, which would have needs_drain() ask for a drain on every tick. The decode thread's step
+// runs on the test thread; the gate (slot_gates) is read directly, as no callback shows it.
+TEST(ArtworkFrameDoneGate, GateNeverClosesWithoutAListener) {
+    auto impl = make_impl(make_single_slot_config(true));
+    ThreadlessBinding binding(*impl);
+    impl->handle_stream_start(ServerArtworkStreamObject{});
+    impl->handle_stream_end();
+    impl->handle_stream_start(ServerArtworkStreamObject{});
+    for (const char* clear : {"with the stream end pending", "after the stream end"}) {
+        SCOPED_TRACE(clear);
+        send_clear(*impl, 0);
+        run_decode_steps(*impl);
+        impl->drain_events();
+        EXPECT_FALSE(impl->needs_drain(0)) << "the clear is still held";
+        std::lock_guard<std::mutex> lock(impl->drain_task->slot_mutex);
+        EXPECT_FALSE(impl->drain_task->slot_gates[0].has_parked) << "the clear is parked";
+    }
+}
+
 TEST(ArtworkFrameDoneGate, FrameDoneNoOpWhenIdle) {
     RecordingListener listener;
     auto impl = make_impl(make_single_slot_config(true));
