@@ -511,7 +511,10 @@ struct FakeEncryptedServerOptions {
     // When true, every client/time is answered with a server/time whose clock is the client's
     // own plus server_clock_offset_us (both sides read platform_time_us()). Off by default: a
     // peer that never answers stays silent, which the liveness tests rely on; each burst then
-    // ends when its first message's wait runs out.
+    // ends when its first message's wait runs out, and no client/state arrives, since the first
+    // waits for the clock. A test that asserts a goodbye with this on lets the first burst end
+    // before the close: a reply sent to a socket the client has closed resets it, which can
+    // discard the goodbye unread.
     bool answer_time{false};
     // With answer_time, the client/time (counted from 0 on the connection) left unanswered, as a
     // server that loses one reply does; none when unset.
@@ -520,6 +523,13 @@ struct FakeEncryptedServerOptions {
     // timestamp mapped onto the server clock from one left on the client's.
     int64_t server_clock_offset_us{0};
 };
+
+/// A server that answers client/time, so the client's clock syncs and its client/state arrives.
+inline FakeEncryptedServerOptions answering_server_options() {
+    FakeEncryptedServerOptions options;
+    options.answer_time = true;
+    return options;
+}
 
 /// The name every FakeEncryptedServer sends in server/hello. Longer than the 22 characters libc++
 /// keeps inline, so a heap copy of it shows in the allocation test under either standard library.

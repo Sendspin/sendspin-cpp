@@ -358,9 +358,7 @@ TEST(ClientLifecycle, StopGoodbyesNurseryPeersToo) {
 // listener again, which needs the sync task thread to have been re-created, not just the server.
 TEST(ClientLifecycle, StopEndsTheStreamAndRestartPlaysAgain) {
     CountingPlayerListener listener;
-    auto config = make_config(STREAM_TEST_PORT);
-    config.time_burst_interval_ms = 100;  // Sync promptly after each (re)connect
-    PairedClientBundle bundle(std::move(config));
+    PairedClientBundle bundle(make_config(STREAM_TEST_PORT));
     SendspinClient& client = bundle.client();
     client.add_player(make_pcm_player_config()).set_listener(&listener);
 
@@ -369,7 +367,9 @@ TEST(ClientLifecycle, StopEndsTheStreamAndRestartPlaysAgain) {
     for (int cycle = 0; cycle < 2; ++cycle) {
         ASSERT_TRUE(bundle.start());
         auto server = connect_paired_server(bundle.peer, STREAM_TEST_PORT, options);
-        pump_until(client, [&] { return client.is_connected(); });
+        // The first burst is over, so no reply races stop()'s close and loses its goodbye
+        // (FakeEncryptedServerOptions::answer_time).
+        pump_until_synced(client);
 
         ASSERT_TRUE(server->send_app_json(stream_start_pcm_json()));
         pump_until(client, [&] { return listener.stream_starts == cycle + 1; });
@@ -2516,6 +2516,8 @@ TEST(ClientLifecycle, TheCommandQueueRefusesSendsButNeverALifecycleRequest) {
                                     std::nullopt, std::nullopt);
         conn->set_client_hello_sent(row.operational);
         conn->set_server_hello_received(row.operational);
+        // A clock measurement, which the client/state waits for.
+        conn->time_filter().update(0, 1000, platform_time_us());
         manager.install_admitted(
             conn, row.owns_controller ? role_mask_bit(SendspinRole::CONTROLLER) : 0);
         auto offer_play = [&controller] {

@@ -843,9 +843,8 @@ constexpr uint16_t TWO_PEERS_TEST_PORT = 19103;
 }  // namespace
 
 // The protocol task admits a connection on its own: the Noise handshake, the hello exchange, the
-// activation, the admission and the first client/state all complete without a single loop()
-// call, which only delivers callbacks. The waits are unbounded: a client that needs the main loop
-// to admit hangs here, and the suite watchdog names the test.
+// activation and the admission all complete without a single loop() call. The waits are unbounded:
+// a client that needs the main loop to admit hangs here, and the suite watchdog names the test.
 TEST(ConnectionLifecycle, AdmissionNeedsNoLoopTick) {
     PairedClientBundle bundle(make_config(NO_LOOP_ADMISSION_TEST_PORT));
     SendspinClient& client = bundle.client();
@@ -853,7 +852,6 @@ TEST(ConnectionLifecycle, AdmissionNeedsNoLoopTick) {
 
     auto server = connect_paired_server(bundle.peer, NO_LOOP_ADMISSION_TEST_PORT);
     wait_until([&] { return client.is_connected(); });
-    wait_until([&] { return server->client_state_count() > 0; });
     EXPECT_FALSE(server->closed());
 
     client.stop();
