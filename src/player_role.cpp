@@ -297,6 +297,13 @@ bool PlayerRole::Impl::start(SendspinPersistenceProvider* persistence, InboundRi
                 this->config.min_buffer_ms, MAX_MIN_BUFFER_MS);
         return false;
     }
+    // roles/player/v1.md "Player Buffer Accounting": the server sends no chunk that would exceed
+    // buffer_capacity, so one of 0 admits no audio.
+    if (this->buffer_capacity_share() == 0) {
+        SS_LOGE(TAG, "audio_buffer_capacity %zu is too small to advertise any buffer",
+                this->config.audio_buffer_capacity);
+        return false;
+    }
 
     this->persistence = persistence;
     this->largest_ring_item_bytes = ring->max_item_message_bytes();
