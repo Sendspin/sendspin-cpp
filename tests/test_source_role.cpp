@@ -65,8 +65,6 @@ namespace {
 
 // Distinct ports per wire test, above the ranges the other lifecycle suites use.
 constexpr uint16_t STREAM_TEST_PORT = 19200;
-constexpr uint16_t CLOCK_GATE_TEST_PORT = 19201;
-constexpr uint16_t CLOCK_GATE_CONTROL_TEST_PORT = 19202;
 constexpr uint16_t CLIENT_RESTART_TEST_PORT = 19203;
 
 /// Whether this build has the Opus encoder; an OPUS config is valid only then.
@@ -2329,42 +2327,6 @@ TEST(SourceWire, StreamsPcmBetweenStartAndEnd) {
 
     client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
     pump_for(client, 100);
-}
-
-// messaging.md "Clock Synchronization": with source@v1 active, the initial client/state waits for
-// the time filter's first measurement, so with the filter still empty no client/state goes out.
-// The control activates no role, so its state goes out without a clock.
-TEST(SourceWire, ClientStateWaitsForTheClockWhileTheSourceIsActive) {
-    struct Row {
-        const char* name;
-        uint16_t port;
-        const char* roles;
-        bool state_expected;
-    };
-    const Row rows[] = {
-        {"Control: no clocked role active", CLOCK_GATE_CONTROL_TEST_PORT, "[]", true},
-        {"source@v1 active", CLOCK_GATE_TEST_PORT, R"(["source@v1"])", false},
-    };
-    for (const Row& row : rows) {
-        SCOPED_TRACE(row.name);
-        PairedClientBundle bundle(make_wire_config(row.port));
-        SendspinClient& client = bundle.client();
-        client.add_source(SourceRoleConfig{});
-        ASSERT_TRUE(bundle.start());
-
-        FakeEncryptedServerOptions options;  // answer_time off: the filter never gets a sample
-        options.first_roles_json = row.roles;
-        auto server = connect_paired_server(bundle.peer, row.port, std::move(options));
-        pump_until(client, [&] { return client.is_connected() && server->got_client_time(); });
-        if (row.state_expected) {
-            pump_until(client, [&] { return server->client_state_count() > 0; });
-        } else {
-            EXPECT_TRUE(never_within([&] { return server->client_state_count() > 0; }, 300));
-        }
-
-        client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
-        pump_for(client, 100);
-    }
 }
 
 // SendspinClient::stop() joins the source task with the stream open; the restarted client

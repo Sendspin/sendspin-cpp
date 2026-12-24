@@ -113,9 +113,10 @@ Every role state slot is a `GenerationSlot<T>`, except the metadata and color ro
    still enters the nursery: a disconnect addresses the connections it finds, not a newcomer
 2. Once admission is closed: the shutdown pass (ConnectionManager::shutdown()), after the
    source's client-stream/end
-3. The newest client/state snapshot, sent to every admitted connection; its availability
-   gates player audio in step 5 and source starts, and an unavailable one first ends the
-   source's input stream
+3. The newest client/state snapshot, sent to every admitted connection whose clock has a
+   measurement (step 8 sends it to the others with their first); its availability gates player
+   audio in step 5 and source starts, and an unavailable one first ends the source's input
+   stream
 4. client/init on outbound connections whose WebSocket upgrade completed
 5. The receive pass over a snapshot of the managed connections: each connection's message
    pending in its fallback buffer once the ring items it wrote before it are taken, then up to
@@ -446,7 +447,7 @@ Every role this client drives has at most one owner among the admitted connectio
 4. The activation handler admits a connection the activation makes operational before it returns (the nursery scan covers a hello that completes after the activation), arbitrating against the admitted connections it conflicts with, mainly by highest activity (playback over pairing over none); `should_admit_connection()` in `src/admission.h` has the full rules.
 5. A losing newcomer is released with a goodbye; a displaced incumbent is dropped, and the roles no remaining connection owns are torn down.
 
-Because the activation is applied before the connection's next message is parsed, the role traffic a server sends right behind its `server/activate` finds the connection admitted and owning its roles. The first `client/state` goes out from the admission itself; it opens the server's binary traffic for the roles, so it is never sent to a connection that is not admitted yet.
+Because the activation is applied before the connection's next message is parsed, the role traffic a server sends right behind its `server/activate` finds the connection admitted and owning its roles. The first `client/state` opens the server's binary traffic for the roles, so it is never sent to a connection that is not admitted yet. It waits for the clock's first measurement, and step 8 of [the tick](#the-protocol-tasks-tick) sends it.
 
 A later `server/activate` can remove roles. Each removed role runs the same `cleanup()` a lost connection runs, but the inbox ring is not reset, since the roles that stay active keep their queued events; the `cleanup_generation` stamp drops the removed role's stale ones instead. Nothing is restarted when an activation adds the role back: its role thread never stopped, so it returns through the `client/state` that activation publishes and, for a stream role, the next `stream/start`.
 

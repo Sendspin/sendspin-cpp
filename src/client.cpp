@@ -1564,22 +1564,12 @@ void SendspinClient::publish_client_state(SendspinConnection* conn) {
     }
     const ClientStateMessage& snapshot = client_state.value();
 
-    // messaging.md "Clock Synchronization" and "stream/start": a connection that owns an active
-    // player or source sends no client/state, neither its initial one nor the update an
-    // activation of either requires (which lets the server start that stream), until its time
-    // filter has a measurement; run_time_sync() sends it then.
-    bool clocked_role = false;
-#ifdef SENDSPIN_ENABLE_PLAYER
-    clocked_role =
-        this->player_ && this->connection_manager_->owns_role(conn, SendspinRole::PLAYER);
-#endif
-#ifdef SENDSPIN_ENABLE_SOURCE
-    clocked_role = clocked_role || (this->source_ && this->connection_manager_->owns_role(
-                                                         conn, SendspinRole::SOURCE));
-#endif
-    const bool waits_for_clock = clocked_role && !conn->is_time_synced();
-    entry->state_held = waits_for_clock;
-    if (waits_for_clock) {
+    // Every connection's initial client/state waits for its time filter's first measurement, which
+    // messaging.md "Clock Synchronization" requires of one with an active player or source;
+    // run_time_sync() sends it then. The filter lasts as long as the connection, across
+    // re-handshakes, so nothing after the initial one waits.
+    entry->state_held = !conn->is_time_synced();
+    if (entry->state_held) {
         return;
     }
 
