@@ -81,8 +81,14 @@ static FieldOutcome read_ranged_field(JsonVariantConst var, const char* name, in
         return FieldOutcome::ABSENT;
     }
     std::optional<int64_t> value = integer_from_wire(var);
-    if (!value && var.is<uint64_t>()) {
-        value = INT64_MAX;  // A uint64 above INT64_MAX is above every bounded range
+    if (!value && var.is<double>()) {
+        // A number int64_t cannot hold is outside every bounded range
+        const auto number = var.as<double>();
+        if (number >= 0x1p63) {
+            value = INT64_MAX;
+        } else if (number < -0x1p63) {
+            value = INT64_MIN;
+        }
     }
     if (!value) {
         SS_LOGW(TAG, "Ignoring field '%s': expected integer", name);
