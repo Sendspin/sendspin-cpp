@@ -155,11 +155,12 @@ static ParseOutcome read_stream_roles(JsonVariantConst var, const char* type, St
     return ParseOutcome::PARSED;
 }
 
-/// @brief Reads a friendly name into `out`: messaging.md "server/hello" and "group/update" cap one
-/// at MAX_FRIENDLY_NAME_BYTES. `var` must hold a string.
+/// @brief Reads a friendly name into `out`, its control characters replaced: messaging.md
+/// "server/hello", "server/command" and "group/update" make one plain text of at most
+/// MAX_FRIENDLY_NAME_BYTES. `var` must hold a string.
 /// @return false (logged) when the name is longer, which closes the connection.
 static bool read_friendly_name(JsonVariantConst var, const char* field, ServerName* out) {
-    if (!out->assign(var.as<std::string_view>())) {
+    if (!out->assign_plain_text(var.as<std::string_view>())) {
         SS_LOGW(TAG, "Invalid %s: longer than %zu bytes; closing connection", field,
                 MAX_FRIENDLY_NAME_BYTES);
         return false;
@@ -700,20 +701,6 @@ bool process_server_command_source(JsonObject root, ServerSourceCommandObject* s
     return true;
 }
 
-bool is_sendable_text(std::string_view text) {
-    // ArduinoJson escapes these and writes every other control character but NUL raw, which is not
-    // valid JSON.
-    static constexpr std::string_view SHORT_ESCAPED = "\b\f\n\r\t";
-    static constexpr unsigned char FIRST_PRINTABLE = 0x20;
-    for (const char c : text) {
-        if (static_cast<unsigned char>(c) < FIRST_PRINTABLE &&
-            SHORT_ESCAPED.find(c) == std::string_view::npos) {
-            return false;
-        }
-    }
-    return is_valid_utf8(text);
-}
-
 // A standalone section parser, like process_server_command_source().
 ClientCommandOutcome process_server_command_client(JsonObject root, FriendlyName* name) {
     if (!root["payload"]["client"].is<JsonObject>()) {
@@ -731,15 +718,8 @@ ClientCommandOutcome process_server_command_client(JsonObject root, FriendlyName
         return ClientCommandOutcome::NONE;
     }
     // messaging.md "Out-of-range values": a name over its 64 bytes closes the connection.
-    if (!name->assign(name_var.as<std::string_view>())) {
-        SS_LOGW(TAG, "Invalid set_name: name longer than %zu bytes; closing connection",
-                MAX_FRIENDLY_NAME_BYTES);
+    if (!read_friendly_name(name_var, "set_name name", name)) {
         return ClientCommandOutcome::REJECTED;
-    }
-    // client/state and client/hello report the name back
-    if (!is_sendable_text(name->view())) {
-        SS_LOGW(TAG, "Ignoring set_name: name is not UTF-8 or holds a control character");
-        return ClientCommandOutcome::NONE;
     }
     return ClientCommandOutcome::SET_NAME;
 }
@@ -1197,7 +1177,8 @@ bool client_hello_fits(ClientHelloMessage& msg, bool name_adjustable) {
     // A MAC address as text, without its NUL
     static constexpr std::string_view LONGEST_MAC = "00:00:00:00:00:00";
     static_assert(LONGEST_MAC.size() + 1 == MAC_ADDRESS_TEXT_SIZE);
-    // A quote escapes to two bytes, the most any sendable byte takes (is_sendable_text())
+    // A quote escapes to two bytes, the most any byte of a name a server sets takes: it holds no
+    // control character (read_friendly_name())
     static constexpr auto LONGEST_NAME = [] {
         std::array<char, MAX_FRIENDLY_NAME_BYTES> name{};
         name.fill('"');

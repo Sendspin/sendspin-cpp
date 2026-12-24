@@ -92,9 +92,10 @@ struct MetadataRole::Impl : RoleTeardown {
     /// inside ParsedJsonMessage::extract(), the only window the document is alive.
     /// @return What the parse made of it; a REJECTED or IGNORED object reaches no slot.
     ParseOutcome handle_server_state(JsonObject root);
-    /// @brief Writes `parsed` into `place`, its text into the block `place` names. Runs under the
-    /// Inbox mutex (ScheduledStateSlot::arrive()): a pure data copy of at most a text block, the
-    /// largest critical section the Inbox has.
+    /// @brief Writes `parsed` into `place`, its text into the block `place` names, the control
+    /// characters of its plain text replaced there: the document may share one string between
+    /// fields. Runs under the Inbox mutex (ScheduledStateSlot::arrive()): pure data work on at
+    /// most a text block, the largest critical section the Inbox has.
     void fill_place(MetadataStateBuffer& place, const MetadataStateView& parsed);
     /// @brief True if a state arrived, or the pending state the last drain left in the slot has
     /// come due: the deadline sets no inbox bit, so it is checked every tick, against

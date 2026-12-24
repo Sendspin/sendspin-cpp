@@ -13,9 +13,10 @@
 // limitations under the License.
 
 /// @file test_inline_text.cpp
-/// @brief Tests for utf8_truncate(), is_valid_utf8(), InlineText and the peer-text log escape: cuts
-/// on a character boundary, RFC 3629's byte ranges, refusal of text that does not fit, and no
-/// control byte left for a terminal to act on, by the library's escape or escape_for_terminal()
+/// @brief Tests for utf8_truncate(), is_valid_utf8(), InlineText, the plain-text control character
+/// replacement and the peer-text log escape: cuts on a character boundary, RFC 3629's byte ranges,
+/// refusal of text that does not fit, and no control byte left for a terminal to act on, by the
+/// library's escape or escape_for_terminal()
 
 #include "inline_text.h"
 #include "terminal_text.h"
@@ -25,6 +26,7 @@
 #include <array>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace sendspin {
 namespace {
@@ -157,6 +159,36 @@ TEST(InlineText, EscapeTextForLogReplacesControlCharacters) {
         const size_t size = escape_text_for_log(c.text, out);
         EXPECT_EQ(std::string_view(out.data(), size), c.escaped) << c.what;
         EXPECT_EQ(sendspin_examples::escape_for_terminal(c.text), c.escaped) << c.what;
+    }
+}
+
+// Each control character becomes one space per byte. Every other byte stays, one that is not
+// well-formed UTF-8 included: a continuation byte in the C1 range is a control only after C2.
+TEST(InlineText, ReplaceControlCharactersKeepsTheLength) {
+    struct Case {
+        const char* what;
+        std::string_view text;
+        std::string_view replaced;
+    };
+    const Case cases[] = {
+        {"Control: empty", "", ""},
+        {"Control: the printable neighbors of each range", " ~\xC2\xA0", " ~\xC2\xA0"},
+        // U+045B, U+201B and U+1F6DB end in 9B
+        {"Control: characters with bytes in the C1 range", "\xD1\x9B\xE2\x80\x9B\xF0\x9F\x9B\x9B",
+         "\xD1\x9B\xE2\x80\x9B\xF0\x9F\x9B\x9B"},
+        {"Control: lone C1-range bytes", "\x80" "a\x9F", "\x80" "a\x9F"},
+        {"Control: C2 with no C1 byte after it", "\xC2" "a\xC2", "\xC2" "a\xC2"},
+        {"NUL", std::string_view("a\0b", 3), "a b"},
+        {"C0 and DEL edges, in a run", "\x01\x1F\x7F" "a", "   a"},
+        {"C1 edges", "a\xC2\x80\xC2\x9F" "b", "a    b"},
+        {"C1 after a stray C2", "\xC2\xC2\x9B", "\xC2  "},
+        {"a control inside a character cut short", "\xE2\x82\n\xE2\xC2\x9B", "\xE2\x82 \xE2  "},
+    };
+    for (const Case& c : cases) {
+        // An exact heap block, so ASan sees a read past the end
+        std::vector<char> text(c.text.begin(), c.text.end());
+        replace_control_characters(text);
+        EXPECT_EQ(std::string_view(text.data(), text.size()), c.replaced) << c.what;
     }
 }
 

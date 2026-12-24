@@ -1781,7 +1781,8 @@ void SendspinClient::load_name() {
     if (this->persistence_provider_->read_blob(persistence_keys::CLIENT_NAME, blob) ==
         persistence_keys::CLIENT_NAME_SIZE) {
         if (const std::optional<std::string_view> stored = decode_persisted_name(blob)) {
-            (void)name.assign(stored.value());
+            // The blob is whatever the provider holds, so it can carry control characters
+            (void)name.assign_plain_text(stored.value());
             log_peer_text<FriendlyName::capacity()>(name.view(), [](int size, const char* data) {
                 SS_LOGI(TAG, "Loaded client name: %.*s", size, data);
             });

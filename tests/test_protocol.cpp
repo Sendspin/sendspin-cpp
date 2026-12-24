@@ -1157,6 +1157,23 @@ TEST(Protocol, ServerHelloRequiresName) {
     EXPECT_EQ(ok.name.view(), "srv");
 }
 
+// messaging.md "server/hello" and "group/update": the names are plain text (README.md
+// "Definitions"), read with every control character replaced.
+TEST(Protocol, ServerAndGroupNamesLoseTheirControlCharacters) {
+    JsonDocument doc;
+    JsonObject root;
+    ASSERT_TRUE(parse(R"({"payload":{"name":"a\u0000b\u009b","group_name":"c\n\u007fd",)"
+                      R"("group_id":"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN-_0"}})",
+                      doc, root));
+    ServerHelloMessage hello;
+    ASSERT_EQ(process_server_hello_message(root, &hello), ParseOutcome::PARSED);
+    EXPECT_EQ(hello.name.view(), "a b  ");
+    GroupUpdateMessage update;
+    ASSERT_TRUE(process_group_update_message(root, &update));
+    ASSERT_TRUE(update.group.group_name.has_value());
+    EXPECT_EQ(update.group.group_name->view(), "c  d");
+}
+
 // messaging.md "Out-of-range values": a field value outside the fixed range or length limit its
 // definition gives is a protocol error the client closes the connection on. Each limit has a
 // Control row at it and a row past it.
@@ -2817,51 +2834,10 @@ TEST(Protocol, ServerCommandSourceValidation) {
     }
 }
 
-// is_sendable_text(): the JSON writer sends the text as valid JSON and UTF-8. Of the control
-// characters, it escapes the five JSON has a short escape for and passes the others through raw.
-TEST(Protocol, SendableTextIsUtf8WithOnlyShortEscapedControlCharacters) {
-    struct Row {
-        const char* name;
-        std::string text;
-        bool sendable;
-    };
-    const Row rows[] = {
-        {"Control: plain text", "Kitchen", true},
-        {"multi-byte UTF-8", "K\xC3\xBC"
-                             "che",
-         true},
-        {"the five short escapes", "\b\f\n\r\t", true},
-        {"a quote and a backslash", "\"\\", true},
-        {"a control character without a short escape", "a\x01"
-                                                       "b",
-         false},
-        {"the last control character", "a\x1F", false},
-        {"NUL", std::string("a\0b", 3), false},
-        {"a lone lead byte at the end", "Kitchen\xC3", false},
-        {"an overlong form", "\xC0\x80", false},
-    };
-    for (const Row& row : rows) {
-        SCOPED_TRACE(row.name);
-        EXPECT_EQ(is_sendable_text(row.text), row.sendable);
-        if (!row.sendable) {
-            continue;
-        }
-        JsonDocument doc;
-        doc["name"] = row.text;
-        std::string out;
-        serializeJson(doc, out);
-        EXPECT_TRUE(is_valid_utf8(out));
-        // Minified, so any byte below 0x20 would be a raw control character.
-        EXPECT_TRUE(std::none_of(out.begin(), out.end(),
-                                 [](char c) { return static_cast<unsigned char>(c) < 0x20; }))
-            << out;
-    }
-}
-
 // messaging.md "server/command": the client object's set_name carries the new name, plain text of
 // at most 64 bytes in UTF-8. A longer one is a protocol error (messaging.md "Out-of-range
 // values"); a client object that is malformed or names a command this client does not know is
-// ignored, and so is a name the client could not send back (is_sendable_text()).
+// ignored.
 TEST(Protocol, ServerCommandClientValidation) {
     const std::string longest(MAX_FRIENDLY_NAME_BYTES, 'n');
     const auto set_name = [](const std::string& name_json) {
@@ -2878,12 +2854,10 @@ TEST(Protocol, ServerCommandClientValidation) {
         {"a name at the cap", set_name('"' + longest + '"'), ClientCommandOutcome::SET_NAME,
          longest},
         {"an empty name", set_name(R"("")"), ClientCommandOutcome::SET_NAME, ""},
-        {"a name with a tab", set_name(R"("Living\troom")"), ClientCommandOutcome::SET_NAME,
-         "Living\troom"},
+        {"control characters, replaced", set_name(R"("Living\u0001room\t\u009b")"),
+         ClientCommandOutcome::SET_NAME, "Living room   "},
         {"a name over the cap", set_name('"' + longest + "n\""), ClientCommandOutcome::REJECTED,
          ""},
-        {"a name with a control character JSON has no short escape for",
-         set_name(R"("Living\u0001room")"), ClientCommandOutcome::NONE, ""},
         {"a name that is not a string", set_name("5"), ClientCommandOutcome::NONE, ""},
         {"set_name without a name", R"({"client":{"command":"set_name"}})",
          ClientCommandOutcome::NONE, ""},
