@@ -618,6 +618,7 @@ TEST(ConnectionLifecycle, FullNurseryOfLivePeersRejectsNewcomer) {
     FakeEncryptedServer late(server_url(REJECT_TEST_PORT), std::string(NOISE_SUITE_CHACHAPOLY),
                              late_identity, bundle.peer.record.psk_id, bundle.peer.psk);
     pump_until(client, [&] { return late.closed(); });
+    EXPECT_TRUE(late.opened()) << "the newcomer never reached the nursery to be rejected";
     EXPECT_EQ(late.goodbye_reason(), std::nullopt)
         << "a newcomer rejected at accept was sent a goodbye ahead of its handshake";
     EXPECT_FALSE(client.is_connected())

@@ -619,6 +619,11 @@ public:
         return this->hello_unpaired_access_;
     }
 
+    /// True once the WebSocket upgrade completed. closed() is also true for one that never did.
+    bool opened() const {
+        return this->opened_.load();
+    }
+
     bool closed() const {
         return this->closed_.load();
     }
@@ -792,6 +797,10 @@ private:
         if (msg->type == ix::WebSocketMessageType::Close ||
             msg->type == ix::WebSocketMessageType::Error) {
             this->closed_.store(true);
+            return;
+        }
+        if (msg->type == ix::WebSocketMessageType::Open) {
+            this->opened_.store(true);
             return;
         }
         if (msg->type != ix::WebSocketMessageType::Message) {
@@ -1077,6 +1086,7 @@ private:
     mutable std::mutex pair_methods_mutex_;
     std::vector<std::string> hello_pair_methods_;
     std::optional<bool> hello_unpaired_access_;
+    std::atomic<bool> opened_{false};
     std::atomic<bool> closed_{false};
 
     mutable std::mutex messages_mutex_;

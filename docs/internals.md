@@ -474,8 +474,9 @@ Each getter reads the slot once, so a caller that checks `is_time_synced()` and 
    delivering thread, and its transport closes it without a goodbye
 3. ProtocolTask::stop(): the final tick acts on the commands queued and the requests posted so
    far (an accept already queued is refused) and runs the shutdown pass (end an open source
-   stream, snapshot the pairing-UI flags, detach every connection, goodbye and close each with
-   reason shutdown, park an outbound attempt still connecting), then the join
+   stream, snapshot the pairing-UI flags, detach every connection, send those past their Noise
+   handshake a shutdown goodbye, close each, park an outbound attempt still connecting), then the
+   join
 4. ConnectionManager::finish_stop(): close every released outbound connection still parked for
    reaping, stop the ws_server (joining its transport threads), release the connections the
    shutdown pass kept and the parked ones whose transport has closed (an attempt still

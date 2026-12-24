@@ -1263,8 +1263,8 @@ uint32_t ConnectionManager::scan_nursery(int64_t now_us) {
             SS_LOGW(TAG, "Nursery connection stalled at %s (>%d s), dropping",
                     to_cstr(setup_stage(*it->conn)),
                     static_cast<int>(NURSERY_ESTABLISH_TIMEOUT_US / US_PER_SECOND));
-            // No goodbye: no reason describes a peer that was only slow, and another_server would
-            // tell its server not to reconnect (messaging.md "client/goodbye").
+            // No goodbye: another_server would tell a server that was only slow not to reconnect,
+            // while one closed without a goodbye should (messaging.md "client/goodbye").
             it = this->release_nursery_entry(it, std::nullopt);
             continue;
         }

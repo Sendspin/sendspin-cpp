@@ -331,7 +331,7 @@ TEST(ClientLifecycle, ProviderSetBetweenStopAndStartIsHonored) {
 // same goodbye and close as the established one, so no peer is left to discover the shutdown by
 // timeout. One that has not completed the Noise handshake gets the close alone: messaging.md
 // "Communication" allows a goodbye only once the handshake has completed.
-TEST(ClientLifecycle, StopGoodbyesNurseryPeersToo) {
+TEST(ClientLifecycle, StopGoodbyesOnlyPeersPastTheirHandshake) {
     PairedClientBundle bundle(make_config(NURSERY_GOODBYE_TEST_PORT));
     SendspinClient& client = bundle.client();
     ASSERT_TRUE(bundle.start());
@@ -375,8 +375,8 @@ TEST(ClientLifecycle, StopGoodbyesNurseryPeersToo) {
 }
 
 // A peer that completes the handshake but never activates is closed at the establish deadline
-// without a goodbye: no reason in messaging.md "client/goodbye" describes one that was only slow.
-// The test thread plays the protocol task, so scan_nursery() is handed the deadline as its clock.
+// without a goodbye. The test thread plays the protocol task, so scan_nursery() is handed the
+// deadline as its clock.
 TEST(ClientLifecycle, TheEstablishDeadlineClosesWithoutAGoodbye) {
     struct Row {
         const char* name;

@@ -722,8 +722,8 @@ PairingUiSnapshot SendspinClient::close_transports() {
     this->connection_manager_->close_admission();
 
     // 3. The protocol task: its final tick acts on the commands queued and the requests posted
-    //    so far (refusing every accept), runs the shutdown pass (detach every connection, goodbye
-    //    and close each with reason shutdown), then the join.
+    //    so far (refusing every accept), runs the shutdown pass (detach every connection, send
+    //    those past their Noise handshake a shutdown goodbye, close each), then the join.
     this->protocol_task_->stop();
 
     // 4. Close every released outbound connection still parked for reaping, and stop the
