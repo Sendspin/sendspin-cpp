@@ -53,9 +53,7 @@ static constexpr size_t MAX_LANGUAGE_TAG_BYTES = 35;
 
 /// @brief Reads an optional unsigned-integer field with strict type and optional range validation.
 /// Absent or null returns nullopt silently (a legal state for an optional field). A present value
-/// that is the wrong JSON type, outside the target type's range, or outside [min, max] is logged
-/// and dropped. Strict about representation: a float or numeric string is rejected, matching a
-/// spec-compliant server that sends genuine JSON integers.
+/// that is not an integer (integer_from_wire()) in [min, max] is logged and dropped.
 template <typename T>
 static std::optional<T> read_uint_field(JsonVariantConst var, const char* name,
                                         T min = std::numeric_limits<T>::min(),
@@ -63,48 +61,49 @@ static std::optional<T> read_uint_field(JsonVariantConst var, const char* name,
     if (var.isNull()) {
         return std::nullopt;
     }
-    if (!var.is<T>()) {
+    const std::optional<int64_t> value = integer_from_wire(var);
+    if (!value || *value < min || *value > max) {
         SS_LOGW(TAG, "Ignoring field '%s': expected integer in [%llu, %llu]", name,
                 static_cast<unsigned long long>(min), static_cast<unsigned long long>(max));
         return std::nullopt;
     }
-    T value = var.as<T>();
-    if (value < min || value > max) {
-        SS_LOGW(TAG, "Ignoring field '%s': %llu outside [%llu, %llu]", name,
-                static_cast<unsigned long long>(value), static_cast<unsigned long long>(min),
-                static_cast<unsigned long long>(max));
-        return std::nullopt;
-    }
-    return value;
+    return static_cast<T>(*value);
 }
 
 /// @brief Reads an optional integer field whose definition gives it a fixed range, [min, max], into
 /// `out`; INT64_MAX as `max` is no upper bound. A present integer outside that range is REJECTED
-/// (messaging.md "Out-of-range values"); a value of the wrong JSON type (ArduinoJson holds an
-/// integer past uint64 as a float), or within the range but beyond what T holds, is logged and
-/// left ABSENT, like read_uint_field().
+/// (messaging.md "Out-of-range values"); a value that is not an integer, or within the range but
+/// beyond what T holds, is logged and left ABSENT, like read_uint_field().
 template <typename T>
 static FieldOutcome read_ranged_field(JsonVariantConst var, const char* name, int64_t min,
                                       int64_t max, std::optional<T>* out) {
     if (var.isNull()) {
         return FieldOutcome::ABSENT;
     }
-    if (!var.is<int64_t>() && !var.is<uint64_t>()) {
+    std::optional<int64_t> value = integer_from_wire(var);
+    if (!value && var.is<double>()) {
+        // A number int64_t cannot hold is outside every bounded range
+        const auto number = var.as<double>();
+        if (number >= 0x1p63) {
+            value = INT64_MAX;
+        } else if (number < -0x1p63) {
+            value = INT64_MIN;
+        }
+    }
+    if (!value) {
         SS_LOGW(TAG, "Ignoring field '%s': expected integer", name);
         return FieldOutcome::ABSENT;
     }
-    // A uint64 above INT64_MAX is above every bounded range
-    const int64_t value = var.is<int64_t>() ? var.as<int64_t>() : INT64_MAX;
-    if (value < min || value > max) {
+    if (*value < min || *value > max) {
         SS_LOGW(TAG, "Invalid field '%s': outside [%lld, %lld]; closing connection", name,
                 static_cast<long long>(min), static_cast<long long>(max));
         return FieldOutcome::REJECTED;
     }
-    if (!var.is<T>()) {
+    if (!std::in_range<T>(*value)) {
         SS_LOGW(TAG, "Ignoring field '%s': too large", name);
         return FieldOutcome::ABSENT;
     }
-    *out = var.as<T>();
+    *out = static_cast<T>(*value);
     return FieldOutcome::KEPT;
 }
 
@@ -392,6 +391,26 @@ static bool parse_color_field(JsonVariantConst var, const char* name,
 // Protocol functions
 // ============================================================================
 
+std::optional<int64_t> integer_from_wire(JsonVariantConst var) {
+    if (var.is<int64_t>()) {
+        return var.as<int64_t>();
+    }
+    if (!var.is<double>()) {
+        return std::nullopt;
+    }
+    // Not as<int64_t>(), which truncates a fraction and range checks a float on the ESP32's FPU
+    const auto number = var.as<double>();
+    const bool in_range = number >= -0x1p63 && number < 0x1p63;  // false for NaN
+    if (!in_range) {
+        return std::nullopt;
+    }
+    const auto integer = static_cast<int64_t>(number);
+    if (static_cast<double>(integer) != number) {
+        return std::nullopt;
+    }
+    return integer;
+}
+
 // Message type determination
 
 bool has_message_envelope(JsonObject root) {
@@ -570,18 +589,17 @@ ParseOutcome process_server_activate_message(
 bool process_server_time_message(JsonObject root, ServerTimeMessage* time_msg) {
     // messaging.md "server/time": all three timestamps are required integers (microsecond clock
     // values, so wider than 32 bits).
-    const JsonVariantConst client_transmitted_var = root["payload"]["client_transmitted"];
-    const JsonVariantConst server_received_var = root["payload"]["server_received"];
-    const JsonVariantConst server_transmitted_var = root["payload"]["server_transmitted"];
-    if (!client_transmitted_var.is<int64_t>() || !server_received_var.is<int64_t>() ||
-        !server_transmitted_var.is<int64_t>()) {
+    const auto client_transmitted = integer_from_wire(root["payload"]["client_transmitted"]);
+    const auto server_received = integer_from_wire(root["payload"]["server_received"]);
+    const auto server_transmitted = integer_from_wire(root["payload"]["server_transmitted"]);
+    if (!client_transmitted || !server_received || !server_transmitted) {
         SS_LOGE(TAG, "Invalid server/time message: missing or non-integer timestamp");
         return false;
     }
 
-    time_msg->client_transmitted = client_transmitted_var.as<int64_t>();
-    time_msg->server_received = server_received_var.as<int64_t>();
-    time_msg->server_transmitted = server_transmitted_var.as<int64_t>();
+    time_msg->client_transmitted = *client_transmitted;
+    time_msg->server_received = *server_received;
+    time_msg->server_transmitted = *server_transmitted;
     return true;
 }
 
@@ -772,8 +790,8 @@ ParseOutcome process_server_state_metadata(JsonObject root, EnumSet<MetadataFiel
     const JsonObject metadata_object = root["payload"]["metadata"];
 
     // roles/metadata/v1.md "server/state metadata object": timestamp is a required integer.
-    const JsonVariantConst timestamp = metadata_object["timestamp"];
-    if (!timestamp.is<int64_t>()) {
+    const auto timestamp = integer_from_wire(metadata_object["timestamp"]);
+    if (!timestamp) {
         SS_LOGE(TAG, "Invalid metadata state object: missing or non-integer timestamp");
         return ParseOutcome::IGNORED;
     }
@@ -782,7 +800,7 @@ ParseOutcome process_server_state_metadata(JsonObject root, EnumSet<MetadataFiel
     // on what came before.
     *metadata = MetadataStateView{};
     MetadataStatePayload& payload = metadata->payload;
-    payload.timestamp = timestamp.as<int64_t>();
+    payload.timestamp = *timestamp;
 
     // A field the role does not keep is still measured against its cap: the cap holds for every
     // field of an active role's object, kept or not.
@@ -850,15 +868,15 @@ ParseOutcome process_server_state_color(JsonObject root, ServerColorStateObject*
     const JsonObject color_object = root["payload"]["color"];
 
     // roles/color/v1.md "server/state color object": timestamp is a required integer.
-    const JsonVariantConst timestamp = color_object["timestamp"];
-    if (!timestamp.is<int64_t>()) {
+    const auto timestamp = integer_from_wire(color_object["timestamp"]);
+    if (!timestamp) {
         SS_LOGE(TAG, "Invalid color state object: missing or non-integer timestamp");
         return ParseOutcome::IGNORED;
     }
     // messaging.md "server/state": an included color object carries the full palette, so it is
     // parsed into a fresh state.
     *color = ServerColorStateObject{};
-    color->timestamp = timestamp.as<int64_t>();
+    color->timestamp = *timestamp;
 
     const bool within_limits =
         parse_color_field(color_object["background_dark"], "background_dark",
@@ -1078,12 +1096,11 @@ ParseOutcome process_stream_end_message(JsonObject root, StreamEndMessage* end_m
 
 ParseOutcome process_stream_clear_message(JsonObject root, StreamClearMessage* clear_msg) {
     const JsonVariantConst from = root["payload"]["from_timestamp"];
-    if (!from.isNull() && !from.is<int64_t>()) {
+    clear_msg->from_timestamp = integer_from_wire(from);
+    if (!from.isNull() && !clear_msg->from_timestamp) {
         SS_LOGE(TAG, "Invalid stream/clear message: from_timestamp is not an integer");
         return ParseOutcome::IGNORED;
     }
-    clear_msg->from_timestamp =
-        from.isNull() ? std::nullopt : std::optional<int64_t>(from.as<int64_t>());
     return read_stream_roles(root["payload"]["roles"], "stream/clear", &clear_msg->roles);
 }
 

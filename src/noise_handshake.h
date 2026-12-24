@@ -246,11 +246,11 @@ private:
     void take_server_error(JsonObjectConst root, const char* log_context);
 
     /// @brief Validate the fields read from a server/init frame.
-    /// @param version   payload.version (0 when absent).
+    /// @param version   payload.version (0 when absent or not an integer).
     /// @param server_id payload.server_id (empty when absent or longer than a peer_id).
     /// @param text      Exact received bytes, retained for the handshake prologue; refused when
     ///                  longer than MAX_SERVER_INIT_BYTES.
-    bool handle_server_init(int version, const IdText& server_id, std::string_view text);
+    bool handle_server_init(int64_t version, const IdText& server_id, std::string_view text);
 
     /// @brief Authenticate and respond to the noise/handshake msg1.
     /// @param msg1_bytes The msg1 Noise bytes, read from the frame (read_noise_handshake_data());
