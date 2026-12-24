@@ -807,8 +807,8 @@ struct MyClientListener : SendspinClientListener {
         esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
     }
 
-    // Called when a server begins a pairing exchange, once per attempt and whatever
-    // the method (Pairing PSK, dynamic pairing code, or static pairing code).
+    // Called when a server begins a pairing exchange, whatever the method (Pairing PSK,
+    // dynamic pairing code, or static pairing code).
     // server_id is the base64url public key of the server initiating pairing. The pairing
     // callbacks' text views are valid for the duration of the callback.
     void on_pairing_attempt(std::string_view server_id) override {

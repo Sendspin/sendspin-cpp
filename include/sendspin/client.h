@@ -687,8 +687,8 @@ public:
     /// task takes them is the one applied: a confirm then a cancel between two ticks does
     /// nothing, and a cancel then a confirm starts a waiting attempt. Opens a fresh pairing
     /// window (pairing.md "Pairing Window"), replacing any open one: a gesture-gated attempt
-    /// already waiting proceeds immediately; otherwise the window stands open for 5 minutes and
-    /// admits pairing-code attempts on one connection without a further gesture. See
+    /// already waiting proceeds; otherwise the window stands open for 5 minutes and admits
+    /// pairing-code attempts on one connection without a further gesture. See
     /// docs/integration-guide.md "Pairing-code pairing" for what closes or exhausts it.
     void confirm_pairing_window();
 
