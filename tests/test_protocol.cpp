@@ -2238,13 +2238,15 @@ TEST(Protocol, ServerActivateParsesTheActivitiesList) {
 // library implements plus whether it names any role at all. A version this library does not
 // implement sets no bit but still makes the set non-empty, which admission reads, and so does an
 // entry that is not a string. A null active_roles keeps the prior set, and one that is not an array
-// rejects the activate. An entry naming one of the client's application roles, which the parser is
-// given, is noted apart (ActiveRoles::names_application_role()), wherever it stands in the list and
-// whatever follows it.
+// rejects the activate. An entry that is neither a role the client lists (here the player and the
+// metadata role) nor one of its application roles, which the parser is given, makes the set name an
+// unlisted role, wherever it stands in the list.
 TEST(Protocol, ServerActivateReadsActiveRoles) {
     const std::vector<SendspinApplicationRole> application_roles = {
         {"_acme_display@v1", std::nullopt}, {"_acme_lights@v1", std::nullopt}};
     const auto player = static_cast<uint16_t>(role_mask_bit(SendspinRole::PLAYER));
+    const auto listed =
+        static_cast<uint16_t>(player | role_mask_bit(SendspinRole::METADATA));
     struct Row {
         const char* name;
         const char* roles_json;
@@ -2252,33 +2254,33 @@ TEST(Protocol, ServerActivateReadsActiveRoles) {
         bool has_roles;
         uint16_t mask;
         bool empty;
-        bool names_application_role;
+        bool names_unlisted_role;
         bool given_application_roles{true};
     };
     const Row rows[] = {
-        {"Control: implemented roles", R"(["player@v1","metadata@v1"])", true, true,
-         static_cast<uint16_t>(role_mask_bit(SendspinRole::PLAYER) |
-                               role_mask_bit(SendspinRole::METADATA)),
-         false, false},
-        {"a version this library does not implement", R"(["player@v2"])", true, true, 0, false,
+        {"Control: implemented roles", R"(["player@v1","metadata@v1"])", true, true, listed, false,
          false},
+        {"an implemented role the client does not list", R"(["player@v1","color@v1"])", true, true,
+         static_cast<uint16_t>(player | role_mask_bit(SendspinRole::COLOR)), false, true},
+        {"a version this library does not implement", R"(["player@v2"])", true, true, 0, false,
+         true},
         {"an explicit empty set", "[]", true, true, 0, true, false},
-        {"an entry that is not a string", "[7]", true, true, 0, false, false},
+        {"an entry that is not a string", "[7]", true, true, 0, false, true},
         {"null keeps the prior set", "null", true, false, 0, false, false},
         {"a string", R"("player@v1")", false, false, 0, false, false},
         {"an object", R"({"player@v1":true})", false, false, 0, false, false},
-        {"one of the client's application roles", R"(["_acme_lights@v1"])", true, true, 0, false,
-         true},
+        {"Control: one of the client's application roles", R"(["_acme_lights@v1"])", true, true, 0,
+         false, false},
         {"another client's application role", R"(["_other_display@v1"])", true, true, 0, false,
-         false},
-        {"an application role, then an implemented one", R"(["_acme_display@v1","player@v1"])",
-         true, true, player, false, true},
-        {"an implemented role, then an application role", R"(["player@v1","_acme_lights@v1"])",
-         true, true, player, false, true},
+         true},
+        {"Control: an application role beside an implemented one",
+         R"(["_acme_display@v1","player@v1"])", true, true, player, false, false},
+        {"another client's application role, then one of the client's",
+         R"(["_other@v1","_acme_display@v1"])", true, true, 0, false, true},
         {"an application role, then another client's", R"(["_acme_display@v1","_other@v1"])",
          true, true, 0, false, true},
         {"no application role given to the parser", R"(["_acme_display@v1"])", true, true, 0,
-         false, false, false},
+         false, true, false},
     };
     for (const Row& row : rows) {
         SCOPED_TRACE(row.name);
@@ -2301,7 +2303,7 @@ TEST(Protocol, ServerActivateReadsActiveRoles) {
         if (row.has_roles && msg.active_roles.has_value()) {
             EXPECT_EQ(msg.active_roles->mask(), row.mask);
             EXPECT_EQ(msg.active_roles->empty(), row.empty);
-            EXPECT_EQ(msg.active_roles->names_application_role(), row.names_application_role);
+            EXPECT_EQ(msg.active_roles->names_unlisted_role(listed), row.names_unlisted_role);
         }
     }
 }

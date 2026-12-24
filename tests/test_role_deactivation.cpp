@@ -76,7 +76,6 @@ constexpr uint16_t READD_TEST_PORT = 19036;
 constexpr uint16_t STALE_START_TEST_PORT = 19037;
 constexpr uint16_t STALE_START_CONTROL_TEST_PORT = 19038;
 constexpr uint16_t INACTIVE_TRAFFIC_TEST_PORT = 19039;
-constexpr uint16_t VERSION_REPLACED_TEST_PORT = 19040;
 constexpr uint16_t INACTIVE_ROLE_SEND_TEST_PORT = 19085;
 constexpr uint16_t WITHOUT_PLAYBACK_TEST_PORT = 19047;
 constexpr uint16_t PLAYBACK_DROPPED_TEST_PORT = 19048;
@@ -855,7 +854,7 @@ TEST(RoleDeactivation, TrafficForARemovedRoleIsIgnoredWithoutClosing) {
 
 // A role that the server has not activated drives no traffic of its own: messaging.md
 // "server/activate" has servers tolerate inactive-role objects only because a client that has
-// received the removal stops sending them. The client is admitted here with the player role
+// received the removal stops sending them. The client is admitted here with the metadata role
 // alone, so its controller commands must stay off the wire until an activate adds the role.
 //
 // An inactive controller can hold no server/state, so the offered command is seeded: without it
@@ -864,11 +863,12 @@ TEST(RoleDeactivation, TrafficForARemovedRoleIsIgnoredWithoutClosing) {
 TEST(RoleDeactivation, ControllerCommandsWaitForTheRoleToBeActive) {
     PairedClientBundle bundle(make_config(INACTIVE_ROLE_SEND_TEST_PORT));
     SendspinClient& client = bundle.client();
+    client.add_metadata();
     auto& controller = client.add_controller();
     ASSERT_TRUE(bundle.start());
 
     FakeEncryptedServerOptions options;
-    options.first_roles_json = R"(["player@v1"])";
+    options.first_roles_json = R"(["metadata@v1"])";
     auto server =
         connect_paired_server(bundle.peer, INACTIVE_ROLE_SEND_TEST_PORT, std::move(options));
     pump_until(client, [&] { return client.is_connected(); });
@@ -886,54 +886,12 @@ TEST(RoleDeactivation, ControllerCommandsWaitForTheRoleToBeActive) {
     // on activation rather than dropping controller commands outright.
     ASSERT_TRUE(server->send_app_json(
         R"({"type":"server/activate","payload":{"activities":["playback"],)"
-        R"("active_roles":["player@v1","controller@v1"]}})"));
+        R"("active_roles":["metadata@v1","controller@v1"]}})"));
     pump_until(client, [&] {
         controller.send_command({.command = SendspinControllerCommand::PLAY});
         return !server->controller_commands().empty();
     });
     EXPECT_EQ(server->controller_commands().front(), "play");
-
-    client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
-    pump_for(client, 100);
-}
-
-// ============================================================================
-// Removal by version replacement
-// ============================================================================
-
-// messaging.md "server/activate": "Role removal includes ... replacement of an active role
-// version". A server that activates a version this client does not implement leaves it with no
-// usable player, so the role is torn down exactly as an explicit drop would tear it down, while
-// the roles the activation leaves alone keep running.
-TEST(RoleDeactivation, ReplacingARoleVersionRemovesTheVersionInUse) {
-    CountingPlayerListener player_listener;
-    RecordingMetadataListener metadata_listener;
-
-    PairedClientBundle bundle(make_config(VERSION_REPLACED_TEST_PORT));
-    SendspinClient& client = bundle.client();
-    client.add_player(make_pcm_player_config()).set_listener(&player_listener);
-    client.add_metadata().set_listener(&metadata_listener);
-    ASSERT_TRUE(bundle.start());
-
-    FakeEncryptedServerOptions options;
-    options.answer_time = true;
-    options.first_roles_json = R"(["player@v1","metadata@v1"])";
-    auto server =
-        connect_paired_server(bundle.peer, VERSION_REPLACED_TEST_PORT, std::move(options));
-    pump_until_synced(client);
-
-    ASSERT_TRUE(server->send_app_json(stream_start_pcm_json()));
-    ASSERT_TRUE(server->send_app_json(metadata_state_json(1, "Before Replacement")));
-    pump_until(client, [&] {
-        return player_listener.stream_starts == 1 && metadata_listener.updates == 1;
-    });
-    stream_audio_until(client, *server, player_listener, 1);
-
-    ASSERT_TRUE(server->send_app_json(activate_json(R"(["player@v2","metadata@v1"])")));
-    pump_until(client, [&] { return player_listener.stream_ends == 1; });
-    EXPECT_FALSE(client.player()->impl_->sync_task->is_running());
-    EXPECT_EQ(metadata_listener.clears, 0) << "a role the activation kept was torn down";
-    EXPECT_EQ(metadata_listener.last_title, "Before Replacement");
 
     client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
     pump_for(client, 100);

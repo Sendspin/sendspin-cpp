@@ -168,7 +168,7 @@ constexpr uint16_t CLIENT_NAME_APP_ROLE_TEST_PORT = 19159;
 constexpr uint16_t CLIENT_NAME_PAIRING_TEST_PORT = 19171;
 constexpr uint16_t CLIENT_NAME_PROVIDER_TEST_PORT = 19121;
 constexpr uint16_t CLIENT_NAME_NO_PROVIDER_TEST_PORT = 19122;
-constexpr uint16_t CLIENT_NAME_UNSUPPORTED_ROLE_TEST_PORT = 19123;
+constexpr uint16_t UNLISTED_ROLE_TEST_PORT = 19123;
 constexpr uint16_t CLIENT_NAME_APP_ROLE_FIXED_TEST_PORT = 19124;
 constexpr uint16_t CLIENT_NAME_REPAIRING_TEST_PORT = 19125;
 constexpr uint16_t CLIENT_NAME_CLOCK_ANSWERED_TEST_PORT = 19126;
@@ -555,6 +555,99 @@ TEST(EncryptedLifecycle, UnpairedPlaybackWithUnusablePairingMethodIsUnauthorized
     }
 
     client.stop();
+}
+
+// README.md "Priority and activation": a server must not activate a role or version the client did
+// not list. An activation that names one closes the connection with unauthorized, whether it is the
+// connection's first or a later one, and is not applied. That holds where a listed role would have
+// been told pairing_required, since unpaired access would not admit it, and ahead of the pair/abort
+// a refused pairing method alone gets. client/hello lists the application role and the controller
+// here, not the artwork role, which has no channel.
+TEST(EncryptedLifecycle, ActivatingAnUnlistedRoleClosesTheConnection) {
+    struct Row {
+        const char* name;
+        bool paired;
+        bool unpaired_access;
+        const char* activities_json;
+        const char* roles_json;
+        std::optional<std::string> goodbye;
+    };
+    const char* const playback = R"(["playback"])";
+    const Row rows[] = {
+        {"Control: listed roles", true, false, playback,
+         R"(["controller@v1","_acme_display@v1"])", std::nullopt},
+        {"another version of a listed role", true, false, playback,
+         R"(["controller@v2","_acme_display@v1"])", "unauthorized"},
+        {"a role not added", true, false, playback, R"(["controller@v1","color@v1"])",
+         "unauthorized"},
+        {"a role added but not listed", true, false, playback, R"(["artwork@v1"])",
+         "unauthorized"},
+        {"another client's application role", true, false, playback, R"(["_other_display@v1"])",
+         "unauthorized"},
+        {"Control: a listed role without unpaired access", false, false, playback,
+         R"(["controller@v1"])", "pairing_required"},
+        {"an unlisted role without unpaired access", false, false, playback, R"(["color@v1"])",
+         "unauthorized"},
+        {"an unlisted role beside a refused pairing method", false, true, R"(["pairing"])",
+         R"(["color@v1"])", "unauthorized"},
+    };
+    const PairedPeer peer = make_paired_peer();
+    PairingCapturePersistenceProvider persistence;
+    persistence.set_seeded_long_term_record(peer.record);
+    TestNetworkProvider network;
+    SendspinClientConfig config;
+    config.name = "Unlisted Role Test Client";
+    // Offers set_name, so an activation of any role, were it applied, sends a client/state
+    config.name_adjustable = true;
+    config.server_port = UNLISTED_ROLE_TEST_PORT;
+    config.application_roles = {{"_acme_display@v1", std::nullopt}};
+    SendspinClient client(config);
+    client.add_controller();
+    client.add_artwork(ArtworkRoleConfig{});
+    client.set_network_provider(&network);
+    client.set_persistence_provider(&persistence);
+    ASSERT_TRUE(client.start());
+
+    for (const Row& row : rows) {
+        for (const bool first : {true, false}) {
+            SCOPED_TRACE(std::string(row.name) + (first ? ", first" : ", later"));
+            client.set_unpaired_access_enabled(row.unpaired_access);
+            const std::string activation =
+                std::string(R"({"type":"server/activate","payload":{"activities":)") +
+                row.activities_json + R"(,"active_roles":)" + row.roles_json +
+                R"(,"pairing":{"method":"pairing_psk"}}})";
+            FakeEncryptedServerOptions options;
+            options.first_activities_json = "[]";
+            options.first_roles_json = "[]";
+            options.suppress_activate = first;
+            options.answer_time = true;
+            FakeEncryptedServer server(
+                server_url(UNLISTED_ROLE_TEST_PORT), std::string(NOISE_SUITE_CHACHAPOLY),
+                row.paired ? peer.server_identity : Identity::generate().value(),
+                row.paired ? peer.record.psk_id : std::string(SENTINEL_PSK_ID),
+                row.paired ? peer.psk : SENTINEL_PSK, options);
+            if (first) {
+                pump_until(client, [&] { return server.client_hello_count() > 0; });
+            } else {
+                // Past the first burst, so no reply races the close and loses the goodbye.
+                pump_until_synced(client);
+                pump_until(client, [&] { return server.client_state_count() > 0; });
+            }
+            const auto states_before = server.client_state_count();
+            ASSERT_TRUE(server.send_app_json(activation));
+            pump_until(client, [&] {
+                return server.closed() || server.client_state_count() > states_before ||
+                       !server.pair_abort_reasons().empty();
+            });
+            EXPECT_EQ(server.closed(), row.goodbye.has_value());
+            EXPECT_EQ(server.goodbye_reason(), row.goodbye);
+            EXPECT_EQ(server.client_state_count() > states_before, !row.goodbye.has_value())
+                << "a rejected activation was applied";
+            EXPECT_TRUE(server.pair_abort_reasons().empty());
+            client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
+            pump_until(client, [&] { return !client.is_connected(); });
+        }
+    }
 }
 
 // The hello must advertise a pairing method the server can actually start. pairing_psk is the
@@ -1059,7 +1152,7 @@ TEST(EncryptedLifecycle, LeaveIsSentOnlyOnAnActivatedConnection) {
     // Control: once the activate lands and the connection is admitted, the same call goes out.
     ASSERT_TRUE(server->send_app_json(
         R"({"type":"server/activate","payload":{"activities":["playback"],)"
-        R"("active_roles":["player@v1"]}})"));
+        R"("active_roles":[]}})"));
     pump_until(client, [&] { return client.is_connected(); });
     client.leave();
     pump_until(client, [&] { return server->client_leave_count() == 1; });
@@ -1866,6 +1959,7 @@ TEST(EncryptedLifecycle, CombinedActivateAfterARehandshakeGoesOperationalAndEnte
     config.server_port = COMBINED_REKEY_TEST_PORT;
 
     SendspinClient client(config);
+    client.add_controller();
     client.set_unpaired_access_enabled(true);
     client.set_network_provider(&network);
     client.set_persistence_provider(&persistence);
@@ -1930,9 +2024,9 @@ TEST(EncryptedLifecycle, PairingActivateAfterARehandshakeThatAddsARoleSendsItsCl
 
     FakeEncryptedServerOptions options;
     // No player: an active player's state also waits for clock sync.
-    options.first_roles_json = R"(["controller@v1"])";
+    options.first_roles_json = R"(["visualizer@v1"])";
     options.second_activities_json = R"(["pairing"])";
-    options.second_roles_json = R"(["controller@v1","artwork@v1"])";
+    options.second_roles_json = R"(["visualizer@v1","artwork@v1"])";
     options.second_pairing_method = "pairing_psk";
     options.withhold_pair_finalize_ack = true;
     FakeEncryptedServer server(server_url(PAIRING_REKEY_ROLE_TEST_PORT),
@@ -2014,7 +2108,7 @@ TEST(EncryptedLifecycle, RehandshakeWithoutAnActivateIsDroppedByTheReproveWatchd
     pump_until(client, [&] { return server->client_hello_count() > 0; });
     ASSERT_TRUE(server->send_app_json(
         R"({"type":"server/activate","payload":{"activities":["playback"],)"
-        R"("active_roles":["player@v1"]}})"));
+        R"("active_roles":[]}})"));
     pump_until(client, [&] { return client.is_connected(); });
 
     ASSERT_TRUE(server->trigger_rehandshake(bundle.peer.record.psk_id, bundle.peer.psk));
@@ -5006,7 +5100,7 @@ TEST(EncryptedLifecycle, AClientThatHoldsARecordOffersSetNameOnlyOnPairedSession
 }
 
 // messaging.md "server/command" "Name": a server can rename the client only on a connection where
-// it has activated a role, one the client has. Every connection is sent the client object, with
+// it has activated a role. Every connection is sent the client object, with
 // set_name listed only there, and a set_name from another connection is ignored.
 TEST(EncryptedLifecycle, OnlyAConnectionWithAnActiveRoleIsOfferedSetName) {
     struct Row {
@@ -5019,8 +5113,6 @@ TEST(EncryptedLifecycle, OnlyAConnectionWithAnActiveRoleIsOfferedSetName) {
         {"Control: a controller is active", R"(["controller@v1"])", true,
          CLIENT_NAME_ACTIVE_ROLE_TEST_PORT},
         {"no role is active", "[]", false, CLIENT_NAME_NO_ACTIVE_ROLE_TEST_PORT},
-        {"only a role the client does not have is active", R"(["player@v1"])", false,
-         CLIENT_NAME_UNSUPPORTED_ROLE_TEST_PORT},
     };
     for (const Row& row : rows) {
         SCOPED_TRACE(row.name);
@@ -5050,7 +5142,7 @@ TEST(EncryptedLifecycle, OnlyAConnectionWithAnActiveRoleIsOfferedSetName) {
             pump_until(client, [&] { return !listener.names.empty(); });
             EXPECT_EQ(client.name(), "Renamed");
         } else {
-            pump_past_messages_sent(client, server, R"(["controller@v1","metadata@v1"])");
+            pump_past_messages_sent(client, server, R"(["controller@v1"])");
             EXPECT_TRUE(listener.names.empty());
             EXPECT_EQ(client.name(), "Configured Name");
             EXPECT_FALSE(server.closed());
@@ -5178,19 +5270,19 @@ TEST(EncryptedLifecycle, AnUnofferedSetNameIsIgnoredUnread) {
     struct Row {
         const char* name;
         bool adjustable;
-        std::optional<std::string> roles_json;  // nullopt: the fixture's default, every role
+        const char* roles_json;
         bool unpaired_with_record;              // a Sentinel session of a client holding a record
         bool closes;
         uint16_t port;
     };
     const Row rows[] = {
-        {"Control: offered", true, std::nullopt, false, true,
+        {"Control: offered", true, R"(["controller@v1"])", false, true,
          CLIENT_NAME_OFFERED_OVER_CAP_TEST_PORT},
-        {"the name is not adjustable", false, std::nullopt, false, false,
+        {"the name is not adjustable", false, R"(["controller@v1"])", false, false,
          CLIENT_NAME_FIXED_OVER_CAP_TEST_PORT},
         {"no role is active", true, "[]", false, false, CLIENT_NAME_NO_ROLE_OVER_CAP_TEST_PORT},
-        {"an unpaired session of a client that holds a record", true, std::nullopt, true, false,
-         CLIENT_NAME_UNPAIRED_OVER_CAP_TEST_PORT},
+        {"an unpaired session of a client that holds a record", true, R"(["controller@v1"])", true,
+         false, CLIENT_NAME_UNPAIRED_OVER_CAP_TEST_PORT},
     };
     const auto send_over_long_name = [](SendspinClient& client, FakeEncryptedServer& server,
                                         const NameRecordingListener& listener, bool closes) {
@@ -5216,14 +5308,13 @@ TEST(EncryptedLifecycle, AnUnofferedSetNameIsIgnoredUnread) {
         config.name_adjustable = row.adjustable;
         config.server_port = row.port;
         FakeEncryptedServerOptions options;
-        if (row.roles_json.has_value()) {
-            options.first_roles_json = row.roles_json.value();
-        }
+        options.first_roles_json = row.roles_json;
         if (row.unpaired_with_record) {
             auto provider = make_record_store_provider({make_record_for(Identity::generate().value())});
             TestNetworkProvider network;
             SendspinClient client(config);
             client.add_controller();
+            client.add_metadata();
             client.set_unpaired_access_enabled(true);
             client.set_listener(&listener);
             client.set_network_provider(&network);
@@ -5236,6 +5327,7 @@ TEST(EncryptedLifecycle, AnUnofferedSetNameIsIgnoredUnread) {
         } else {
             PairedClientBundle bundle(config);
             bundle.client().add_controller();
+            bundle.client().add_metadata();
             bundle.client().set_listener(&listener);
             ASSERT_TRUE(bundle.start());
             FakeEncryptedServer server(server_url(row.port), std::string(NOISE_SUITE_CHACHAPOLY),
@@ -5248,9 +5340,8 @@ TEST(EncryptedLifecycle, AnUnofferedSetNameIsIgnoredUnread) {
 
 // messaging.md "server/command" "Name": one of the client's application roles counts as an active
 // role, so an activation that moves a connection between no role and one sends client/state again,
-// with set_name listed or not. Another client's application role counts as none, and an activation
-// that changes nothing the client reports, as every one does while set_name is never offered,
-// sends nothing.
+// with set_name listed or not. An activation that changes nothing the client reports, as every one
+// does while set_name is never offered, sends nothing.
 TEST(EncryptedLifecycle, ActivatingOnlyAnApplicationRoleOffersSetName) {
     struct Row {
         const char* name;
@@ -5269,8 +5360,8 @@ TEST(EncryptedLifecycle, ActivatingOnlyAnApplicationRoleOffersSetName) {
         bool offered;
     };
     const Step steps[] = {
-        {"another client's application role activated", R"(["_other_display@v1"])", false},
         {"the client's application role activated", R"(["_acme_display@v1"])", true},
+        {"the same role activated again", R"(["_acme_display@v1"])", true},
         {"every role removed", "[]", false},
     };
     for (const Row& row : rows) {

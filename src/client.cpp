@@ -1549,6 +1549,17 @@ void SendspinClient::build_client_hello(ClientHelloMessage& msg) {
     this->for_each_role([&msg](auto& impl, SendspinRole) { impl.build_hello_fields(msg); });
 }
 
+uint16_t SendspinClient::listed_roles() const {
+    // From the fields the roles themselves add, so this cannot disagree with what is sent
+    ClientHelloMessage msg;
+    this->for_each_role([&msg](auto& impl, SendspinRole) { impl.build_hello_fields(msg); });
+    uint16_t listed = 0;
+    for (const SendspinRole role : msg.supported_roles) {
+        listed |= role_mask_bit(role);
+    }
+    return listed;
+}
+
 // ============================================================================
 // State publishing
 // ============================================================================
@@ -1657,7 +1668,7 @@ std::string_view SendspinClient::adopted_name() const {
 
 bool SendspinClient::offers_set_name(const SendspinConnection& conn) const {
     return this->name_settable() && this->connection_manager_->find_admitted(&conn) != nullptr &&
-           this->has_supported_role_active(conn) && !this->withholds_paired_only_commands(conn);
+           !conn.get_active_roles().empty() && !this->withholds_paired_only_commands(conn);
 }
 
 bool SendspinClient::name_settable() const {
@@ -1675,15 +1686,6 @@ bool SendspinClient::takes_set_name(const SendspinConnection& conn) const {
 bool SendspinClient::listing_stale(const SendspinConnection& conn) const {
     const AdmittedEntry* entry = this->connection_manager_->find_admitted(&conn);
     return entry != nullptr && entry->set_name_listed != this->offers_set_name(conn);
-}
-
-bool SendspinClient::has_supported_role_active(const SendspinConnection& conn) const {
-    uint16_t supported = 0;
-    this->for_each_role([&supported](const auto& /*impl*/, SendspinRole role) {
-        supported |= role_mask_bit(role);
-    });
-    return (conn.get_active_role_mask() & supported) != 0 ||
-           conn.get_active_roles().names_application_role();
 }
 
 void SendspinClient::handle_set_name(std::string_view name) {

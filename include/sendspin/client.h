@@ -925,6 +925,11 @@ private:
     /// start() before the task runs.
     void build_client_hello(ClientHelloMessage& msg);
 
+    /// @brief The library's roles that client/hello lists in supported_roles, as role_mask_bit()
+    /// bits: not every role added, since one with an unusable config is left out. Protocol task
+    /// only.
+    uint16_t listed_roles() const;
+
     /// @brief Whether the longest client/hello a connection could send fits messaging.md's cap
     /// (client_hello_fits()). start() only, once the roles have started.
     bool hello_within_cap();
@@ -1007,10 +1012,6 @@ private:
     /// @brief Whether what the last client/state sent to `conn` listed differs from what it is
     /// offered now (offers_set_name()). Protocol task only.
     bool listing_stale(const SendspinConnection& conn) const;
-
-    /// @brief Whether `conn` has a role active that this client supports: one it has added, or
-    /// one of SendspinClientConfig::application_roles. Protocol task only.
-    bool has_supported_role_active(const SendspinConnection& conn) const;
 
     /// @brief Hands the name of a set_name from a connection that takes it (takes_set_name()) to
     /// the main loop, which persists, reports and publishes it. Protocol task only.

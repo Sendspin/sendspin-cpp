@@ -513,7 +513,7 @@ ParseOutcome process_server_activate_message(
     // A non-string entry elsewhere is skipped: in stream/end's roles it only narrows what the
     // message applies to, and in activities it narrows the declared set, which admission reads,
     // but every subset of an allowed set is allowed, so it cannot widen what is admitted. Here
-    // skipping it would hide a non-empty set ("Playback-capable connections"), so it counts.
+    // skipping it would hide an entry that names no role the client listed, so it counts as one.
     JsonVariantConst roles_var = root["payload"]["active_roles"];
     if (roles_var.isNull()) {
         activate_msg->active_roles = std::nullopt;

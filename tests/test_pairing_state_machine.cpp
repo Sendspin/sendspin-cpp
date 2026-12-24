@@ -490,6 +490,7 @@ protected:
         this->client_->set_network_provider(&this->network_provider_);
         this->client_->set_persistence_provider(&this->persistence_provider_);
         this->client_->set_unpaired_access_enabled(this->unpaired_access_enabled_);
+        this->client_->add_metadata();  // A role for activations to name
         ASSERT_TRUE(this->client_->start());
         // The test thread plays the protocol task from here (pump()), so every handler and scan
         // runs where the assertions can see it.

@@ -913,7 +913,7 @@ TEST(Allocations, AcceptToAdmissionAndPerMessagePaths) {
         TestOwned test_owned;
         ASSERT_TRUE(server->send_app_json(
             R"({"type":"server/activate","payload":{"activities":["playback"],"active_roles":)"
-            R"(["controller@v1","metadata@v1","color@v1","artwork@v1","visualizer@v1"]}})"));
+            R"(["controller@v1","metadata@v1","artwork@v1"]}})"));
     }
     pump_while_not(client, [&] { return server->client_state_count() > states_before_removal; });
     const int states_before_untaken = server->client_state_count();
@@ -924,8 +924,7 @@ TEST(Allocations, AcceptToAdmissionAndPerMessagePaths) {
         ASSERT_TRUE(server->send_app_json(FLAC_STREAM_START));
         ASSERT_TRUE(server->send_app_json(
             R"({"type":"server/activate","payload":{"activities":["playback"],"active_roles":)"
-            R"(["player@v1","controller@v1","metadata@v1","color@v1","artwork@v1",)"
-            R"("visualizer@v1"]}})"));
+            R"(["player@v1","controller@v1","metadata@v1","artwork@v1"]}})"));
     }
     pump_while_not(client, [&] { return server->client_state_count() > states_before_untaken; });
     expect_library_allocations(close_window(), "stream/start for a role the connection lacks",
