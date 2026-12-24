@@ -112,13 +112,14 @@ struct ParsedMetadata {
 // Enum <-> wire-string round-trips
 // ============================================================================
 
-// Every enum the wire carries, with the string the spec spells for it. A to_cstr typo or a
-// from_string entry that maps the wrong way drops or misreads a field with no local symptom, so
-// each value is checked in both directions and each parser is shown rejecting an unrecognized
-// string rather than defaulting.
+// Every enum the wire carries, with the string the spec spells for it. A to_cstr typo, or a
+// parser that stops short of the enum's end (enum_from_string()), drops a field with no local
+// symptom, so each value is checked in both directions and each parser is shown rejecting an
+// unrecognized string rather than defaulting. Each table lists its whole enum: a value given a wire
+// string and not listed here fails.
 TEST(Protocol, EnumWireStringsRoundTrip) {
     // Checks to_cstr against the wire string, the parse back to the same value, and that the
-    // parser rejects `unknown`.
+    // parser rejects `unknown`: to_cstr()'s fallback, where no enumerator's wire string is that.
     auto round_trip = [](const char* enum_name, auto rows, auto from_string, const char* unknown) {
         SCOPED_TRACE(enum_name);
         for (const auto& [value, wire] : rows) {
@@ -129,6 +130,9 @@ TEST(Protocol, EnumWireStringsRoundTrip) {
             EXPECT_EQ(parsed.value(), value);
         }
         EXPECT_FALSE(from_string(unknown).has_value());
+        // What follows the last row is no enumerator with a wire string: it maps to the fallback.
+        using Enum = decltype(rows[0].first);
+        EXPECT_STREQ(to_cstr(static_cast<Enum>(rows.size())), to_cstr(static_cast<Enum>(0xFF)));
     };
     // Enums the client only writes: no parser to round-trip through.
     auto emitted_as = [](const char* enum_name, auto rows) {
@@ -144,7 +148,7 @@ TEST(Protocol, EnumWireStringsRoundTrip) {
                    std::pair{SendspinCodecFormat::OPUS, "opus"},
                    std::pair{SendspinCodecFormat::PCM, "pcm"},
                },
-               codec_format_from_string, "mp3");
+               codec_format_from_string, "unsupported");
 
     round_trip("SendspinControllerCommand",
                std::array{
@@ -164,14 +168,14 @@ TEST(Protocol, EnumWireStringsRoundTrip) {
                    std::pair{SendspinControllerCommand::SEEK, "seek"},
                    std::pair{SendspinControllerCommand::SEEK_RELATIVE, "seek_relative"},
                },
-               controller_command_from_string, "not_a_command");
+               controller_command_from_string, "unknown");
 
     round_trip("SendspinActivity",
                std::array{
                    std::pair{SendspinActivity::PLAYBACK, "playback"},
                    std::pair{SendspinActivity::PAIRING, "pairing"},
                },
-               activity_from_string, "unknown_activity");
+               activity_from_string, "unknown");
 
     round_trip("SendspinPairMethod",
                std::array{
@@ -179,7 +183,7 @@ TEST(Protocol, EnumWireStringsRoundTrip) {
                    std::pair{SendspinPairMethod::DYNAMIC_PAIRING_CODE, "dynamic_pairing_code"},
                    std::pair{SendspinPairMethod::STATIC_PAIRING_CODE, "static_pairing_code"},
                },
-               pair_method_from_string, "invalid_method");
+               pair_method_from_string, "unknown");
     EXPECT_FALSE(pair_method_from_string("").has_value());
 
     round_trip("PairAbortReason",
@@ -190,7 +194,76 @@ TEST(Protocol, EnumWireStringsRoundTrip) {
                    std::pair{PairAbortReason::PAIRING_CODE_MISMATCH, "pairing_code_mismatch"},
                    std::pair{PairAbortReason::USER_CANCELLED, "user_cancelled"},
                },
-               pair_abort_reason_from_string, "not_a_reason");
+               pair_abort_reason_from_string, "unknown");
+
+    round_trip("SendspinPairingCodeFormat",
+               std::array{
+                   std::pair{SendspinPairingCodeFormat::DIGITS, "digits"},
+                   std::pair{SendspinPairingCodeFormat::QR_CODE, "qr_code"},
+               },
+               pairing_code_format_from_string, "unknown");
+
+    round_trip("SendspinPlaybackState",
+               std::array{
+                   std::pair{SendspinPlaybackState::PLAYING, "playing"},
+                   std::pair{SendspinPlaybackState::STOPPED, "stopped"},
+               },
+               playback_state_from_string, "paused");
+
+    round_trip("SendspinPlayerCommand",
+               std::array{
+                   std::pair{SendspinPlayerCommand::VOLUME, "volume"},
+                   std::pair{SendspinPlayerCommand::MUTE, "mute"},
+                   std::pair{SendspinPlayerCommand::SET_OUTPUT_DELAY, "set_output_delay"},
+               },
+               player_command_from_string, "unknown");
+
+    round_trip("SendspinRepeatMode",
+               std::array{
+                   std::pair{SendspinRepeatMode::OFF, "off"},
+                   std::pair{SendspinRepeatMode::ONE, "one"},
+                   std::pair{SendspinRepeatMode::ALL, "all"},
+               },
+               repeat_mode_from_string, "two");
+
+    round_trip("SendspinImageFormat",
+               std::array{
+                   std::pair{SendspinImageFormat::JPEG, "jpeg"},
+                   std::pair{SendspinImageFormat::PNG, "png"},
+               },
+               image_format_from_string, "bmp");
+
+    round_trip("SendspinImageSource",
+               std::array{
+                   std::pair{SendspinImageSource::ALBUM, "album"},
+                   std::pair{SendspinImageSource::ARTIST, "artist"},
+                   std::pair{SendspinImageSource::NONE, "none"},
+               },
+               image_source_from_string, "label");
+
+    round_trip("VisualizerDataType",
+               std::array{
+                   std::pair{VisualizerDataType::BEAT, "beat"},
+                   std::pair{VisualizerDataType::LOUDNESS, "loudness"},
+                   std::pair{VisualizerDataType::F_PEAK, "f_peak"},
+                   std::pair{VisualizerDataType::SPECTRUM, "spectrum"},
+                   std::pair{VisualizerDataType::PEAK, "peak"},
+               },
+               visualizer_data_type_from_string, "unknown");
+
+    round_trip("VisualizerSpectrumScale",
+               std::array{
+                   std::pair{VisualizerSpectrumScale::MEL, "mel"},
+                   std::pair{VisualizerSpectrumScale::LOG, "log"},
+                   std::pair{VisualizerSpectrumScale::LIN, "lin"},
+               },
+               visualizer_spectrum_scale_from_string, "bark");
+
+    round_trip("ClientCommand",
+               std::array{
+                   std::pair{ClientCommand::SET_NAME, "set_name"},
+               },
+               client_command_from_string, "unknown");
 
     round_trip(
         "SendspinRole",
@@ -310,7 +383,8 @@ TEST(Protocol, ServerTimeTimestampsMustBeIntegers) {
         JsonObject root;
         ASSERT_TRUE(parse(std::string(R"({"type":"server/time","payload":)") + row.payload + "}",
                           doc, root));
-        EXPECT_EQ(process_server_time_message(root, nullptr), row.accepted);
+        ServerTimeMessage time_msg{};
+        EXPECT_EQ(process_server_time_message(root, &time_msg), row.accepted);
     }
 }
 
