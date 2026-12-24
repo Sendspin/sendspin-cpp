@@ -53,8 +53,7 @@ bool ControllerRole::send_command(const ClientCommandControllerObject& cmd) {
 // Impl method implementations
 // ============================================================================
 
-void ControllerRole::Impl::attach_inbox(Inbox& inbox) {
-    this->inbox = &inbox;
+void ControllerRole::Impl::attach_inbox(Inbox& inbox) const {
     this->event_state->slot.bind(inbox, INBOX_TOPIC_CONTROLLER);
 }
 
@@ -146,12 +145,8 @@ void ControllerRole::Impl::drain_events() {
 void ControllerRole::Impl::cleanup() {
     // Bumped first, so the drain discards a payload stamped before it (see RoleTeardown), and it
     // invalidates the supported-commands mask (see supported_commands).
-    const uint32_t generation =
-        this->cleanup_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+    this->cleanup_generation.fetch_add(1, std::memory_order_acq_rel);
     this->event_state->slot.reset();
-
-    push_event_or_log(this->inbox, InboxEventType::CONTROLLER_CLEARED, 0, TAG,
-                      "controller cleared event", generation);
 }
 
 void ControllerRole::Impl::complete_teardown() {

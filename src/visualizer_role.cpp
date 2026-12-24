@@ -706,8 +706,7 @@ void VisualizerRole::Impl::cleanup() {
 
     // Stamps every event queued from here on, so an event queued for the stream this teardown
     // ends is discarded (see cleanup_generation).
-    const uint32_t generation =
-        this->cleanup_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+    this->cleanup_generation.fetch_add(1, std::memory_order_acq_rel);
     this->stream_active = false;
     this->negotiated_types_mask = 0;
 
@@ -721,8 +720,6 @@ void VisualizerRole::Impl::cleanup() {
     // and on the deactivation path, which leaves the ring alone for the roles that stay active,
     // they carry the generation this teardown just left behind and the drain discards them (see
     // event_is_current()).
-    push_event_or_log(this->inbox, InboxEventType::VISUALIZER_CLEARED, 0, TAG,
-                      "visualizer cleared event", generation);
 }
 
 void VisualizerRole::Impl::complete_teardown() {

@@ -45,10 +45,10 @@ checklists in `.claude/skills/` apply these standards to a diff.
   consumer hears it hears from the main loop's drain. A thread that must wait for the main loop to
   have called a listener waits for a grant the drain publishes (the
   high-performance grant), never for the main loop itself.
-- The Inbox event ring is for ordered lifecycle events only (stream start and
-  end, cleared, connection events). Latest-wins state (player state, metadata,
-  progress) belongs on a collapsing `InboxSlot`, never the ring: a flood of
-  state updates must not be able to evict a lifecycle event.
+- The Inbox event ring is for ordered lifecycle events only (stream start, clear
+  and end). Latest-wins state (player state, metadata, progress) belongs on a
+  collapsing `InboxSlot`, never the ring: a flood of state updates must not be
+  able to evict a lifecycle event.
 - State published from one writer thread to one reader thread uses a
   `ShadowSlot` (`src/platform/shadow_slot.h`), whichever side (if either) the
   main loop is on. State the main loop *reads* goes through the Inbox instead.

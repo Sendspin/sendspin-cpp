@@ -3060,8 +3060,16 @@ class StateRoleLog : public ControllerRoleListener,
                      public ColorRoleListener,
                      public PlayerRoleListener,
                      public VisualizerRoleListener,
-                     public ArtworkRoleListener {
+                     public ArtworkRoleListener,
+                     public SendspinClientListener {
 public:
+    /// Runs `during_time_sync`, once: drain_inbox() reports the time sync after the catch-up that
+    /// heads it and before it reads the event ring.
+    void on_time_sync_updated(float /*error*/) override {
+        if (this->during_time_sync) {
+            std::exchange(this->during_time_sync, nullptr)();
+        }
+    }
     void on_controller_state(const ServerStateControllerObject& state) override {
         this->calls.push_back("state " + std::to_string(state.volume));
     }
@@ -3117,6 +3125,7 @@ public:
     }
 
     std::vector<std::string> calls;
+    std::function<void()> during_time_sync;
     PlayerRole* player{nullptr};
     uint8_t visualizer_rate{0};  ///< The started stream's rate_max, 0 once it ended
     uint8_t artwork_shown{0};    ///< The channel last displayed, 0 once cleared
@@ -3328,6 +3337,7 @@ const StateRoleAccess STATE_ROLES[] = {
 struct StateRoleClient {
     explicit StateRoleClient(StateRoleLog& log) : client(make_config(0)) {
         this->client.set_network_provider(&this->network);
+        this->client.set_listener(&log);
         this->client.add_controller().set_listener(&log);
         this->client.add_metadata().set_listener(&log);
         this->client.add_color().set_listener(&log);
@@ -3371,22 +3381,24 @@ struct StateRoleClient {
 // The teardown reorder guarantee, per role with main-loop state: the connection that owned a
 // role is dropped (the role's cleanup() on the protocol task) and the next one delivers its state
 // before the main loop runs. The next drain delivers the role's clear before the new state, and
-// the new state survives: it is what the role holds afterwards. Two rows stage the interleavings
-// a drain meets across the threads: the new state taken by a drain whose ring pass ran before the
-// teardown queued its CLEARED event (the slot written between the generation bump and the
-// drain), and a payload of the torn-down connection that a drain took on the far side of the
-// teardown, which must never be applied after the clear. Both are staged by calling the role's
-// drain step, and by writing the slot with the old stamp, through STATE_ROLES: no public call
-// interleaves the threads on demand, and the order of the callbacks is the outcome. The last row
-// fills the event ring (the controller's impl_->inbox) so the teardown's CLEARED is dropped: the
-// clear still fires on the next loop(), from the catch-up that heads every drain.
+// the new state survives: it is what the role holds afterwards. A teardown nothing follows
+// delivers its clear on the next loop() all the same, from the catch-up that heads every drain.
+// Three rows stage the interleavings a drain meets across the threads: the teardown and the new
+// state landing between that catch-up and the event ring, from the time sync callback
+// (post_time_sync_error()), with an event no role takes already in the ring (the player's
+// impl_->inbox) so this drain reads it; the new state taken by a role drain; and a payload of the
+// torn-down connection that a drain took on the far side of the teardown, which must never be
+// applied after the clear. The last two are staged by calling the role's drain step, and by writing
+// the slot with the old stamp, through STATE_ROLES: no public call interleaves the threads on
+// demand, and the order of the callbacks is the outcome.
 TEST(TeardownReorder, AClearAlwaysPrecedesTheNextConnectionsState) {
     enum class Stage : uint8_t {
         CONTROL,
         ONE_LOOP,
-        TAKEN_BEFORE_ITS_CLEARED,
-        STALE_ACROSS,
-        CLEARED_DROPPED
+        TEARDOWN_ALONE,
+        AFTER_THE_HEAD_CATCH_UP,
+        TAKEN_BY_THE_ROLE_DRAIN,
+        STALE_ACROSS
     };
     struct Row {
         const char* name;
@@ -3397,12 +3409,14 @@ TEST(TeardownReorder, AClearAlwaysPrecedesTheNextConnectionsState) {
     const Row rows[] = {
         {"Control: no teardown, the next state applies", Stage::CONTROL, {"state 2"}, 2},
         {"drop A, admit B, B's state, one loop()", Stage::ONE_LOOP, {"clear", "state 2"}, 2},
-        {"B's state taken before its CLEARED is drained", Stage::TAKEN_BEFORE_ITS_CLEARED,
+        {"drop A, nothing follows", Stage::TEARDOWN_ALONE, {"clear"}, 0},
+        {"drop A, B's state, after the drain's catch-up", Stage::AFTER_THE_HEAD_CATCH_UP,
+         {"clear", "state 2"},
+         2},
+        {"B's state taken by a role drain first", Stage::TAKEN_BY_THE_ROLE_DRAIN,
          {"clear", "state 2"},
          2},
         {"A's state taken across the teardown", Stage::STALE_ACROSS, {"clear"}, 0},
-        {"the teardown's CLEARED dropped on a full event ring", Stage::CLEARED_DROPPED, {"clear"},
-         0},
     };
     for (const StateRoleAccess& role : STATE_ROLES) {
         for (const Row& row : rows) {
@@ -3426,7 +3440,21 @@ TEST(TeardownReorder, AClearAlwaysPrecedesTheNextConnectionsState) {
                     role.teardown(client);
                     role.admit(client, 2);
                     break;
-                case Stage::TAKEN_BEFORE_ITS_CLEARED:
+                case Stage::TEARDOWN_ALONE:
+                    role.teardown(client);
+                    break;
+                case Stage::AFTER_THE_HEAD_CATCH_UP: {
+                    InboxEvent unclaimed{};
+                    unclaimed.type = InboxEventType::SOURCE_STREAM;  // The client has no source
+                    ASSERT_TRUE(client.player_->impl_->inbox->push_event(unclaimed));
+                    client.post_time_sync_error(0.0);
+                    log.during_time_sync = [&role, &client] {
+                        role.teardown(client);
+                        role.admit(client, 2);
+                    };
+                    break;
+                }
+                case Stage::TAKEN_BY_THE_ROLE_DRAIN:
                     role.teardown(client);
                     role.admit(client, 2);
                     role.drain(client);
@@ -3436,18 +3464,6 @@ TEST(TeardownReorder, AClearAlwaysPrecedesTheNextConnectionsState) {
                     role.restore(client, 3, a_generation);
                     role.drain(client);
                     break;
-                case Stage::CLEARED_DROPPED: {
-                    // Fill the ring with an event that acts on nothing (a teardown marker every
-                    // role has long caught up with), so the push in cleanup() is dropped with its
-                    // warning.
-                    InboxEvent filler{};
-                    filler.type = InboxEventType::CONTROLLER_CLEARED;
-                    // The client's Inbox, reached through the controller it is attached to.
-                    while (client.controller_->impl_->inbox->push_event(filler)) {
-                    }
-                    role.teardown(client);
-                    break;
-                }
             }
             client.loop();
 
@@ -4203,13 +4219,13 @@ TEST(HighPerformanceGrant, TheGrantWakesTheBurstThatWaitsForIt) {
     SendspinClient client(make_config(0));
     client.set_network_provider(&network);
     client.set_listener(&log);
-    // Only for its handle on the client's Inbox (impl_->inbox), which the wait below polls.
-    client.add_metadata();
+    // Only for its slot's handle on the client's Inbox, which the wait below polls.
+    client.add_controller();
     ASSERT_TRUE(client.start());
     client.protocol_task_->stop();
     ConnectionManager& manager = *client.connection_manager_;
     manager.liveness_timeout_us_ = 0;
-    Inbox& inbox = *client.metadata_->impl_->inbox;
+    Inbox& inbox = *client.controller_->impl_->event_state->slot.slot_.inbox_;
     auto conn = std::make_shared<OperationalStubConnection>();
     manager.install_admitted(conn, 0);
     ASSERT_TRUE(client.protocol_task_->start([&client] { return client.protocol_tick(); },

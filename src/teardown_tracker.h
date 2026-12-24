@@ -35,7 +35,9 @@ namespace sendspin {
  * acts on anything stamped with the new generation, so a clear always lands ahead of the state
  * the next connection sends.
  *
- * Every main-loop path that is about to act on something stamped with a generation calls
+ * SendspinClient::drain_inbox() starts by catching every role up to its current generation, which
+ * delivers the clear of a teardown nothing follows. A teardown can also land mid-drain, so every
+ * main-loop path that is about to act on something stamped with a generation calls
  * catch_up_teardown() with it first: the event drain with a stamped event's generation, and a
  * role drain with the role's current generation right after it has taken its GenerationSlot
  * payload (inbox.h) or peeked at its ScheduledStateSlot (scheduled_state_slot.h). Several

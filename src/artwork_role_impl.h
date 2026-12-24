@@ -198,7 +198,7 @@ struct ArtworkRole::Impl : RoleTeardown {
     // Internal integration methods (called by SendspinClient)
     // ========================================
 
-    void attach_inbox(Inbox& inbox);
+    void attach_inbox(Inbox& inbox) const;
     /// @brief Allocates each configured channel's assembly buffer, binds the decode thread's item
     /// list to `ring` and starts the thread. Main loop, before the protocol task starts.
     /// @param ring The client's inbound ring for this run.
@@ -247,8 +247,8 @@ struct ArtworkRole::Impl : RoleTeardown {
     /// (SendspinClient::cleanup_connection_state()) and a server/activate that removes the role
     /// from active_roles (SendspinClient::apply_role_removals()). Recalls the items the decode
     /// thread has not taken and wakes it to drop the images it assembles or parks (see
-    /// DrainTask::assembly_generation), and queues ARTWORK_CLEARED, stamped with the new
-    /// generation, for the main loop to catch up on (catch_up_teardown()).
+    /// DrainTask::assembly_generation). The main loop catches up on it (catch_up_teardown()) with
+    /// complete_teardown().
     void cleanup();
 
     // ========================================
@@ -379,7 +379,6 @@ struct ArtworkRole::Impl : RoleTeardown {
     SendspinClient* client;
     std::unique_ptr<DrainTask> drain_task;
     std::unique_ptr<EventState> event_state;
-    Inbox* inbox{nullptr};
     ArtworkRoleListener* listener{nullptr};
 
     // 32-bit fields

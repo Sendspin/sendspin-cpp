@@ -3064,7 +3064,7 @@ TEST(EncryptedLifecycle, ATeardownDuringOnTrackMetadataKeepsTheViewAndClearsNext
         DispatchTestConnection& conn = bundle.connection();
         bundle.admit(conn);
         bundle.deliver(conn, metadata_state_json(1, "Song"));
-        // One drain at a time: a teardown's clear waits for the drain after the one that queued it.
+        // One drain at a time: the clear of a teardown that lands in a callback waits for the next.
         client.loop();
         EXPECT_EQ(listener.calls, row.calls);
         std::vector<std::string> after = row.calls;

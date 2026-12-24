@@ -65,23 +65,10 @@ static constexpr uint32_t INBOX_TOPIC_CLIENT_NAME = 1U << 16;          // A serv
 ///
 /// The `code` field on InboxEvent carries a role-local enum value (cast to/from uint8_t by the
 /// producer/consumer); the inbox does not interpret it.
-///
-/// Each role's cleanup() pushes its *_CLEARED event, stamped with the teardown's generation; the
-/// drain only catches the role up on it (catch_up_teardown()), and the role's main-loop half
-/// delivers the clear (complete_teardown()), before the main loop acts on anything the next
-/// connection sends. The head of every drain also catches each role up, so a teardown whose event
-/// the full ring dropped still delivers its clear.
 enum class InboxEventType : uint8_t {
-    PLAYER_STREAM,       // Player stream lifecycle; code = PlayerStreamCallbackType
-    PLAYER_CLEARED,      // Player torn down; epoch = the teardown's generation
-    CONTROLLER_CLEARED,  // Controller state cleared; epoch = the teardown's generation
-    METADATA_CLEARED,    // Metadata cleared; epoch = the teardown's generation
-    COLOR_CLEARED,       // Color state cleared; epoch = the teardown's generation
-    ARTWORK_CLEARED,     // Artwork torn down; epoch = the teardown's generation
-    VISUALIZER_STREAM,   // Visualizer stream lifecycle; code = VisualizerEventType
-    VISUALIZER_CLEARED,  // Visualizer torn down; epoch = the teardown's generation
-    SOURCE_STREAM,       // Source input stream lifecycle; code = SourceStreamEventType
-    SOURCE_CLEARED,      // Source torn down; epoch = the teardown's generation
+    PLAYER_STREAM,      // Player stream lifecycle; code = PlayerStreamCallbackType
+    VISUALIZER_STREAM,  // Visualizer stream lifecycle; code = VisualizerEventType
+    SOURCE_STREAM,      // Source input stream lifecycle; code = SourceStreamEventType
 };
 
 /// @brief One entry in the shared event ring
@@ -252,12 +239,11 @@ private:
 
 /// @brief Pushes a payload-free lifecycle event, logging a drop if the ring is full
 ///
-/// Shared by the role stream-event and cleared-event producers. `epoch` stamps the producing
-/// role's teardown generation onto the event for event_is_current() to check; it is required,
-/// not defaulted, because an event stamped 0 by omission reads as "the role was never torn
-/// down". `error_level` logs the drop at ERROR rather than WARN: use it for events whose loss
-/// wedges the stream (player START/END), not for the idempotent CLEARED events. `serial` is the
-/// event's InboxEvent::serial.
+/// Shared by the role stream-event producers. `epoch` stamps the producing role's teardown
+/// generation onto the event for event_is_current() to check; it is required, not defaulted,
+/// because an event stamped 0 by omission reads as "the role was never torn down".
+/// `error_level` logs the drop at ERROR rather than WARN: use it for events whose loss wedges the
+/// stream (player START/END). `serial` is the event's InboxEvent::serial.
 /// @return false when the event was dropped, for a producer that must make up for its loss.
 inline bool push_event_or_log(Inbox* inbox, InboxEventType type, uint8_t code, const char* tag,
                               const char* what, uint32_t epoch, bool error_level = false,

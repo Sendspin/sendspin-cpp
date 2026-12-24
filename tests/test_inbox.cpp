@@ -122,7 +122,7 @@ TEST(Inbox, RingPreservesFifoOrder) {
 
     for (uint8_t i = 0; i < 5; ++i) {
         InboxEvent event{};
-        event.type = InboxEventType::CONTROLLER_CLEARED;
+        event.type = InboxEventType::PLAYER_STREAM;
         event.code = i;
         ASSERT_TRUE(inbox.push_event(event));
     }
@@ -139,7 +139,7 @@ TEST(Inbox, PartialDrainKeepsEventsBitSetUntilEmptied) {
 
     for (uint8_t i = 0; i < 5; ++i) {
         InboxEvent event{};
-        event.type = InboxEventType::CONTROLLER_CLEARED;
+        event.type = InboxEventType::PLAYER_STREAM;
         event.code = i;
         ASSERT_TRUE(inbox.push_event(event));
     }
@@ -165,21 +165,21 @@ TEST(Inbox, OverflowDropsNewestPushKeepsExistingContentsIntact) {
 
     for (size_t i = 0; i < Inbox::EVENT_CAPACITY; ++i) {
         InboxEvent event{};
-        event.type = InboxEventType::CONTROLLER_CLEARED;
+        event.type = InboxEventType::PLAYER_STREAM;
         event.code = static_cast<uint8_t>(i);
         ASSERT_TRUE(inbox.push_event(event)) << "push " << i << " should have succeeded";
     }
 
     // The ring is full: the next push must be rejected (drop-newest) without disturbing content.
     InboxEvent overflow_event{};
-    overflow_event.type = InboxEventType::METADATA_CLEARED;
+    overflow_event.type = InboxEventType::SOURCE_STREAM;
     overflow_event.code = 0xFF;
     EXPECT_FALSE(inbox.push_event(overflow_event));
 
     InboxEvent out[Inbox::EVENT_CAPACITY];
     ASSERT_EQ(inbox.take_events(out, Inbox::EVENT_CAPACITY), Inbox::EVENT_CAPACITY);
     for (size_t i = 0; i < Inbox::EVENT_CAPACITY; ++i) {
-        EXPECT_EQ(out[i].type, InboxEventType::CONTROLLER_CLEARED);
+        EXPECT_EQ(out[i].type, InboxEventType::PLAYER_STREAM);
         EXPECT_EQ(out[i].code, static_cast<uint8_t>(i));
     }
 }
@@ -189,7 +189,7 @@ TEST(Inbox, ResetEventsEmptiesRingAndClearsBit) {
 
     for (int i = 0; i < 3; ++i) {
         InboxEvent event{};
-        event.type = InboxEventType::COLOR_CLEARED;
+        event.type = InboxEventType::PLAYER_STREAM;
         ASSERT_TRUE(inbox.push_event(event));
     }
     ASSERT_TRUE(has_bit(inbox.poll(), INBOX_TOPIC_EVENTS));
