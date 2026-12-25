@@ -165,18 +165,18 @@ Measured on xtensa-esp32 with ESP-IDF 5.5 and GCC 14.2, at `-Os` (ESPHome's defa
 | --- | --- | --- | --- | --- | --- | --- |
 | httpd | `httpd_thread` | esp_http_server's own WebSocket upgrade response (544 to 576 bytes) | 4,032 | 3,968 | 4,608 (`DEFAULT_HTTPD_STACK_SIZE`) | shared ESP-IDF tail |
 | websocket client | `esp_websocket_client_task` | library event handler (3,520 / 3,616) closing on a stalled protocol task via `fail_inbound()` through the inbound transport's close | 3,904 | 3,984 | 4,608 (`DEFAULT_WEBSOCKET_STACK_SIZE`) | shared ESP-IDF tail |
-| protocol task | task entry | as bounded: an esp_websocket_client send error into the event handler, `handle_data()`, `fail_inbound()` and `httpd_sess_trigger_close` (unreachable); reachable: a pairing confirm dropping an outbound connection whose goodbye send fails (6,016 at -Os, 6,208 at -Og) | 6,640 | 6,768 | 7,680 (`DEFAULT_PROTOCOL_TASK_STACK_SIZE`) | shared ESP-IDF tail |
-| sync task | `thread_entry()` | the Opus decode | 5,040 | 5,104 | 6,192 (`SYNC_TASK_STACK_SIZE` in `src/sync_task.cpp`) | shared ESP-IDF tail |
-| source, PCM | `thread_entry()` | `begin_chunk()`'s outbound acquire | 1,152 | 1,216 | 2,048 (`DEFAULT_SOURCE_TASK_STACK_SIZE`) | FreeRTOS critical-section assert |
-| source, Opus | `thread_entry()` | the FLAC encode it falls back to at -Os, the Opus warm-up encode in floating point at -Og | 5,104 | 5,088 | 5,632 (`DEFAULT_OPUS_SOURCE_TASK_STACK_SIZE`) | libgcc `__divdi3` / shared ESP-IDF tail |
-| source, FLAC | `thread_entry()` | the FLAC encode through micro-flac's LPC design | 4,528 | 4,496 | 5,120 (`DEFAULT_FLAC_SOURCE_TASK_STACK_SIZE`) | libgcc `__divdi3` |
-| artwork | `drain_thread_func()` | `deliver()`'s slot update | 3,008 | 3,088 | 4,096 (`ARTWORK_THREAD_STACK_SIZE` in `src/artwork_role.cpp`) | shared ESP-IDF tail |
-| visualizer | `drain_thread_func()` | an item's return to the inbound ring | 3,024 | 3,120 | 4,096 (`VISUALIZER_THREAD_STACK_SIZE` in `src/visualizer_role.cpp`) | shared ESP-IDF tail |
+| protocol task | task entry | as bounded: an esp_websocket_client send error into the event handler, `handle_data()`, `fail_inbound()` and `httpd_sess_trigger_close` (unreachable); reachable: a pairing confirm dropping an outbound connection whose goodbye send fails (6,064 at -Os, 6,256 at -Og) | 6,688 | 6,816 | 7,680 (`DEFAULT_PROTOCOL_TASK_STACK_SIZE`) | shared ESP-IDF tail |
+| sync task | `thread_entry()` | the Opus decode | 5,088 | 5,152 | 6,192 (`SYNC_TASK_STACK_SIZE` in `src/sync_task.cpp`) | shared ESP-IDF tail |
+| source, PCM | `thread_entry()` | `begin_chunk()`'s outbound acquire | 1,200 | 1,264 | 2,048 (`DEFAULT_SOURCE_TASK_STACK_SIZE`) | FreeRTOS critical-section assert |
+| source, Opus | `thread_entry()` | the FLAC encode it falls back to at -Os, the Opus warm-up encode in floating point at -Og | 5,152 | 5,136 | 5,632 (`DEFAULT_OPUS_SOURCE_TASK_STACK_SIZE`) | libgcc `__divdi3` / shared ESP-IDF tail |
+| source, FLAC | `thread_entry()` | the FLAC encode through micro-flac's LPC design | 4,576 | 4,544 | 5,120 (`DEFAULT_FLAC_SOURCE_TASK_STACK_SIZE`) | libgcc `__divdi3` |
+| artwork | `drain_thread_func()` | `deliver()`'s slot update | 3,056 | 3,136 | 4,096 (`ARTWORK_THREAD_STACK_SIZE` in `src/artwork_role.cpp`) | shared ESP-IDF tail |
+| visualizer | `drain_thread_func()` | an item's return to the inbound ring | 3,072 | 3,168 | 4,096 (`VISUALIZER_THREAD_STACK_SIZE` in `src/visualizer_role.cpp`) | shared ESP-IDF tail |
 
-The deepest path of the last six rows starts at the thread's own function. `tasks.json` adds the two
-frames above it, `pthread_task_func()` and `std::thread`'s `_M_run()`, 64 bytes at either level, and
-for the sync and Opus source tasks the 576 bytes of `quant_partition()`'s other four levels, whether
-or not the deepest path runs through it.
+The deepest path of the last six rows starts at the thread's own function. `tasks.json` adds the
+three frames above it, `pthread_task_func()` and `std::thread`'s `execute_native_thread_routine()`
+and `_M_run()`, 112 bytes at either level, and for the sync and Opus source tasks the 576 bytes of
+`quant_partition()`'s other four levels, whether or not the deepest path runs through it.
 
 Notes per task:
 
@@ -187,25 +187,25 @@ Notes per task:
   connection takes. 3,984 + 384 = 4,368, rounded up.
 - protocol task: noise-c and libsodium included. The bounded chain's tail cannot execute (an
   outbound connection never reaches the server connection's close override), but the default
-  covers it anyway: 6,768 + 384 = 7,152, which rounds up to 7,168. The default stays at 7,680 for
-  headroom. The reachable chain alone needs 6,208 + 384 = 6,592.
-- sync task: the larger of micro-opus's fixed- and floating-point builds. 5,104 + 384 = 5,488. The
-  listener's `on_audio_output()` runs on this task and is not counted; the rest of the stack, 704
+  covers it anyway: 6,816 + 384 = 7,200, rounded up to 7,680. The reachable chain alone needs
+  6,256 + 384 = 6,640.
+- sync task: the larger of micro-opus's fixed- and floating-point builds. 5,152 + 384 = 5,536. The
+  listener's `on_audio_output()` runs on this task and is not counted; the rest of the stack, 656
   bytes, is for it.
-- source, PCM: the task sends nothing itself and logs nothing. 1,216 + 384 = 1,600,
+- source, PCM: the task sends nothing itself and logs nothing. 1,264 + 384 = 1,648,
   rounded up.
 - source, Opus: the larger of micro-opus's fixed- and floating-point builds. In floating point the
   graph also reaches SILK, over 18 KB that the CELT-only encoder never runs; delete the build's
-  `silk/enc_API.c.ci` before measuring, as `compare.sh` does. 5,104 + 384 = 5,488, rounded up.
+  `silk/enc_API.c.ci` before measuring, as `compare.sh` does. 5,152 + 384 = 5,536, rounded up.
 - source, FLAC: the task's whole bound can be the Opus encode, which a FLAC config never runs (GCC
   devirtualizes the encoder calls speculatively, so `edges.json` cannot leave it out), so
   `tasks.json`'s `source_flac` leaves out `OpusSourceEncoder`'s functions. The chain runs through
   micro-flac's LPC code, compiled in by default (`MICRO_FLAC_ENCODER_ENABLE_LPC`) though the
   source never turns LPC on. micro-flac's component builds its own sources at `-O2` under either
-  optimization level, so its frames are the same in both columns. 4,528 + 384 = 4,912,
+  optimization level, so its frames are the same in both columns. 4,576 + 384 = 4,960,
   rounded up.
-- artwork, visualizer: 3,088 + 384 = 3,472 and 3,120 + 384 = 3,504. The listener's callbacks run on
-  these threads and are not counted; the rest of each stack, 624 and 592 bytes, is for them on top
+- artwork, visualizer: 3,136 + 384 = 3,520 and 3,168 + 384 = 3,552. The listener's callbacks run on
+  these threads and are not counted; the rest of each stack, 576 and 544 bytes, is for them on top
   of the deepest chain.
 
 ## Margin and rounding

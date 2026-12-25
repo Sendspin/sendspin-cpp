@@ -2,7 +2,7 @@
  "_comment": [
   "Each task's stack roots: the function its FreeRTOS task starts in.",
   "\"without\" leaves out functions the task never runs in that configuration: source_flac and source_pcm are the source task without the encoders their codec does not use.",
-  "\"extra\" counts frames the deepest path does not: pthread_task_func() and std::thread's _M_run() above the root, and quant_partition()'s other four levels (README.md)."
+  "\"extra\" counts frames the deepest path does not: pthread_task_func() and std::thread's execute_native_thread_routine() and _M_run() above the root, and quant_partition()'s other four levels (README.md)."
  ],
  "protocol_task": [
   "pthread_task_func"
@@ -19,6 +19,7 @@
   ],
   "extra": {
    "pthread_task_func": 1,
+   "execute_native_thread_routine": 1,
    "sym:_State_impl.*_M_runEv$": 1,
    "quant_partition": 4
   }
@@ -29,6 +30,7 @@
   ],
   "extra": {
    "pthread_task_func": 1,
+   "execute_native_thread_routine": 1,
    "sym:_State_impl.*_M_runEv$": 1,
    "quant_partition": 4
   }
@@ -48,6 +50,7 @@
   ],
   "extra": {
    "pthread_task_func": 1,
+   "execute_native_thread_routine": 1,
    "sym:_State_impl.*_M_runEv$": 1
   }
  },
@@ -61,6 +64,7 @@
   ],
   "extra": {
    "pthread_task_func": 1,
+   "execute_native_thread_routine": 1,
    "sym:_State_impl.*_M_runEv$": 1
   }
  },
@@ -70,6 +74,7 @@
   ],
   "extra": {
    "pthread_task_func": 1,
+   "execute_native_thread_routine": 1,
    "sym:_State_impl.*_M_runEv$": 1
   }
  },
@@ -79,6 +84,7 @@
   ],
   "extra": {
    "pthread_task_func": 1,
+   "execute_native_thread_routine": 1,
    "sym:_State_impl.*_M_runEv$": 1
   }
  }
