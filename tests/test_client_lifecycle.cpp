@@ -1330,23 +1330,29 @@ protected:
         });
     }
 
+    /// Sends one frame of `value` VISUALIZER_LEAD_US ahead and pumps until its callback has logged
+    /// `entry` or its lag bound has passed.
+    /// @return whether `entry` is logged; if not, this frame was or will be dropped, or its
+    /// callback comes late.
+    bool try_deliver(uint16_t value, const std::string& entry) {
+        const int64_t display_us = platform_time_us() + VISUALIZER_LEAD_US;
+        this->send_frame_at(display_us, value);
+        pump_until(this->client(), [&] {
+            return this->log.logged(entry) ||
+                   platform_time_us() > display_us + VISUALIZER_MAX_DELIVERY_LAG_US;
+        });
+        return this->log.logged(entry);
+    }
+
     /// Sends a marker frame and pumps until it is delivered, then clears the log. A marker still
-    /// unlogged at its lag bound, dropped as late or for want of client time, is followed by a
-    /// fresh one with a value of its own. The copies send_until_delivered() left in flight and the
-    /// earlier markers arrived before the last marker, so the drain thread has delivered or
-    /// dropped each of them by then, and none lands in the cleared log.
+    /// unlogged at its lag bound is followed by a fresh one with a value of its own. Every frame
+    /// sent before the last marker arrived before it, so the drain thread has delivered or dropped
+    /// each of them by then, and none lands in the cleared log.
     void settle() {
         bool delivered = false;
         while (!delivered) {
             const uint16_t marker = this->next_settle_value++;
-            const std::string entry = "frame " + std::to_string(marker);
-            const int64_t display_us = platform_time_us() + VISUALIZER_LEAD_US;
-            this->send_frame_at(display_us, marker);
-            pump_until(this->client(), [&] {
-                delivered = this->log.logged(entry);
-                return delivered ||
-                       platform_time_us() > display_us + VISUALIZER_MAX_DELIVERY_LAG_US;
-            });
+            delivered = this->try_deliver(marker, "frame " + std::to_string(marker));
         }
         this->log.clear();
     }
@@ -1371,11 +1377,12 @@ protected:
 // still waiting at its lag bound is dropped as late. Frame 2 follows the event; in the rows the
 // main loop runs no loop() until frame 2's lag bound has passed, it is dropped, and the first frame
 // delivered after the event is frame 3, sent once the notice has fired. A frame received before an
-// update (frame 1) waits for nothing. Control rows: a main loop that fires the event at once lets
-// frame 2 through behind it. The rows share one connection; each waits out frame 2's lag bound
-// or delivery, about 100 ms. Each row numbers its frames from a base of its own (frame 2 of the
-// second row is loudness 22) and waits out the copies it left in flight (settle()) before the
-// next row logs anything.
+// update (frame 1) waits for nothing; a run of that row whose frame 1 was itself late shows
+// nothing, so it is made again. Control rows: a main loop that fires the event at once lets frame 2
+// through behind it. The rows share one connection; each waits out frame 2's lag bound or delivery,
+// about 100 ms, or 300 ms for the update whose frame 1 goes first. Each row numbers its frames from
+// a base of its own (frame 2 of the second row is loudness 22) and waits out the copies it left in
+// flight (settle()) before the next row logs anything.
 TEST_F(VisualizerOrdering, AFrameAfterAStreamEventWaitsForItsNotice) {
     enum class Event : uint8_t { FRESH_START, IN_PLACE_START, CLEAR };
     struct Row {
@@ -1394,6 +1401,9 @@ TEST_F(VisualizerOrdering, AFrameAfterAStreamEventWaitsForItsNotice) {
         {"a clear", Event::CLEAR, true, {"clear", "frame 3"}},
         {"Control: a clear fired at once", Event::CLEAR, false, {"clear", "frame 2"}},
     };
+    // Frame 1's, longer than the others' so that it is rarely late: a start that wrongly drops the
+    // frames before it goes unseen in a run where frame 1 is delivered before the start arrives.
+    constexpr int64_t UPDATE_LEAD_US = 250 * 1000;
     ASSERT_NO_FATAL_FAILURE(this->start(VISUALIZER_NOTICE_TEST_PORT));
     unsigned rate_max = 20;
     uint16_t base = 0;
@@ -1417,27 +1427,36 @@ TEST_F(VisualizerOrdering, AFrameAfterAStreamEventWaitsForItsNotice) {
         const std::string notice = row.event == Event::CLEAR
                                        ? std::string("clear")
                                        : "started " + std::to_string(rate_max);
-        const int64_t display_us = platform_time_us() + VISUALIZER_LEAD_US;
-        if (row.event == Event::IN_PLACE_START && row.notice_late) {
-            this->send_frame_at(display_us, value(1));
-        }
-        ASSERT_TRUE(this->server->send_app_json(
-            row.event == Event::CLEAR ? std::string(R"({"type":"stream/clear","payload":{}})")
-                                      : stream_start_loudness_json(rate_max++)));
+        const std::string message = row.event == Event::CLEAR
+                                        ? std::string(R"({"type":"stream/clear","payload":{}})")
+                                        : stream_start_loudness_json(rate_max++);
 
         if (row.notice_late) {
-            this->send_frame_at(display_us, value(2));
-            if (row.event == Event::IN_PLACE_START) {
-                wait_until([&] { return this->log.logged(entry(1)); });
+            const bool sends_frame_1 = row.event == Event::IN_PLACE_START;
+            bool shown = false;
+            while (!shown) {
+                const int64_t display_us =
+                    platform_time_us() + (sends_frame_1 ? UPDATE_LEAD_US : VISUALIZER_LEAD_US);
+                if (sends_frame_1) {
+                    this->send_frame_at(display_us, value(1));
+                }
+                ASSERT_TRUE(this->server->send_app_json(message));
+                this->send_frame_at(display_us, value(2));
+                wait_until([&] {
+                    return platform_time_us() > display_us + VISUALIZER_MAX_DELIVERY_LAG_US &&
+                           this->idle();
+                });
+                // Read before the main loop can fire the notice, which frame 1 precedes.
+                shown = !sends_frame_1 || this->log.logged(entry(1));
+                pump_until(this->client(), [&] { return this->log.logged(notice); });
+                if (!shown) {
+                    this->settle();
+                }
             }
-            wait_until([&] {
-                return platform_time_us() > display_us + VISUALIZER_MAX_DELIVERY_LAG_US &&
-                       this->idle();
-            });
-            pump_until(this->client(), [&] { return this->log.logged(notice); });
             this->send_until_delivered(value(3));
             EXPECT_EQ(this->log.calls_through(entry(3)), expected);
         } else {
+            ASSERT_TRUE(this->server->send_app_json(message));
             this->send_until_delivered(value(2));
             EXPECT_EQ(this->log.calls_through(entry(2)), expected);
         }
@@ -1466,11 +1485,12 @@ TEST_F(VisualizerOrdering, StopEndsAWaitForANotice) {
 // on_visualizer_stream_end() or on_visualizer_stream_clear() until the drain thread has left the
 // frame callback it was in when the boundary arrived. Frame 1's callback blocks until the test
 // releases it, with frame 2, received before the boundary too, behind it; frame 2 is never
-// delivered. The teardowns (the role taken out of the active roles, the connection lost) owe the
-// end the same way. After a clear, frame 3 flows behind it. Whether the end has fired is read
-// once the main loop holds it (VisualizerRole::Impl::awaiting_drain), since no callback marks the
-// hold; a main loop that does not hold it fires it on that same pump. Each row connects a client
-// of its own, a teardown row's stream being gone, so the test takes about 400 ms a row.
+// delivered. Frame 1 is sent again until a copy arrives in time to block. The teardowns (the role
+// taken out of the active roles, the connection lost) owe the end the same way. After a clear,
+// frame 3 flows behind it. Whether the end has fired is read once the main loop holds it
+// (VisualizerRole::Impl::awaiting_drain), since no callback marks the hold; a main loop that does
+// not hold it fires it on that same pump. Each row connects a client of its own, a teardown row's
+// stream being gone, so the test takes about 400 ms a row.
 TEST_F(VisualizerOrdering, NoFrameCallbackFollowsItsStreamsEndOrClear) {
     enum class Boundary : uint8_t { END, CLEAR, DEACTIVATION, CONNECTION_LOSS };
     struct Row {
@@ -1489,10 +1509,11 @@ TEST_F(VisualizerOrdering, NoFrameCallbackFollowsItsStreamsEndOrClear) {
         this->finish();
         ASSERT_NO_FATAL_FAILURE(this->start(row.port));
         this->log.block_value = 1;
-        const int64_t display_us = platform_time_us() + VISUALIZER_LEAD_US;
-        this->send_frame_at(display_us, 1);
-        this->send_frame_at(display_us, 2);
-        wait_until([&] { return this->log.logged("enter 1"); });
+        while (!this->try_deliver(1, "enter 1")) {
+        }
+        this->send_frame_at(platform_time_us() + VISUALIZER_LEAD_US, 2);
+        InboundItemList& items = this->impl().drain_task->inbound.items();
+        wait_until([&] { return !items.is_empty(); });
 
         const std::string notice = row.boundary == Boundary::CLEAR ? "clear" : "end";
         switch (row.boundary) {
@@ -1525,30 +1546,30 @@ TEST_F(VisualizerOrdering, NoFrameCallbackFollowsItsStreamsEndOrClear) {
             EXPECT_EQ(this->log.calls_through(notice),
                       (std::vector<std::string>{"enter 1", "exit 1", "end"}));
         }
+        // Frame 2 is judged once the drain thread is idle, and stop() joins a callback it is in.
+        wait_until([&] { return this->idle(); });
+        this->client().stop();
         EXPECT_FALSE(this->log.logged("frame 2"));
     }
 }
 
 // The drain thread reports the boundary it has passed before every wait, including the wait of a
-// frame it holds for its notice, so a frame it takes past a boundary it has not reported is
-// delivered: the main loop holds a stream/end until the drain thread reports passing it, and the
-// fresh stream/start behind the end, whose notice the frame waits for, fires only after that. The
-// drain thread takes such a frame when the end, the start and the frame all arrive between its
-// report and its take, which the test stages deterministically: the drain thread returns a frame
-// stamped with a teardown generation the role has left (one handed before a teardown, taken
-// between cleanup()'s generation bump and its recall) inside its take, while the test thread,
-// playing the stopped protocol task, holds the ring's lock that return needs and queues the end,
-// the start and frame 4. The take resumes with frame 4. A drain thread reporting only before its
-// take would leave the end held, and frame 4 would wait out its lag bound and be dropped; frame
-// 5, handed after the start's notice and displayed after frame 4, follows it on the same thread,
-// so it marks frame 4's fate settled. No server runs: the primary clock is installed directly,
-// and frame 4 is displayed 250 ms ahead, so a slow main loop has that long to fire the notice.
-// Reached, since no public call stages this interleaving: the visualizer Impl's cleanup(),
-// handle_stream_start(), handle_stream_end(), handle_binary(), cleanup_generation and
+// frame it holds for its notice: the main loop holds a stream/end until the drain thread reports
+// passing it, and the fresh stream/start behind the end, whose notice the frame waits for, fires
+// only after that. The drain thread takes a frame past a boundary it has not reported when the end,
+// the start and the frame all arrive between its report and its take, which the test stages
+// deterministically: the drain thread returns a frame stamped with a teardown generation the role
+// has left (one handed before a teardown, taken between cleanup()'s generation bump and its recall)
+// inside its take, while the test thread, playing the stopped protocol task, holds the ring's lock
+// that return needs and queues the end, the start and frame 2. The take resumes with frame 2,
+// displayed an hour ahead. A drain thread reporting only before its take would leave the end and
+// the start's notice held for that hour, and hang the pump. No server runs: the primary clock is
+// installed directly. Reached, since no public call stages this interleaving: the visualizer Impl's
+// cleanup(), handle_stream_start(), handle_stream_end(), handle_binary(), cleanup_generation and
 // lifecycle_ordinal (the stamps of the frame handed through its drain list's hand_message()) and
 // its list's InboundConsumer::items(); and the host InboundRing::ring_'s mtx_.
-TEST(VisualizerDrainThread, AFrameTakenPastABoundaryItHasNotReportedIsDelivered) {
-    constexpr int64_t FRAME_LEAD_US = 250 * 1000;
+TEST(VisualizerDrainThread, AFrameHeldPastAnUnreportedBoundaryLetsItsEventsFire) {
+    constexpr int64_t FRAME_LEAD_US = 3600LL * 1000 * 1000;
     VisualizerOrderLog log;
     TestNetworkProvider network;
     SendspinClient client(make_config(0));
@@ -1566,20 +1587,13 @@ TEST(VisualizerDrainThread, AFrameTakenPastABoundaryItHasNotReportedIsDelivered)
     VisualizerRole::Impl& impl = *client.visualizer_->impl_;
     InboundConsumer& inbound = impl.drain_task->inbound;
     InboundRing& ring = *inbound.ring();
-    // A loudness frame of `value` displayed `lead_us` from now, received into a ring item.
-    const auto receive = [&ring](uint16_t value, int64_t lead_us) {
+    // A loudness frame of `value` displayed FRAME_LEAD_US from now, received into a ring item.
+    const auto receive = [&ring](uint16_t value) {
         std::vector<uint8_t> bytes{SENDSPIN_BINARY_VISUALIZER_LOUDNESS};
-        put_be64(bytes, platform_time_us() + lead_us);
+        put_be64(bytes, platform_time_us() + FRAME_LEAD_US);
         bytes.push_back(static_cast<uint8_t>(value >> 8));
         bytes.push_back(static_cast<uint8_t>(value & 0xFF));
         return receive_into_ring(ring, bytes, 0);
-    };
-    // The protocol task's dispatch of `message`, which returns the item the role did not take.
-    const auto hand = [&impl, &ring](InboundMessage message) {
-        impl.handle_binary(SENDSPIN_BINARY_VISUALIZER_LOUDNESS, message);
-        if (message.item != nullptr) {
-            ring.return_item(message.item);
-        }
     };
     const auto stream = [](uint16_t rate_max) {
         VisualizerStreamPayload payload;
@@ -1593,38 +1607,28 @@ TEST(VisualizerDrainThread, AFrameTakenPastABoundaryItHasNotReportedIsDelivered)
     client.loop();
     impl.handle_stream_start(stream(30));
     pump_until(client, [&] { return log.logged("started 30"); });
-    hand(receive(1, VISUALIZER_LEAD_US));
-    wait_until([&] { return log.logged("frame 1"); });
     log.clear();
 
-    log.block_value = 2;
-    hand(receive(2, VISUALIZER_LEAD_US));
-    wait_until([&] { return log.logged("enter 2"); });
-    InboundMessage stale = receive(3, VISUALIZER_LEAD_US);
-    ASSERT_TRUE(inbound.hand_message(stale,
-                                     {.data_len = 2,
-                                      .serial = impl.lifecycle_ordinal,
-                                      .type = SENDSPIN_BINARY_VISUALIZER_LOUDNESS,
-                                      .data_offset = 1 + BINARY_TIMESTAMP_SIZE},
-                                     impl.cleanup_generation.load() - 1));
-    InboundMessage frame = receive(4, FRAME_LEAD_US);
-
+    InboundMessage stale = receive(1);
+    InboundMessage frame = receive(2);
     {
         std::unique_lock<std::mutex> ring_lock(ring.ring_.mtx_);
-        log.release();
-        // Leaving frame 2's callback, the drain thread reports, then takes frame 3 and waits for
-        // the lock to return it.
+        ASSERT_TRUE(inbound.hand_message(stale,
+                                         {.data_len = 2,
+                                          .serial = impl.lifecycle_ordinal,
+                                          .type = SENDSPIN_BINARY_VISUALIZER_LOUDNESS,
+                                          .data_offset = 1 + BINARY_TIMESTAMP_SIZE},
+                                         impl.cleanup_generation.load() - 1));
+        // The drain thread takes frame 1 and waits for the lock to return it.
         wait_until([&] { return inbound.items().is_empty(); });
         impl.handle_stream_end();
         impl.handle_stream_start(stream(7));
-        hand(frame);
+        impl.handle_binary(SENDSPIN_BINARY_VISUALIZER_LOUDNESS, frame);
     }
+    ASSERT_EQ(frame.item, nullptr) << "the role refused frame 2";
     pump_until(client, [&] { return log.logged("started 7"); });
-    hand(receive(5, FRAME_LEAD_US));
-    pump_until(client, [&] { return log.logged("frame 5"); });
-    EXPECT_EQ(log.calls_through("frame 5"),
-              (std::vector<std::string>{"enter 2", "exit 2", "end", "started 7", "frame 4",
-                                        "frame 5"}));
+    EXPECT_EQ(log.calls_through("started 7"), (std::vector<std::string>{"end", "started 7"}));
+    EXPECT_GT(ring.quota(InboundHolder::VISUALIZER).outstanding(), 0U) << "frame 2 was dropped";
     client.stop();
 }
 
