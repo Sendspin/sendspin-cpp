@@ -46,15 +46,16 @@ TOTAL_RE = re.compile(r"^(\w+): (\d+) bytes from ")
 # A frame of --path: bytes, its qualifier, the function
 FRAME_RE = re.compile(r"^ +(\d+) (?:objdump entry|\S+) +(.+)$")
 # What a total leaves out: calls and frames the measurement cannot see or bound
-TABLE_GAP_RE = re.compile(r"^warning: ((?:edge (?:source|target)|extra frame) .* matches nothing)$")
+EXTRA_GAP_RE = re.compile(r"^warning: (extra frame .* matches nothing)$")
+EDGE_GAP_RE = re.compile(r"^warning: (edge (?:source|target) .* matches nothing)$")
 TASK_GAP_RE = re.compile(r"^  warning: (no (?:frame|fixed size) for .*)$")
-CYCLE_RE = re.compile(r"^  cycle (?:ON PATH|off path) +\d+ functions: (.*)$")
+CYCLE_RE = re.compile(r"^  cycle (?:ON PATH|off path) +\d+ functions, (\d+ calls: .*)$")
 DEFAULT_RE = re.compile(r"^static constexpr size_t (\w+_STACK_SIZE) = (\d+)U?;", re.MULTILINE)
 
 
 def read_result(path):
-    """The totals and deepest chains by task, and the gaps in the measurement."""
-    totals, chains, gaps = {}, {}, set()
+    """The totals and deepest chains by task, the extra frames not found, and the other gaps."""
+    totals, chains, extras, gaps = {}, {}, set(), set()
     chain, task = [], None
     for line in path.read_text().splitlines():
         if match := TOTAL_RE.match(line):
@@ -64,13 +65,21 @@ def read_result(path):
                 totals[task], chains[task] = total, chain
         elif match := FRAME_RE.match(line):
             chain.append(f"{match[1]:>5} {match[2]}")
-        elif match := TABLE_GAP_RE.match(line):
+        elif match := EXTRA_GAP_RE.match(line):
+            extras.add(match[1])
+        elif match := EDGE_GAP_RE.match(line):
             gaps.add(match[1])
         elif match := TASK_GAP_RE.match(line):
             gaps.add(f"{task}: {match[1]}")
         elif match := CYCLE_RE.match(line):
             gaps.add(f"{task}: recursion charged one pass: {match[1]}")
-    return totals, chains, gaps
+    return totals, chains, extras, gaps
+
+
+def by_level(found):
+    """Lines naming each entry of {level: entries} and the levels it was found at."""
+    return [f"{entry} (-{', -'.join(level for level in LEVELS if entry in found[level])})"
+            for entry in sorted(set().union(*found.values()))]
 
 
 def read_defaults(source):
@@ -138,8 +147,10 @@ def main():
                 diff = "\n".join(list(difflib.unified_diff(old, new, n=len(old), lineterm=""))[3:])
                 chain_diffs.setdefault(diff, []).append(f"{row} at -{level}")
 
-    gaps = {ref: set.union(*(results[ref, level][2] - results[other, level][2]
-                             for level in LEVELS))
+    # Both commits are measured with the same tables, so an extra frame can be missing from both
+    extras = by_level({level: results["head", level][2] for level in LEVELS})
+    gaps = {ref: by_level({level: results[ref, level][3] - results[other, level][3]
+                           for level in LEVELS})
             for ref, other in (("base", "head"), ("head", "base"))}
 
     report = ["### ESP task stacks", ""]
@@ -155,6 +166,9 @@ def main():
     for diff, where in chain_diffs.items():
         report += [f"<details><summary>Deepest chain: {', '.join(where)}</summary>", "",
                    "```diff", diff, "```", "", "</details>", ""]
+    if extras:
+        report += ["The after figures are too low: `tools/stack_usage/tasks.json` adds a frame "
+                   "that this build does not have:", "", "```text", *extras, "```", ""]
     for ref, meaning in (("base", "Gone with this change, and not fully counted in the before "
                           "figures"),
                          ("head", "New with this change, and not fully counted in the after "
@@ -162,7 +176,7 @@ def main():
         if gaps[ref]:
             report += [f"{meaning} (see \"Keeping the tables current\" in "
                        "`tools/stack_usage/README.md`):", "",
-                       "```text", *sorted(gaps[ref]), "```", ""]
+                       "```text", *gaps[ref], "```", ""]
     if stale:
         report += ["\"Current figures\" in `tools/stack_usage/README.md` does not match this "
                    f"measurement for: {'; '.join(stale)}.", ""]

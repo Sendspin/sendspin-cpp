@@ -414,7 +414,9 @@ def main():
                         mark = "ON PATH" if cycle in deepest_cycles else "off path"
                         names = ", ".join(graph.labels.get(c, c)[:60] for c in cycle[:4])
                         more = f", +{len(cycle) - 4} more" if len(cycle) > 4 else ""
-                        print(f"  cycle {mark:8s} {len(cycle):3d} functions: {names}{more}")
+                        calls = sum(len(graph.edges[c].intersection(cycle)) for c in cycle)
+                        print(f"  cycle {mark:8s} {len(cycle):3d} functions, {calls} calls: "
+                              f"{names}{more}")
                 reach = graph.reachable(root) if args.frameless or args.indirect else set()
                 if args.frameless or args.path:
                     frameless = sorted(

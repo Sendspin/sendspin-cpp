@@ -49,6 +49,11 @@ run_idf() { # PROJECT LOG ACTION...
     idf.py --no-ccache -C "$1" "${@:3}" > "$2" 2>&1 || { tail -n 50 "$2"; return 1; }
 }
 
+if [ -e "$COMPONENT/.git" ]; then
+    echo "$COMPONENT is a checkout, and would be deleted" >&2
+    exit 2
+fi
+
 measure() { # NAME COMMIT
     rm -rf "$COMPONENT"
     mkdir -p "$COMPONENT"

@@ -302,8 +302,6 @@
    "SendspinServerConnection::~SendspinServerConnection()"
   ],
   "void sendspin::SendspinConnection::close_silently(": [
-   "SendspinServerConnection::disconnect(",
-   "SendspinClientConnection::disconnect(",
    "SendspinServerConnection::close_transport_now(",
    "SendspinClientConnection::close_transport_now("
   ],
