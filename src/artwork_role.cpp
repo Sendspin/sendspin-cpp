@@ -52,6 +52,9 @@ static_assert(ARTWORK_PART_DATA_OFFSET == sendspin::INBOUND_ARTWORK_PART_HEADER_
 /// @brief Every channel's bit, the mask of a stream end's DISCARD marker
 static constexpr uint8_t ARTWORK_ALL_CHANNELS = (1U << sendspin::ARTWORK_MAX_SLOTS) - 1U;
 
+// Bounded in tools/stack_usage/README.md
+static constexpr size_t ARTWORK_THREAD_STACK_SIZE = 4096;
+
 // Decode thread command bit, signalled on its item list's flags (InboundItemList::signal())
 static constexpr uint32_t COMMAND_STOP = sendspin::InboundItemList::FIRST_CONSUMER_BIT;
 static_assert(COMMAND_STOP <= sendspin::InboundItemList::LAST_CONSUMER_BIT,
@@ -151,8 +154,8 @@ bool ArtworkRole::Impl::start(InboundRing* ring) {
     // So a restart inherits no command from the previous run.
     this->drain_task->inbound.items().clear_signals();
 
-    platform_configure_thread("SsArt", 4096, static_cast<int>(this->config.priority),
-                              this->config.psram_stack);
+    platform_configure_thread("SsArt", ARTWORK_THREAD_STACK_SIZE,
+                              static_cast<int>(this->config.priority), this->config.psram_stack);
     this->drain_task->drain_thread = std::thread(drain_thread_func, this);
     return true;
 }

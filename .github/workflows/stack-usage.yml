@@ -1,0 +1,115 @@
+---
+name: Stack usage
+
+# Measures the ESP task stacks of a pull request against its base and posts what changed (see
+# tools/stack_usage/README.md). A workflow of its own, so the path filter can skip it without the
+# required CI check waiting for it.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'include/**'
+      - 'src/**'
+      - 'cmake/**'
+      - 'CMakeLists.txt'
+      - 'Kconfig'
+      - 'idf_component.yml'
+      - 'tests/esp_idf/main/**'
+      - 'tools/stack_usage/**'
+      - '.github/workflows/stack-usage.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    name: Measure task stacks
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    # The ESP-IDF version the stack defaults are derived with
+    container: espressif/idf:v5.5.5
+    outputs:
+      report: ${{ steps.upload.outputs.artifact-id }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The pull request's merge commit and its parents; the first parent is the base
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Compare the task stacks with the base
+        run: |
+          # The container runs as root in a checkout the runner's user owns
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          . "$IDF_PATH/export.sh" > /dev/null
+          tools/stack_usage/compare.sh HEAD^1 HEAD build-stack
+
+      - name: Write the job summary
+        if: ${{ !cancelled() }}
+        run: |
+          if [ -f build-stack/report.md ]; then
+            cat build-stack/report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload the report
+        id: upload
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stack-report
+          path: build-stack/report.md
+          if-no-files-found: ignore
+          retention-days: 7
+
+  comment:
+    name: Comment on the pull request
+    needs: measure
+    # Also after a measurement that failed because a task does not fit. A fork's token is
+    # read-only, so its report stays in the job summary.
+    if: >-
+      ${{ !cancelled() && needs.measure.outputs.report != ''
+      && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    # The only job with a write token, so it checks out and runs nothing from the pull request:
+    # the report is text it posts.
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: stack-report
+          path: report
+
+      - name: Create or update the comment
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMENTS: repos/${{ github.repository }}/issues/${{ github.event.number }}/comments
+          COMMENT: repos/${{ github.repository }}/issues/comments
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          MARKER: <!-- stack-usage-report -->
+        run: |
+          cd report
+          # GitHub refuses a comment over 65536 characters
+          {
+            echo "$MARKER"
+            head -c 60000 report.md
+            printf '\nCommit %s, [run](%s)\n' "$HEAD_SHA" "$RUN_URL"
+          } > body.md
+          id=$(gh api --paginate "$COMMENTS" --jq '.[]
+            | select(.user.login == "github-actions[bot]" and (.body | startswith(env.MARKER)))
+            | .id' | head -n 1)
+          if [ -n "$id" ]; then
+            gh api --method PATCH "$COMMENT/$id" -F body=@body.md --silent
+          else
+            gh api --method POST "$COMMENTS" -F body=@body.md --silent
+          fi

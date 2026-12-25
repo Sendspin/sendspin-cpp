@@ -62,6 +62,8 @@ class Graph:
         self.edges = collections.defaultdict(set)
         # Functions given call targets by edges.json.
         self.patched = set()
+        # Functions the task being measured never runs (tasks.json's "without").
+        self.excluded = set()
 
     def load(self, build_dir):
         for root, _, files in os.walk(build_dir):
@@ -192,7 +194,8 @@ class Graph:
                     self.edges[src].update(dsts)
 
     def callees(self, sym):
-        return sorted(t for t in self.edges.get(sym, ()) if t != INDIRECT)
+        return sorted(t for t in self.edges.get(sym, ())
+                      if t != INDIRECT and t not in self.excluded)
 
     def reachable(self, root):
         seen, pending = set(), [root]
@@ -319,7 +322,8 @@ def main():
         "--frameless",
         action="store_true",
         help="list every reachable function with no measured frame that the ROM does not "
-        "provide: each counts as 0 bytes, so a missing .ci file under-reports silently",
+        "provide: each counts as 0 bytes, so a missing .ci file under-reports silently; and every "
+        "one whose frame (alloca, a variable-length array) counts only its fixed part",
     )
     parser.add_argument(
         "--cycles",
@@ -369,15 +373,33 @@ def main():
     for task, roots in tasks.items():
         if args.task and task not in args.task:
             continue
+        without, extra = [], {}
+        if isinstance(roots, dict):
+            without, extra = roots.get("without", []), roots.get("extra", {})
+            roots = roots["roots"]
+        extra_frames = []
+        for name, count in extra.items():
+            syms = graph.resolve(name)
+            if syms:
+                sym = max(syms, key=lambda s: graph.frames.get(s, 0))
+                extra_frames.append((count * graph.frames.get(sym, 0), count,
+                                     graph.labels.get(sym, sym)))
+            else:
+                print(f"warning: extra frame {name!r} of {task!r} matches nothing",
+                      file=sys.stderr)
+        graph.excluded = {sym for name in without for sym in graph.resolve(name)}
         for root_name in roots:
             for root in graph.resolve(root_name):
                 total, path = graph.deepest(root)
+                total += sum(frame for frame, _, _ in extra_frames)
                 print(f"{task}: {total} bytes from {graph.labels.get(root, root)[:80]}")
                 if args.path:
                     for sym in path:
                         frame = graph.frames.get(sym, 0)
                         kind = graph.qualifier.get(sym, "?")
                         print(f"  {frame:6d} {kind:14s} {graph.labels.get(sym, sym)[:120]}")
+                    for frame, count, label in extra_frames:
+                        print(f"  {frame:6d} {'extra':14s} {count} x {label[:114]}")
                 cycles = graph.cycles([root])
                 on_path = set(path)
                 deepest_cycles = [c for c in cycles if on_path.intersection(c)]
@@ -392,7 +414,9 @@ def main():
                         mark = "ON PATH" if cycle in deepest_cycles else "off path"
                         names = ", ".join(graph.labels.get(c, c)[:60] for c in cycle[:4])
                         more = f", +{len(cycle) - 4} more" if len(cycle) > 4 else ""
-                        print(f"  cycle {mark:8s} {len(cycle):3d} functions: {names}{more}")
+                        calls = sum(len(graph.edges[c].intersection(cycle)) for c in cycle)
+                        print(f"  cycle {mark:8s} {len(cycle):3d} functions, {calls} calls: "
+                              f"{names}{more}")
                 reach = graph.reachable(root) if args.frameless or args.indirect else set()
                 if args.frameless or args.path:
                     frameless = sorted(
@@ -400,6 +424,10 @@ def main():
                     )
                     for sym in frameless:
                         print(f"  warning: no frame for {sym}", file=sys.stderr)
+                    for sym in sorted(reach):
+                        if graph.qualifier.get(sym) == "dynamic":
+                            print(f"  warning: no fixed size for the frame of {sym}",
+                                  file=sys.stderr)
                     if frameless:
                         print(
                             f"  warning: {len(frameless)} reachable functions without a frame "

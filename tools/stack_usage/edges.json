@@ -187,6 +187,9 @@
    "noise_sha256_update"
   ],
   "pthread_task_func": [
+   "execute_native_thread_routine"
+  ],
+  "execute_native_thread_routine": [
    "sym:_State_impl.*ProtocolTask.*_M_runEv"
   ],
   "sendspin::HandshakeFrameResult sendspin::NoiseHandshake::on_text_frame(": [
@@ -302,8 +305,6 @@
    "SendspinServerConnection::~SendspinServerConnection()"
   ],
   "void sendspin::SendspinConnection::close_silently(": [
-   "SendspinServerConnection::disconnect(",
-   "SendspinClientConnection::disconnect(",
    "SendspinServerConnection::close_transport_now(",
    "SendspinClientConnection::close_transport_now("
   ],
