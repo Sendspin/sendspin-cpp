@@ -46,14 +46,14 @@ inline PersistedName encode_persisted_name(const FriendlyName& name) {
 
 /// @brief Decodes a stored name blob
 /// @return The name, viewing `blob`, or nullopt when its length byte is over
-///         MAX_FRIENDLY_NAME_BYTES or the name is not sendable (is_sendable_text()).
+///         MAX_FRIENDLY_NAME_BYTES or the name is not UTF-8.
 inline std::optional<std::string_view> decode_persisted_name(const PersistedName& blob) {
     const size_t length = blob[0];
     if (length > MAX_FRIENDLY_NAME_BYTES) {
         return std::nullopt;
     }
     const std::string_view name(reinterpret_cast<const char*>(blob.data() + 1), length);
-    if (!is_sendable_text(name)) {
+    if (!is_valid_utf8(name)) {
         return std::nullopt;
     }
     return name;

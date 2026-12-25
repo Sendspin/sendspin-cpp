@@ -77,10 +77,6 @@ using ServerName = InlineText<MAX_FRIENDLY_NAME_BYTES>;
 /// @brief The client's own name
 using FriendlyName = InlineText<MAX_FRIENDLY_NAME_BYTES>;
 
-/// @brief Whether `text` goes out in a JSON string as valid JSON and UTF-8: well-formed UTF-8 whose
-/// only control characters are the five JSON has a short escape for (\b \f \n \r \t)
-bool is_sendable_text(std::string_view text);
-
 /// @brief Role field values for binary message type bytes
 ///
 /// Bits 7-2 encode the role (upper 6 bits of the type byte); bits 1-0 encode
@@ -1239,6 +1235,15 @@ bool process_server_time_message(JsonObject root, ServerTimeMessage* time_msg);
 /// @param client_received When the reply arrived, on the client clock.
 void compute_time_exchange(const ServerTimeMessage& time_msg, int64_t client_sent,
                            int64_t client_received, int64_t* offset, int64_t* max_error);
+
+/// @brief Reads an integer field: a JSON number whose value has no fractional part, however it is
+/// written (48000, 48000.0, 48e3)
+///
+/// A number written with a fraction or an exponent is only as exact as ArduinoJson's parse: a value
+/// past 2^52 is rounded, one past about 4.5e14 loses its fraction, and an exponent on at most seven
+/// digits rounds to a float (1.764e15).
+/// @return nullopt for any other value, an absent one and one outside int64_t included.
+std::optional<int64_t> integer_from_wire(JsonVariantConst var);
 
 /// @brief Reads the `group_id` member of a group/update into `out` (messaging.md "group/update":
 /// 43 base64url characters, carried by every message)

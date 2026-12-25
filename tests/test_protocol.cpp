@@ -367,6 +367,9 @@ TEST(Protocol, ServerTimeTimestampsMustBeIntegers) {
     const Row rows[] = {
         {"Control: integer timestamps",
          R"({"client_transmitted":1000,"server_received":1500,"server_transmitted":1600})", true},
+        {"whole numbers written with a fraction",
+         R"({"client_transmitted":1000.0,"server_received":1500.0,"server_transmitted":1600.0})",
+         true},
         {"numeric string client_transmitted",
          R"({"client_transmitted":"1000","server_received":1500,"server_transmitted":1600})",
          false},
@@ -542,6 +545,7 @@ TEST(Protocol, StateObjectTimestampMustBeAnInteger) {
     };
     const Row rows[] = {
         {"Control: 64-bit integer timestamp", R"("timestamp":1700000000000000,)", true},
+        {"whole timestamp written with a fraction", R"("timestamp":7.0,)", true},
         {"missing timestamp", "", false},
         {"numeric string timestamp", R"("timestamp":"7",)", false},
         {"float timestamp", R"("timestamp":7.5,)", false},
@@ -585,6 +589,7 @@ TEST(Protocol, ColorObjectIsParsedIntoStateAndDropsANonIntegerColor) {
     };
     const Row rows[] = {
         {"Control: components in range", "[1,2,3]", true},
+        {"whole components written with a fraction or an exponent", "[1.0,2e1,-0.0]", true},
         {"non-integer component", R"([10,"x",30])", false},
     };
 
@@ -652,24 +657,6 @@ TEST(Protocol, PlayerCommandBooleanStrictness) {
     auto int_bool = parse_player_command(R"({"command":"mute","mute":1})");
     ASSERT_TRUE(int_bool.has_value());
     EXPECT_FALSE(int_bool->mute.has_value());  // integer 1 is not a JSON boolean -> dropped
-}
-
-// Integer fields reject a float representation, even one with an integral value.
-TEST(Protocol, PlayerCommandRejectsFloatForInteger) {
-    // Control: an integer is applied.
-    auto valid = parse_player_command(R"({"command":"set_output_delay","output_delay_ms":250})");
-    ASSERT_TRUE(valid.has_value());
-    ASSERT_TRUE(valid->output_delay_ms.has_value());
-    EXPECT_EQ(valid->output_delay_ms.value(), 250);
-
-    auto fractional = parse_player_command(R"({"command":"set_output_delay","output_delay_ms":12.5})");
-    ASSERT_TRUE(fractional.has_value());
-    EXPECT_FALSE(fractional->output_delay_ms.has_value());
-
-    auto integral_float =
-        parse_player_command(R"({"command":"set_output_delay","output_delay_ms":12.0})");
-    ASSERT_TRUE(integral_float.has_value());
-    EXPECT_FALSE(integral_float->output_delay_ms.has_value());
 }
 
 // roles/player/v1.md "server/command player object": the object is judged by its `command` first.
@@ -745,6 +732,7 @@ TEST(Protocol, StreamStartRejectsOutOfRangeRequiredScalar) {
     };
     const Row rows[] = {
         {"Control: in range", "44100", "2", "16", true},
+        {"whole numbers written with a fraction or an exponent", "48e3", "2.0", "16.0", true},
         {"channels past uint8_t", "44100", "300", "16", false},
         {"zero channels", "44100", "0", "16", false},
         {"zero sample rate", "0", "2", "16", false},
@@ -778,12 +766,12 @@ TEST(Protocol, StreamStartRejectsOutOfRangeRequiredScalar) {
 }
 
 // roles/player/v1.md "Codec framing": a FLAC codec_header is required and carries the fLaC marker
-// followed by the STREAMINFO block, in standard Base64, so the parse accepts exactly that
-// (with STREAMINFO marked as the last metadata block) and decodes it. pcm carries none, and a
-// header beside it is not read.
+// followed by the STREAMINFO block, in standard Base64, so the parse accepts exactly that and
+// decodes it, with STREAMINFO marked as the last metadata block whether or not the server marked
+// it. pcm carries none, and a header beside it is not read.
 TEST(Protocol, StreamStartFlacCodecHeaderMustBeMarkerAndStreamInfo) {
-    // What the control row's header decodes to: fLaC, a last STREAMINFO block header of length
-    // 34, and a 48 kHz stereo 16-bit STREAMINFO.
+    // What the accepted flac headers decode to: fLaC, a last STREAMINFO block header of length 34,
+    // and a 48 kHz stereo 16-bit STREAMINFO.
     constexpr FlacCodecHeader DECODED = {'f',  'L',  'a',  'C',  0x80, 0x00, 0x00, 0x22, 0x10,
                                          0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
                                          0x0b, 0xb8, 0x02, 0xf0};
@@ -805,7 +793,7 @@ TEST(Protocol, StreamStartFlacCodecHeaderMustBeMarkerAndStreamInfo) {
         {"the marker misspelled", "flac",
          R"("ZkxBQ4AAACIQABAAAAAAAAAAC7gC8AAAAAAAAAAAAAAAAAAAAAAAAAAA")", false},
         {"STREAMINFO not marked last", "flac",
-         R"("ZkxhQwAAACIQABAAAAAAAAAAC7gC8AAAAAAAAAAAAAAAAAAAAAAAAAAA")", false},
+         R"("ZkxhQwAAACIQABAAAAAAAAAAC7gC8AAAAAAAAAAAAAAAAAAAAAAAAAAA")", true},
         {"a block type other than STREAMINFO", "flac",
          R"("ZkxhQ4EAACIQABAAAAAAAAAAC7gC8AAAAAAAAAAAAAAAAAAAAAAAAAAA")", false},
         {"a block length other than 34", "flac",
@@ -1049,7 +1037,8 @@ TEST(Protocol, StreamEndAndClearRolesParse) {
 }
 
 // messaging.md "stream/clear": `from_timestamp` is an optional signed server clock time; one that
-// is present but not an integer is malformed and rejects the message.
+// is present but not an integer is malformed and rejects the message. The rows also stand for how
+// integer_from_wire() reads any integer field: by the number's value, however it is written.
 TEST(Protocol, StreamClearFromTimestampParse) {
     struct Row {
         const char* payload;
@@ -1061,8 +1050,13 @@ TEST(Protocol, StreamClearFromTimestampParse) {
         {R"({"from_timestamp":null})", true, std::nullopt},
         {R"({"from_timestamp":1700000000123456})", true, 1700000000123456},  // Control
         {R"({"from_timestamp":-5})", true, -5},
+        {R"({"from_timestamp":48000.0})", true, 48000},
+        {R"({"from_timestamp":1e3})", true, 1000},
+        {R"({"from_timestamp":-0.0})", true, 0},
+        {R"({"from_timestamp":1700000000123457.0})", true, 1700000000123457},  // Needs a double
         {R"({"from_timestamp":"12"})", false, std::nullopt},
         {R"({"from_timestamp":1.5})", false, std::nullopt},
+        {R"({"from_timestamp":9223372036854775808})", false, std::nullopt},  // 2^63
     };
     for (const Row& row : rows) {
         SCOPED_TRACE(row.payload);
@@ -1157,6 +1151,23 @@ TEST(Protocol, ServerHelloRequiresName) {
     EXPECT_EQ(ok.name.view(), "srv");
 }
 
+// messaging.md "server/hello" and "group/update": the names are plain text (README.md
+// "Definitions"), read with every control character replaced.
+TEST(Protocol, ServerAndGroupNamesLoseTheirControlCharacters) {
+    JsonDocument doc;
+    JsonObject root;
+    ASSERT_TRUE(parse(R"({"payload":{"name":"a\u0000b\u009b","group_name":"c\n\u007fd",)"
+                      R"("group_id":"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN-_0"}})",
+                      doc, root));
+    ServerHelloMessage hello;
+    ASSERT_EQ(process_server_hello_message(root, &hello), ParseOutcome::PARSED);
+    EXPECT_EQ(hello.name.view(), "a b  ");
+    GroupUpdateMessage update;
+    ASSERT_TRUE(process_group_update_message(root, &update));
+    ASSERT_TRUE(update.group.group_name.has_value());
+    EXPECT_EQ(update.group.group_name->view(), "c  d");
+}
+
 // messaging.md "Out-of-range values": a field value outside the fixed range or length limit its
 // definition gives is a protocol error the client closes the connection on. Each limit has a
 // Control row at it and a row past it.
@@ -1236,9 +1247,16 @@ TEST(Protocol, ValuesOutsideTheirLimitsAreRejected) {
          state("color", R"({"timestamp":1,"primary":[255,0,0]})"), P},
         {"color component 256", color, state("color", R"({"timestamp":1,"primary":[256,0,0]})"),
          R},
+        {"output_delay_ms 1e19", player_command,
+         command(R"({"command":"set_output_delay","output_delay_ms":1e19})"), R},
+        {"output_delay_ms -1e19", player_command,
+         command(R"({"command":"set_output_delay","output_delay_ms":-1e19})"), R},
+        {"color component 256.0", color,
+         state("color", R"({"timestamp":1,"primary":[256.0,0,0]})"), R},
         {"color of four components", color,
          state("color", R"({"timestamp":1,"primary":[1,2,3,4]})"), R},
         {"Control: track 1", metadata, state("metadata", R"({"timestamp":1,"track":1})"), P},
+        {"track 1e19", metadata, state("metadata", R"({"timestamp":1,"track":1e19})"), P},
         {"track 0", metadata, state("metadata", R"({"timestamp":1,"track":0})"), R},
         {"Control: a 64-byte server name, 8 languages, one of 35 bytes", hello,
          server_hello(std::string(MAX_FRIENDLY_NAME_BYTES, 'n'), eight_tags), P},
@@ -2817,51 +2835,10 @@ TEST(Protocol, ServerCommandSourceValidation) {
     }
 }
 
-// is_sendable_text(): the JSON writer sends the text as valid JSON and UTF-8. Of the control
-// characters, it escapes the five JSON has a short escape for and passes the others through raw.
-TEST(Protocol, SendableTextIsUtf8WithOnlyShortEscapedControlCharacters) {
-    struct Row {
-        const char* name;
-        std::string text;
-        bool sendable;
-    };
-    const Row rows[] = {
-        {"Control: plain text", "Kitchen", true},
-        {"multi-byte UTF-8", "K\xC3\xBC"
-                             "che",
-         true},
-        {"the five short escapes", "\b\f\n\r\t", true},
-        {"a quote and a backslash", "\"\\", true},
-        {"a control character without a short escape", "a\x01"
-                                                       "b",
-         false},
-        {"the last control character", "a\x1F", false},
-        {"NUL", std::string("a\0b", 3), false},
-        {"a lone lead byte at the end", "Kitchen\xC3", false},
-        {"an overlong form", "\xC0\x80", false},
-    };
-    for (const Row& row : rows) {
-        SCOPED_TRACE(row.name);
-        EXPECT_EQ(is_sendable_text(row.text), row.sendable);
-        if (!row.sendable) {
-            continue;
-        }
-        JsonDocument doc;
-        doc["name"] = row.text;
-        std::string out;
-        serializeJson(doc, out);
-        EXPECT_TRUE(is_valid_utf8(out));
-        // Minified, so any byte below 0x20 would be a raw control character.
-        EXPECT_TRUE(std::none_of(out.begin(), out.end(),
-                                 [](char c) { return static_cast<unsigned char>(c) < 0x20; }))
-            << out;
-    }
-}
-
 // messaging.md "server/command": the client object's set_name carries the new name, plain text of
 // at most 64 bytes in UTF-8. A longer one is a protocol error (messaging.md "Out-of-range
 // values"); a client object that is malformed or names a command this client does not know is
-// ignored, and so is a name the client could not send back (is_sendable_text()).
+// ignored.
 TEST(Protocol, ServerCommandClientValidation) {
     const std::string longest(MAX_FRIENDLY_NAME_BYTES, 'n');
     const auto set_name = [](const std::string& name_json) {
@@ -2878,12 +2855,10 @@ TEST(Protocol, ServerCommandClientValidation) {
         {"a name at the cap", set_name('"' + longest + '"'), ClientCommandOutcome::SET_NAME,
          longest},
         {"an empty name", set_name(R"("")"), ClientCommandOutcome::SET_NAME, ""},
-        {"a name with a tab", set_name(R"("Living\troom")"), ClientCommandOutcome::SET_NAME,
-         "Living\troom"},
+        {"control characters, replaced", set_name(R"("Living\u0001room\t\u009b")"),
+         ClientCommandOutcome::SET_NAME, "Living room   "},
         {"a name over the cap", set_name('"' + longest + "n\""), ClientCommandOutcome::REJECTED,
          ""},
-        {"a name with a control character JSON has no short escape for",
-         set_name(R"("Living\u0001room")"), ClientCommandOutcome::NONE, ""},
         {"a name that is not a string", set_name("5"), ClientCommandOutcome::NONE, ""},
         {"set_name without a name", R"({"client":{"command":"set_name"}})",
          ClientCommandOutcome::NONE, ""},

@@ -165,14 +165,15 @@ public:
 // Helpers shared by handshake tests
 // ============================================================================
 
-/// Build and return `server/init` JSON for the given server_id and version. `type` is a
-/// parameter so a test can send the same payload under another envelope type.
-inline std::string make_server_init(const std::string& server_id, int version = 1,
+/// Build and return `server/init` JSON for the given server_id and version, a number as JSON
+/// writes it. `type` is a parameter so a test can send the same payload under another envelope
+/// type.
+inline std::string make_server_init(const std::string& server_id, const char* version = "1",
                                     std::string_view type = "server/init") {
     JsonDocument doc;
     doc["type"] = type;
     doc["payload"]["server_id"] = server_id;
-    doc["payload"]["version"] = version;
+    doc["payload"]["version"] = serialized(version);
     std::string out;
     serializeJson(doc, out);
     return out;

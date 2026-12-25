@@ -76,8 +76,7 @@ name even if its write was rejected; one with a different provider loads the nam
 A server can rename the client only once it has activated a role the client supports (one of
 `config.application_roles` included), and only on a paired session once the client holds a pairing
 record (see [Paired Sessions](#paired-sessions)); any other `set_name` is ignored. Where it is
-offered, a name over 64 bytes closes the connection (messaging.md "Out-of-range values"), and one
-holding a control character other than `\b`, `\f`, `\n`, `\r` and `\t` is ignored.
+offered, a name over 64 bytes closes the connection (messaging.md "Out-of-range values").
 
 With the setting in effect, `start()` fails when `client/hello` would not fit its 16384 bytes with
 the longest name a server can set.
@@ -268,19 +267,19 @@ Every string the library hands you from a server is that server's own text: `Tra
 fields (`artwork_url` among them), `GroupState::group_name`, `ServerInformation::name`, a name a
 server set (`SendspinClient::name()`, `on_name_changed()`) and, with the message trace, each traced
 message's `plaintext`. With unpaired access on, any server on the network can send it. The library
-bounds each field and checks that it is UTF-8, but does not filter its characters, so it may hold
-control characters (ESC, CR, LF, the C1 controls such as U+009B) and embedded NULs. Before you use
-one:
+bounds each field and checks that it is UTF-8, except `plaintext`, which is traced as it arrived. In
+the others, `artwork_url` aside, it also replaces each control character with a space (U+0000-U+001F
+and U+007F) or two (U+0080-U+009F), but it escapes nothing. Before you use one:
 
-- Escape it before writing it to a terminal or a log. Written as it is, an ESC or a C1 CSI starts
-  an escape sequence that can recolor or rewrite earlier output, set the window title, write the
+- Escape it for whatever shows it: HTML-escape it for a web page, never act on links or markup in
+  it, and drop or replace what a display cannot draw.
+- Escape `artwork_url` and `plaintext` before writing them to a terminal or a log: they may hold
+  control characters and embedded NULs. Written as it is, an ESC or a C1 CSI (U+009B) starts an
+  escape sequence that can recolor or rewrite earlier output, set the window title, write the
   clipboard or plant a link, and a CR or LF forges a log line of its own. Replace every C0 control,
   DEL and C1 control with a visible form such as `\x1b`, as `escape_for_terminal()` in
-  `examples/common/terminal_text.h` does. Escape for whatever else shows it too: HTML-escape it for
-  a web page, and drop or replace what a display cannot draw.
-- Treat each view as length-delimited bytes, not a C string. An embedded NUL cuts a `c_str()`
-  short, and a `%s` or `%.*s` stops at it whatever its precision: escape the whole view first
-  (the NUL becomes `\x00`), then print the escaped text with `%.*s` and its size.
+  `examples/common/terminal_text.h` does, and only then print with `%.*s`, which stops at a NUL.
+- Treat each view as length-delimited bytes, not a C string: no NUL need follow it.
 - Check `artwork_url` before fetching it: accept only the schemes you fetch (`http`, `https`) and
   only a host you expect, such as the server's own address. Otherwise a server can point the device
   at any host it can reach, a router's or another device's admin page among them. Turn redirects
@@ -920,7 +919,7 @@ client.stop();
 
 ## Stopping and Restarting
 
-`stop()` is synchronous: when it returns the client is fully stopped. It sends a `client/goodbye` (reason `shutdown`) to every peer and closes each connection right behind its goodbye (a peer whose WebSocket upgrade completes after `stop()` has begun is closed without one). It does not wait for a queued goodbye to be written: the host transports and the ESP outbound connection send synchronously, and the ESP server writes each queued goodbye before the close queued behind it. It then closes the server and every connection still open, joins the role threads, resets every role, and delivers the roles' clear callbacks (`on_stream_end()`, `on_image_clear()`, `on_visualizer_stream_end()`, `on_metadata_clear()`, `on_controller_state_clear()`, `on_color_clear()`, `on_streaming_stopped()`) before returning. An open source stream is ended with `client-stream/end` ahead of its connection's goodbye, except inside a re-handshake's quiet window (connection.md "Re-handshake"): there the end waits for a `server/activate` a stopping client never receives, so the goodbye alone ends the stream. It is a no-op on a stopped client. `is_started()` reports the state, and while stopped `loop()` only frees an outbound attempt `stop()` left connecting (below).
+`stop()` is synchronous: when it returns the client is fully stopped. It sends a `client/goodbye` (reason `shutdown`) to every peer and closes each connection right behind its goodbye (a peer that has not completed the Noise handshake is closed without one). It does not wait for a queued goodbye to be written: the host transports and the ESP outbound connection send synchronously, and the ESP server writes each queued goodbye before the close queued behind it. It then closes the server and every connection still open, joins the role threads, resets every role, and delivers the roles' clear callbacks (`on_stream_end()`, `on_image_clear()`, `on_visualizer_stream_end()`, `on_metadata_clear()`, `on_controller_state_clear()`, `on_color_clear()`, `on_streaming_stopped()`) before returning. An open source stream is ended with `client-stream/end` ahead of its connection's goodbye, except inside a re-handshake's quiet window (connection.md "Re-handshake"): there the end waits for a `server/activate` a stopping client never receives, so the goodbye alone ends the stream. It is a no-op on a stopped client. `is_started()` reports the state, and while stopped `loop()` only frees an outbound attempt `stop()` left connecting (below).
 
 Restarting is `start()` again; start, stop, and start again can be repeated indefinitely, and a restarted client begins with no connection, no group state, and no role state from before the stop.
 
@@ -1543,7 +1542,7 @@ X25519 keypair and read back via `client.client_id()` after `start()`.
 | `protocol_task_stack_size` | `size_t` | `7680` | Protocol task stack size in bytes (ESP-IDF only). Every Noise handshake (including the in-band re-handshake after pairing, with its X25519 crypto), the pairing exchange (CPace and SHA-512), the JSON parse, the role handlers and every send run on this task. Derived as for `httpd_stack_size`. Values below the default are clamped up to it with a warning. |
 | `server_port` | `uint16_t` | `8928` | WebSocket server port |
 | `accept_inbound_connections` | `bool` | `true` | Whether to run the WebSocket server that servers connect to. `false` leaves `connect_to()` as the only way a server reaches the client, for a client that dials one configured server and must not be reachable by any other; `server_port` is then unused. |
-| `server_max_connections` | `uint8_t` | `4` | Maximum simultaneous WebSocket connections (one established, two unproven, and one spare so a surplus peer can be rejected with a goodbye); at most 7 on ESP, where a larger value is clamped |
+| `server_max_connections` | `uint8_t` | `4` | Maximum simultaneous WebSocket connections (one established, two unproven, and one spare so a surplus peer can be closed at once); at most 7 on ESP, where a larger value is clamped |
 | `httpd_ctrl_port` | `uint16_t` | `0` | ESP-IDF httpd control port; `0` uses `ESP_HTTPD_DEF_CTRL_PORT + 1` to avoid conflict with the web_server component |
 | `time_burst_size` | `uint8_t` | `8` | Number of messages per time sync burst. Below `SendspinClientConfig::MIN_BURST_SIZE` (8) makes `start()` fail. |
 | `time_burst_interval_ms` | `int64_t` | `9000` | Milliseconds from the start of one time sync burst to the start of the next. Each message waits for its reply at most `time_burst_interval_ms / (time_burst_size + 1)` (1000 by default), less once late ticks have eaten into the time left before the next burst, before the next is sent. A reply that does not arrive within its wait, or a message the connection does not send, ends the burst without a measurement (messaging.md "Clock Synchronization" feeds the filter only from a burst with every reply), and the next burst then starts after that wait rather than on its schedule, doubling with each such burst in a row until the schedule is sooner and back to one wait after a burst with every reply; a burst still running when the next starts ends there. At most `time_burst_size` or above `SendspinClientConfig::MAX_BURST_INTERVAL_MS` (9000) makes `start()` fail: a burst's first message waits for the main loop's high-performance grant, so a burst starts up to one `loop()` period late, and the cap leaves that a second under messaging.md "Clock Synchronization"'s 10-second spacing (`MAX_BURST_SPACING_MS`). |
@@ -1567,7 +1566,7 @@ Configuration passed to `client.add_player()`.
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `audio_formats` | `std::vector<AudioSupportedFormatObject>` | `{}` | Audio formats the player supports, in priority order; advertised to the server during the hello handshake. Each `stream/start` must name one of them (`bit_depth` aside for Opus), and a FLAC one carry a STREAMINFO that describes it (a narrower depth in the same whole bytes counts); the player refuses any other and ends the stream it would have replaced. Must list at least one `FLAC` or `PCM` entry, the codecs every server supports; `OPUS` may be listed in addition when the build has the Opus decoder (`SENDSPIN_ENABLE_OPUS`). Every entry needs 1 to 8 `channels` (1 or 2 for `OPUS`) and a `sample_rate` (8000, 12000, 16000, 24000, or 48000 for `OPUS`), and a `FLAC` or `PCM` entry a `bit_depth` of 1 to 32. `start()` fails and logs otherwise. |
-| `audio_buffer_capacity` | `size_t` | `1000000` | Bytes of the shared inbound ring the player may hold as encoded audio (its quota; the ring is sized to include it). Each chunk is charged its stored size, so the client advertises the share that holds encoded frames at the smallest chunk size (2/3 of it) to the server; a server filling that share with frames under 144 bytes overruns the quota, and the excess is dropped with a warning. The advertised value is at most the ring's largest item so that any single chunk the server may send fits (623,808 bytes with the default ring, below the 666,666-byte share). The ring also holds the traffic that arrives while the oldest chunk is held (`derive_inbound_ring_bytes()` in `src/inbound_ring.h`), so the default quota yields a 1,247,696-byte ring; a visualizer's frame rate and the artwork channels' images add to it (1,646,768 bytes with one 128 KB artwork channel). Larger buffers absorb more jitter at the cost of memory. While the oldest chunk is held, the control messages and time replies have only that pass-through allowance; a sync task stalled in `on_audio_output()` or a server far over the advertised buffer can exhaust it, and an exhausted ring closes the connection with "ring pinned behind held items" ([The Inbound Ring](internals.md#the-inbound-ring)). |
+| `audio_buffer_capacity` | `size_t` | `1000000` | Bytes of the shared inbound ring the player may hold as encoded audio (its quota; the ring is sized to include it). Each chunk is charged its stored size, so the client advertises the share that holds encoded frames at the smallest chunk size (2/3 of it) to the server; a server filling that share with frames under 144 bytes overruns the quota, and the excess is dropped with a warning. The advertised value is at most the ring's largest item so that any single chunk the server may send fits (623,808 bytes with the default ring, below the 666,666-byte share). The ring also holds the traffic that arrives while the oldest chunk is held (`derive_inbound_ring_bytes()` in `src/inbound_ring.h`), so the default quota yields a 1,247,696-byte ring; a visualizer's frame rate and the artwork channels' images add to it (1,646,768 bytes with one 128 KB artwork channel). Larger buffers absorb more jitter at the cost of memory; below 2 bytes there is no share to advertise, and `start()` fails and logs. While the oldest chunk is held, the control messages and time replies have only that pass-through allowance; a sync task stalled in `on_audio_output()` or a server far over the advertised buffer can exhaust it, and an exhausted ring closes the connection with "ring pinned behind held items" ([The Inbound Ring](internals.md#the-inbound-ring)). |
 | `fixed_delay_us` | `int32_t` | `0` | Fixed platform-level delay offset in microseconds (e.g., a known I2S pipeline delay). Applied on top of the user-adjustable output delay. |
 | `initial_output_delay_ms` | `uint16_t` | `0` | Initial value for the user-adjustable output delay in milliseconds. Overridden by the persisted value if a `SendspinPersistenceProvider` is set. A value over 5000 is clamped to 5000, as `update_output_delay()` does. |
 | `extra_startup_silence_ms` | `uint16_t` | `50` | Extra silence inserted at stream start, after the first playback notification and before the first decoded chunk reaches the sink. Added on top of the initial-sync priming silence to give the decode pipeline more slack to stay ahead of the sink, preventing the initial-playback stutter caused by the decoder briefly falling behind. Larger values trade a longer startup delay for more underflow protection; set to `0` to disable. |
@@ -1613,10 +1612,10 @@ Each entry in `preferred_formats` is an `ImageSlotPreference`. The slot/channel 
 
 | Field | Type | Description |
 |---|---|---|
-| `source` | `SendspinImageSource` | Image source (`ALBUM` or `ARTIST`) |
+| `source` | `SendspinImageSource` | Image source (`ALBUM` or `ARTIST`, or `NONE` for no image) |
 | `format` | `SendspinImageFormat` | Image format (`JPEG` or `PNG`) |
-| `width` | `uint16_t` | Desired image width in pixels |
-| `height` | `uint16_t` | Desired image height in pixels |
+| `width` | `uint16_t` | Desired image width in pixels, at least 1 unless `source` is `NONE`; `start()` fails and logs otherwise |
+| `height` | `uint16_t` | Desired image height in pixels, with the same minimum |
 | `require_frame_done` | `bool` | Opt-in back-pressure gate (default `false`). When set, the role delivers at most one un-acked frame or clear at a time for this slot; the consumer must call `ArtworkRole::frame_done(slot)` to release the gate. See [ArtworkRoleListener](#artworkrolelistener). |
 | `display_offset_ms` | `int32_t` | Shifts the display deadline (default `0`). Positive fires `on_image_display()` earlier (mirroring `PlayerRoleConfig::fixed_delay_us`), negative delays it; lets a cross-fade straddle the track boundary. |
 | `max_image_bytes` | `uint32_t` | Largest encoded image this channel holds, in bytes (default 128 KiB). A larger image is refused: the transfer is followed to its end with its bytes dropped and the channel keeps what it was showing. The role holds one assembly buffer of this size per configured channel from `start()` to `stop()`, which an image waits in while a `require_frame_done` channel's last delivery is un-acked, and the inbound ring reserves one image of this size per channel in flight, sent in parts of at least 4,096 bytes (the reference server sends maximal parts of 65,517 bytes): the quota charges each part its stored size, so an image split into smaller parts can exceed it and is dropped while the decode thread is busy. That quota is one image: a second image for the channel arriving behind a complete one still queued while the decode thread is inside a long `on_image_decode()` is dropped, and the channel keeps its current image until the server's next one. A third image arriving while `on_image_decode()` is still inside the first one is dropped the same way, but with no hold window of 30 s or more (artwork alone, or a visualizer holding under 30 s) its refused parts stay pinned behind the queued image, so a stall long enough for time replies and state to arrive behind them can exhaust the ring and close the connection; that takes a callback blocked for about two image cadences or track skips faster than the ring's budget. `0` holds nothing at all. |
@@ -1646,7 +1645,7 @@ Configuration passed to `client.add_visualizer()`.
 | Field | Type | Description |
 |---|---|---|
 | `types` | `std::vector<VisualizerDataType>` | Data stream types to receive (`BEAT`, `LOUDNESS`, `F_PEAK`, `SPECTRUM`, `PEAK`); may be empty to request none. A type a stream serves outside them is dropped |
-| `rate_max` | `uint16_t` | Maximum periodic frames per second; set to the display refresh rate. Must be positive when `types` is non-empty, or `SendspinClient::start()` fails |
+| `rate_max` | `uint16_t` | Maximum periodic frames per second; set to the display refresh rate. At least 1, even when `types` is empty, or `SendspinClient::start()` fails |
 | `spectrum` | `std::optional<VisualizerSpectrumConfig>` | Spectrum analysis parameters; required when `SPECTRUM` is in `types`, or `SendspinClient::start()` fails |
 
 `VisualizerSpectrumConfig` fields:
@@ -1771,7 +1770,7 @@ These represent commands the server can send to the player. The player advertise
 | `USER_REQUEST` | User requested disconnect |
 | `UNAUTHORIZED` | Server declared activities or roles the session does not permit, or its pairing record was revoked |
 | `PAIRING_REQUIRED` | Server requested playback but the client requires pairing first |
-| `CONCURRENT_ATTEMPT` | Incoming connection rejected because the admitted one keeps its place, or because too many others are still being set up. Distinct from the same-named `SendspinPairAbortReason`, which is specific to pairing |
+| `CONCURRENT_ATTEMPT` | Incoming connection rejected because the admitted one keeps its place. Distinct from the same-named `SendspinPairAbortReason`, which is specific to pairing |
 | `UNPAIRED` | Server unpaired this device via `server/unpair` |
 
 ### SendspinPlaybackState

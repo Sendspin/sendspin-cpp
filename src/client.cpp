@@ -722,8 +722,8 @@ PairingUiSnapshot SendspinClient::close_transports() {
     this->connection_manager_->close_admission();
 
     // 3. The protocol task: its final tick acts on the commands queued and the requests posted
-    //    so far (refusing every accept with a shutdown goodbye), runs the shutdown pass (detach
-    //    every connection, goodbye and close each with reason shutdown), then the join.
+    //    so far (refusing every accept), runs the shutdown pass (detach every connection, send
+    //    those past their Noise handshake a shutdown goodbye, close each), then the join.
     this->protocol_task_->stop();
 
     // 4. Close every released outbound connection still parked for reaping, and stop the
@@ -1635,18 +1635,10 @@ bool SendspinClient::withholds_paired_only_commands(const SendspinConnection& co
     return conn.get_psk_category() != PskCategory::LONG_TERM && this->record_store_->has_records();
 }
 
-void SendspinClient::note_records_changed(bool had_records) {
-    if (this->record_store_->has_records() == had_records) {
-        return;
-    }
-    // Only an unpaired session's paired-only commands change: set_output_delay where it owns the
-    // active player (roles/player/v1.md "Output delay"), and set_name.
+void SendspinClient::note_records_changed() {
     this->connection_manager_->for_each_admitted([this](AdmittedEntry& entry) {
-        SendspinConnection* conn = entry.conn.get();
-        if (conn->get_psk_category() != PskCategory::LONG_TERM &&
-            (this->connection_manager_->owns_role(conn, SendspinRole::PLAYER) ||
-             this->listing_stale(*conn))) {
-            this->publish_client_state(conn);
+        if (this->listing_stale(*entry.conn)) {
+            this->publish_client_state(entry.conn.get());
         }
     });
 }
@@ -1678,7 +1670,24 @@ bool SendspinClient::takes_set_name(const SendspinConnection& conn) const {
 
 bool SendspinClient::listing_stale(const SendspinConnection& conn) const {
     const AdmittedEntry* entry = this->connection_manager_->find_admitted(&conn);
-    return entry != nullptr && entry->set_name_listed != this->offers_set_name(conn);
+    if (entry == nullptr) {
+        return false;
+    }
+    if (entry->set_name_listed != this->offers_set_name(conn)) {
+        return true;
+    }
+    // The player's commands count only where client/state carries the player object
+    // (publish_client_state()).
+    const std::optional<ClientStateMessage>& client_state = this->task_state_->client_state;
+    if (!client_state.has_value() || !client_state->player.has_value() ||
+        !this->connection_manager_->owns_role(&conn, SendspinRole::PLAYER)) {
+        return false;
+    }
+    EnumSet<SendspinPlayerCommand> offered = client_state->player->supported_commands;
+    if (this->withholds_paired_only_commands(conn)) {
+        withhold_paired_only_commands(offered);
+    }
+    return entry->player_commands_listed != offered;
 }
 
 void SendspinClient::handle_set_name(std::string_view name) {
@@ -1781,7 +1790,8 @@ void SendspinClient::load_name() {
     if (this->persistence_provider_->read_blob(persistence_keys::CLIENT_NAME, blob) ==
         persistence_keys::CLIENT_NAME_SIZE) {
         if (const std::optional<std::string_view> stored = decode_persisted_name(blob)) {
-            (void)name.assign(stored.value());
+            // The blob is whatever the provider holds, so it can carry control characters
+            (void)name.assign_plain_text(stored.value());
             log_peer_text<FriendlyName::capacity()>(name.view(), [](int size, const char* data) {
                 SS_LOGI(TAG, "Loaded client name: %.*s", size, data);
             });

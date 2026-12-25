@@ -73,7 +73,7 @@ TEST(ClientTeardown, JoinsEveryThreadedRoleOnDestruction) {
         player.set_listener(&player_listener);
 
         ArtworkRoleConfig art_cfg;
-        art_cfg.preferred_formats.push_back({});
+        art_cfg.preferred_formats.push_back({.width = 100, .height = 100});
         client->add_artwork(std::move(art_cfg));
 
         VisualizerRoleConfig vis_cfg;

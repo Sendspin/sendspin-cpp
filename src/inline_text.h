@@ -13,8 +13,9 @@
 // limitations under the License.
 
 /// @file inline_text.h
-/// @brief Bounded text held inside the object, UTF-8 validation and safe truncation, and the
-/// bounded, escaped form a log line prints a peer's text in
+/// @brief Bounded text held inside the object, UTF-8 validation and safe truncation, the control
+/// character replacement a server's plain text goes through, and the bounded, escaped form a log
+/// line prints a peer's text in
 
 #pragma once
 
@@ -119,6 +120,13 @@ inline bool is_valid_utf8(std::string_view text) {
     return true;
 }
 
+/// @brief Replaces each control character in `text` with spaces, one per byte, so the length holds:
+/// one for a C0 control (NUL included) or DEL, two for a C1 control (U+0080-U+009F)
+///
+/// For what a server sends as plain text (README.md "Definitions"). Every other byte is left as it
+/// is, one outside well-formed UTF-8 included.
+void replace_control_characters(std::span<char> text);
+
 /// @brief Most bytes of a peer's text (a message type, a reason, an unrecognized value) one log
 /// line prints. Every such value messaging.md and pairing.md define fits; the longest,
 /// "pairing_code_mismatch", is 21 bytes.
@@ -184,6 +192,13 @@ public:
         }
         this->set(text);
         return true;
+    }
+
+    /// @brief Holds `text` as assign() does, through replace_control_characters().
+    [[nodiscard]] bool assign_plain_text(std::string_view text) {
+        const bool fits = this->assign(text);
+        replace_control_characters({this->chars_.data(), this->size_});
+        return fits;
     }
 
     std::string_view view() const {

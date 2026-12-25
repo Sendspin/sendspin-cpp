@@ -363,8 +363,8 @@ public:
 
     /// @brief Stops the client and returns only once it is fully stopped
     ///
-    /// Sends a client/goodbye (reason shutdown) to every peer and closes each connection behind
-    /// it, joins the protocol task, then closes the server and every connection still open,
+    /// Sends a client/goodbye (reason shutdown) to every peer past its Noise handshake, closes
+    /// every connection, joins the protocol task, then closes the server and any connection left,
     /// joins the role threads, resets every role, and delivers the roles' clear callbacks
     /// (on_stream_end(), on_image_clear(), on_metadata_clear(), ...) before returning. A pairing
     /// prompt still showing is dismissed the same way (on_clear_pairing_code() /
@@ -985,10 +985,9 @@ private:
     /// withholds the paired-only commands (withhold_paired_only_commands()). Protocol task only.
     bool withholds_paired_only_commands(const SendspinConnection& conn) const;
 
-    /// @brief Resends client/state to each unpaired connection whose paired-only commands change
-    /// when whether the client holds a pairing record changed. Protocol task only.
-    /// @param had_records Whether the record store held a record before the change.
-    void note_records_changed(bool had_records);
+    /// @brief Resends client/state to each admitted connection whose listing is stale
+    /// (listing_stale()), after the pairing records changed. Protocol task only.
+    void note_records_changed();
 
     /// @brief The name client/hello sends: the adopted client/state snapshot's, or
     /// SendspinClientConfig::name while no adopted snapshot has a client object. Protocol task, or
@@ -1008,8 +1007,8 @@ private:
     /// set_name, and it is still offered (offers_set_name()). Protocol task only.
     bool takes_set_name(const SendspinConnection& conn) const;
 
-    /// @brief Whether what the last client/state sent to `conn` listed differs from what it is
-    /// offered now (offers_set_name()). Protocol task only.
+    /// @brief Whether the client or player commands the last client/state sent to `conn` listed
+    /// differ from those it is offered now. Protocol task only.
     bool listing_stale(const SendspinConnection& conn) const;
 
     /// @brief Hands the name of a set_name from a connection that takes it (takes_set_name()) to

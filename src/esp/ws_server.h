@@ -108,7 +108,7 @@ public:
 
     /// @brief Configures the maximum number of simultaneous connections
     /// The default supports handoff plus graceful rejection: one established connection, the
-    /// manager's nursery, and one spare socket so a surplus peer can receive a goodbye (see
+    /// manager's nursery, and one spare socket so a surplus peer can be closed at once (see
     /// ConnectionManager::NURSERY_CAPACITY's socket-budget invariant).
     /// @param max_connections Maximum number of open sockets, 1 to MAX_SESSIONS; start() clamps a
     ///        larger one.

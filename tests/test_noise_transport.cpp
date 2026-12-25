@@ -618,34 +618,36 @@ TEST(NoiseHandshakeDriver, ServerInitIsRefusedUnlessWellFormed) {
         const char* name;
         std::string_view type;
         ServerId server_id;
-        int version;
+        const char* version;  // as JSON writes it
         HandshakeFrameResult expected;
         size_t padded_to{0};  // the frame's length after an unknown top-level field, 0 for none
     };
     const Row rows[] = {
         // The prologue keeps at most MAX_SERVER_INIT_BYTES of server/init.
-        {"longer than the prologue keeps", "server/init", ServerId::REAL, 1,
+        {"longer than the prologue keeps", "server/init", ServerId::REAL, "1",
          HandshakeFrameResult::ABORT, MAX_SERVER_INIT_BYTES + 1},
-        {"Control: exactly as long as the prologue keeps", "server/init", ServerId::REAL, 1,
+        {"Control: exactly as long as the prologue keeps", "server/init", ServerId::REAL, "1",
          HandshakeFrameResult::NEED_MORE, MAX_SERVER_INIT_BYTES},
         // The payload is the control's, so only the type field can produce the abort: a frame
         // whose payload would pass must still be refused for arriving under another type.
-        {"another envelope type", "wrong/type", ServerId::REAL, 1, HandshakeFrameResult::ABORT},
+        {"another envelope type", "wrong/type", ServerId::REAL, "1", HandshakeFrameResult::ABORT},
         // A field is read at its full length, so a NUL cannot cut it back to an acceptable value.
         {"the right type with more after a NUL", std::string_view("server/init\0x", 13),
-         ServerId::REAL, 1, HandshakeFrameResult::ABORT},
-        {"the server_id with more after a NUL", "server/init", ServerId::NUL_SUFFIXED, 1,
+         ServerId::REAL, "1", HandshakeFrameResult::ABORT},
+        {"the server_id with more after a NUL", "server/init", ServerId::NUL_SUFFIXED, "1",
          HandshakeFrameResult::ABORT},
         // A peer id is PEER_ID_SIZE characters of base64url; anything else cannot name a key.
-        {"server_id of the wrong length", "server/init", ServerId::TOO_LONG, 1,
+        {"server_id of the wrong length", "server/init", ServerId::TOO_LONG, "1",
          HandshakeFrameResult::ABORT},
         // The right key under a second spelling: stored as the key, it would come back as a
         // different server_id after a reboot.
-        {"non-canonical server_id", "server/init", ServerId::NON_CANONICAL, 1,
+        {"non-canonical server_id", "server/init", ServerId::NON_CANONICAL, "1",
          HandshakeFrameResult::ABORT},
-        {"unsupported version", "server/init", ServerId::REAL, 99, HandshakeFrameResult::ABORT},
+        {"unsupported version", "server/init", ServerId::REAL, "99", HandshakeFrameResult::ABORT},
+        {"version written with a fraction", "server/init", ServerId::REAL, "1.0",
+         HandshakeFrameResult::NEED_MORE},
         // Control: the driver accepts it and moves on to waiting for Noise message 1.
-        {"well formed", "server/init", ServerId::REAL, 1, HandshakeFrameResult::NEED_MORE},
+        {"well formed", "server/init", ServerId::REAL, "1", HandshakeFrameResult::NEED_MORE},
     };
 
     for (const Row& row : rows) {

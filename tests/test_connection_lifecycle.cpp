@@ -594,8 +594,8 @@ TEST(ConnectionLifecycle, TwoServerRaceResolvedByPreference) {
 
 // Rejection path: with the nursery full of peers that have proven they speak the protocol (they
 // complete the Noise handshake and the hello exchange but never activate), a newcomer is rejected.
-// Rejection happens at accept, before the newcomer gets a Noise handshake driver, so its goodbye
-// travels as a cleartext text frame and must reach the peer before the close.
+// Rejection happens at accept, before the newcomer's Noise handshake, so it is closed with no
+// goodbye (messaging.md "Communication").
 TEST(ConnectionLifecycle, FullNurseryOfLivePeersRejectsNewcomer) {
     PairedClientBundle bundle(make_config(REJECT_TEST_PORT));
     SendspinClient& client = bundle.client();
@@ -618,8 +618,9 @@ TEST(ConnectionLifecycle, FullNurseryOfLivePeersRejectsNewcomer) {
     FakeEncryptedServer late(server_url(REJECT_TEST_PORT), std::string(NOISE_SUITE_CHACHAPOLY),
                              late_identity, bundle.peer.record.psk_id, bundle.peer.psk);
     pump_until(client, [&] { return late.closed(); });
-    EXPECT_EQ(late.goodbye_reason().value_or(""), "concurrent_attempt")
-        << "a newcomer rejected at accept must still be told why";
+    EXPECT_TRUE(late.opened()) << "the newcomer never reached the nursery to be rejected";
+    EXPECT_EQ(late.goodbye_reason(), std::nullopt)
+        << "a newcomer rejected at accept was sent a goodbye ahead of its handshake";
     EXPECT_FALSE(client.is_connected())
         << "a rejected newcomer must not become the current connection";
     EXPECT_FALSE(mute_a.closed())

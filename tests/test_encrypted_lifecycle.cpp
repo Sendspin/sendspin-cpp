@@ -38,7 +38,6 @@
 #include "persisted_name.h"
 #include "platform/crypto.h"
 #include "platform/json_arena.h"
-#include "platform/logging.h"
 #include "protocol_messages.h"
 #include "protocol_task.h"
 #include "record_store.h"
@@ -159,9 +158,7 @@ constexpr uint16_t CLIENT_NAME_NO_RECORD_TEST_PORT = 19134;
 constexpr uint16_t CLIENT_NAME_RECORD_TEST_PORT = 19135;
 constexpr uint16_t CLIENT_NAME_ACTIVE_ROLE_TEST_PORT = 19146;
 constexpr uint16_t CLIENT_NAME_NO_ACTIVE_ROLE_TEST_PORT = 19147;
-constexpr uint16_t CLIENT_NAME_TAB_TEST_PORT = 19148;
 constexpr uint16_t CLIENT_NAME_CONTROL_TEST_PORT = 19149;
-constexpr uint16_t CLIENT_NAME_INVALID_UTF8_TEST_PORT = 19150;
 constexpr uint16_t CLIENT_NAME_STORED_TEST_PORT = 19151;
 constexpr uint16_t CLIENT_NAME_OFFERED_OVER_CAP_TEST_PORT = 19155;
 constexpr uint16_t CLIENT_NAME_FIXED_OVER_CAP_TEST_PORT = 19156;
@@ -2408,39 +2405,6 @@ TEST(EncryptedLifecycle, AnUnhandledTypeIsLoggedEscapedAndOnlyUpToTheBound) {
     EXPECT_EQ(log.find('\x1B'), std::string::npos) << log;
 }
 
-// The server's name on server/hello and the group name on group/update are its own text, bounded
-// at parse but free of any character rule, so their debug log lines print them escaped.
-TEST(EncryptedLifecycle, ServerAndGroupNamesAreLoggedEscaped) {
-    struct Row {
-        const char* what;
-        std::string json;
-    };
-    const Row rows[] = {
-        {"server/hello name",
-         R"({"type":"server/hello","payload":{"name":"\u001b[2Jname\r\n\u009b"}})"},
-        {"group/update group_name",
-         R"({"type":"group/update","payload":{)"
-         R"("group_id":"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN-_0",)"
-         R"("group_name":"\u001b[2Jname\r\n\u009b"}})"},
-    };
-    for (const Row& row : rows) {
-        SCOPED_TRACE(row.what);
-        DispatchTestClient bundle("Name Log Test Client");
-        DispatchTestConnection& conn = bundle.connection();
-        bundle.admit(conn);
-        StderrCapture capture;
-        platform_set_log_level(SS_LOG_DEBUG);  // Both lines log at debug
-        bundle.deliver(conn, row.json);
-        // deliver() queued the group update; one loop() drains and logs it.
-        bundle.client_ref().loop();
-        const std::string log = capture.release();
-        EXPECT_NE(log.find("\\x1b[2Jname\\x0d\\x0a\\u009b"), std::string::npos)
-            << "Control: the name is logged at all: " << log;
-        EXPECT_EQ(log.find('\x1B'), std::string::npos) << log;
-        EXPECT_EQ(log.find("\xC2\x9B"), std::string::npos) << log;
-    }
-}
-
 // messaging.md "Binary message type structure": a JSON body (type 0) that is not a valid UTF-8 JSON
 // object with a type string and a payload object is a protocol error the client closes the
 // connection on, silently. Every connection's JSON goes through this one dispatch, admitted or
@@ -2617,6 +2581,37 @@ TEST(EncryptedLifecycle, MetadataKeepsTheConfiguredFields) {
         EXPECT_EQ(got.track.has_value(), expected[i].year.has_value());
         EXPECT_EQ(got.progress.has_value(), expected[i].year.has_value());
     }
+}
+
+// roles/metadata/v1.md "server/state metadata object": title, artist, album_artist and album are
+// plain text (README.md "Definitions"), so the listener is handed them with every control character
+// replaced. artwork_url is not, and arrives as sent though the document shares one string between
+// equal values.
+TEST(EncryptedLifecycle, MetadataPlainTextLosesItsControlCharacters) {
+    struct CopyingListener : MetadataRoleListener {
+        std::optional<MetadataCopy> view;
+        void on_track_metadata(const TrackMetadata& metadata) override {
+            this->view = copy_of(metadata);
+        }
+    };
+    CopyingListener listener;  // Outlives the client
+    DispatchTestClient bundle("Metadata Plain Text Test Client");
+    bundle.client_ref().metadata()->set_listener(&listener);
+    DispatchTestConnection& conn = bundle.connection();
+    bundle.admit(conn);
+
+    const std::string text = R"("a\u0000b\u001b\u007f\u009b")";
+    bundle.deliver(conn, R"({"type":"server/state","payload":{"metadata":{"timestamp":1,"title":)" +
+                             text + R"(,"artist":)" + text + R"(,"album_artist":)" + text +
+                             R"(,"album":)" + text + R"(,"artwork_url":)" + text + "}}}");
+    bundle.pump();
+    ASSERT_TRUE(listener.view.has_value());
+    const std::string cleaned = "a b    ";
+    EXPECT_EQ(listener.view->title, cleaned);
+    EXPECT_EQ(listener.view->artist, cleaned);
+    EXPECT_EQ(listener.view->album_artist, cleaned);
+    EXPECT_EQ(listener.view->album, cleaned);
+    EXPECT_EQ(listener.view->artwork_url, std::string("a\0b\x1B\x7F\xC2\x9B", 7));
 }
 
 // MetadataRole::get_track_duration_ms() reads the applied state's progress, whether or not a
@@ -3204,18 +3199,22 @@ TEST(EncryptedLifecycle, RoleDispatchFollowsOwnership) {
     }
 }
 
-/// A stand-in that keeps every client/state it is asked to send.
+/// A stand-in that keeps every client/state it is asked to send, and can refuse them.
 class StateCapturingConnection : public DispatchTestConnection {
 public:
     SsErr send_text_message(const char* text, size_t len) override {
         const std::string msg(text, len);
         if (msg.find("client/state") != std::string::npos) {
             this->states.push_back(msg);
+            if (this->refuse_states) {
+                return SsErr::FAIL;
+            }
         }
         return DispatchTestConnection::send_text_message(text, len);
     }
 
     std::vector<std::string> states;
+    bool refuse_states{false};
 };
 
 // messaging.md "client/state": a connection is sent the role objects of the roles it owns, and no
@@ -4297,6 +4296,94 @@ TEST(EncryptedLifecycle, AListedSetOutputDelayIsIgnoredOnceThePairedOnlyCommands
     }
 }
 
+// An activation that leaves the roles as they are, or a change of the pairing records, is answered
+// with one client/state when the commands the server was last told of are not those the connection
+// is offered, and with none otherwise. A refused client/state leaves the server with the listing
+// before it. set_name (messaging.md "server/command" "Name") and set_output_delay
+// (roles/player/v1.md "Output delay") each run every row. The record is stored through
+// record_store_, which leaves the listing for the trigger to replace: the activation, or
+// note_records_changed(), called as a finalized pairing or a server/unpair does.
+TEST(EncryptedLifecycle, AStaleCommandListingIsReplacedOnce) {
+    struct Row {
+        const char* name;
+        const char* role;
+        bool first_state_refused;
+        bool record_stored;
+        std::optional<bool> resent_listing;  // Whether the resent state lists the command
+    };
+    const Row rows[] = {
+        {"Control: the listing is current", "player@v1", false, false, std::nullopt},
+        {"Control: the player is not active", "controller@v1", false, false, std::nullopt},
+        {"withheld since", "player@v1", false, true, false},
+        {"the client/state that listed it was refused", "player@v1", true, false, true},
+    };
+    for (const bool on_record_change : {false, true}) {
+        for (const std::string command : {"set_name", "set_output_delay"}) {
+            for (const Row& row : rows) {
+                SCOPED_TRACE(command + ", " + row.name +
+                             (on_record_change ? ", record change" : ", activation"));
+                TestNetworkProvider network;
+                TestPersistenceProvider persistence(std::vector<SendspinPairingRecord>{});
+                SendspinClientConfig config;
+                config.name = "Stale Listing Test Client";
+                config.name_adjustable = command == "set_name";
+                config.server_port = 0;
+                SendspinClient client(std::move(config));
+                client.set_unpaired_access_enabled(true);
+                client.add_controller();
+                PlayerRole& player = client.add_player(make_pcm_player_config());
+                client.set_network_provider(&network);
+                client.set_persistence_provider(&persistence);
+                ASSERT_TRUE(client.start());
+                client.protocol_task_->stop();
+                // The command under test is the only one listed
+                player.set_volume_adjustable(false);
+                player.set_mute_adjustable(false);
+                player.set_output_delay_adjustable(command == "set_output_delay");
+
+                auto conn = std::make_shared<StateCapturingConnection>();
+                conn->apply_server_activate({SendspinActivity::PLAYBACK}, ActiveRoles{row.role},
+                                            std::nullopt, std::nullopt);
+                conn->set_client_hello_sent(true);
+                conn->set_server_hello_received(true);
+                conn->last_receive_time_us_.store(static_cast<uint32_t>(platform_time_us()),
+                                                  std::memory_order_relaxed);
+                client.connection_manager_->install_admitted(conn, conn->get_active_role_mask());
+                // A clock measurement, which the client/state waits for.
+                conn->time_filter().update(0, 1000, platform_time_us());
+                conn->refuse_states = row.first_state_refused;
+                // The main loop hands over the snapshot, and the next tick sends it
+                tick(client);
+                tick(client);
+                ASSERT_FALSE(conn->states.empty());
+                conn->refuse_states = false;
+                if (row.record_stored) {
+                    ASSERT_TRUE(client.record_store_->store_record_superseding(
+                        PairingRecord(make_record_for(Identity::generate().value()))));
+                }
+
+                conn->states.clear();
+                // Twice: the state the first one sends makes the listing current again
+                for (int i = 0; i < 2; ++i) {
+                    if (on_record_change) {
+                        client.note_records_changed();
+                        continue;
+                    }
+                    deliver_directly(client, *conn,
+                                     R"({"type":"server/activate",)"
+                                     R"("payload":{"activities":["playback"]}})");
+                }
+                ASSERT_EQ(conn->states.size(), row.resent_listing.has_value() ? 1u : 0u);
+                if (row.resent_listing.has_value()) {
+                    EXPECT_EQ(conn->states.front().find('"' + command + '"') != std::string::npos,
+                              row.resent_listing.value());
+                }
+                client.stop();
+            }
+        }
+    }
+}
+
 // roles/player/v1.md "Output delay": a client that holds no pairing record may offer
 // 'set_output_delay' on an unpaired session only until it is paired. The record a pairing on that
 // session stores withdraws it there at once, and the paired session the rekey makes offers it
@@ -5216,77 +5303,39 @@ TEST(EncryptedLifecycle, OnlyAConnectionWithAnActiveRoleIsOfferedSetName) {
     }
 }
 
-// A name the client could not send back as valid JSON and UTF-8 never becomes its name: one with a
-// control character JSON has no short escape for is ignored, and a body that is not UTF-8 closes
-// the connection (messaging.md "Binary Message ID Structure"). A tab is taken, and client/state
-// carries it escaped.
-TEST(EncryptedLifecycle, ASetNameTheClientCouldNotSendBackIsRefused) {
-    struct Row {
-        const char* name;
-        std::string name_json;  // the name as written inside the JSON string
-        std::optional<std::string> renamed_to;
-        bool closes;
-        uint16_t port;
-    };
-    const Row rows[] = {
-        {"Control: a tab", R"(Living\troom)", "Living\troom", false, CLIENT_NAME_TAB_TEST_PORT},
-        {"a control character without a short escape", R"(Living\u0001room)", std::nullopt,
-         false, CLIENT_NAME_CONTROL_TEST_PORT},
-        {"a byte that is not UTF-8",
-         "Living\xC3"
-         "room",
-         std::nullopt, true, CLIENT_NAME_INVALID_UTF8_TEST_PORT},
-    };
-    for (const Row& row : rows) {
-        SCOPED_TRACE(row.name);
-        SendspinClientConfig config;
-        config.name = "Configured Name";
-        config.name_adjustable = true;
-        config.server_port = row.port;
-        NameRecordingListener listener;  // Outlives the client that holds it
-        PairedClientBundle bundle(config);
-        SendspinClient& client = bundle.client();
-        client.add_controller();
-        client.set_listener(&listener);
-        ASSERT_TRUE(bundle.start());
-        FakeEncryptedServer server(server_url(row.port), std::string(NOISE_SUITE_CHACHAPOLY),
-                                   bundle.peer.server_identity, bundle.peer.record.psk_id,
-                                   bundle.peer.psk, answering_server_options());
-        pump_until(client, [&] { return server.client_state_count() > 0; });
+// messaging.md "server/command": the new name is plain text (README.md "Definitions"), taken with
+// its control characters replaced, and that is what the listener and client/state carry.
+TEST(EncryptedLifecycle, ASetNameIsTakenWithoutItsControlCharacters) {
+    SendspinClientConfig config;
+    config.name = "Configured Name";
+    config.name_adjustable = true;
+    config.server_port = CLIENT_NAME_CONTROL_TEST_PORT;
+    NameRecordingListener listener;  // Outlives the client that holds it
+    PairedClientBundle bundle(config);
+    SendspinClient& client = bundle.client();
+    client.add_controller();
+    client.set_listener(&listener);
+    ASSERT_TRUE(bundle.start());
+    auto server = connect_paired_server(bundle.peer, CLIENT_NAME_CONTROL_TEST_PORT,
+                                        answering_server_options());
+    pump_until(client, [&] { return server->client_state_count() > 0; });
 
-        ASSERT_TRUE(server.send_app_json(set_name_json(row.name_json)));
-        if (row.renamed_to.has_value()) {
-            pump_until(client, [&] {
-                const auto now = reported_client(server);
-                return now.has_value() && now->first == row.renamed_to.value();
-            });
-            EXPECT_EQ(client.name(), row.renamed_to.value());
-            const std::string body = server.client_states().back();
-            EXPECT_TRUE(is_valid_utf8(body));
-            // Minified, so any byte below 0x20 would be a raw control character.
-            EXPECT_TRUE(std::none_of(body.begin(), body.end(),
-                                     [](char c) { return static_cast<unsigned char>(c) < 0x20; }))
-                << body;
-        } else {
-            if (row.closes) {
-                pump_until(client, [&] { return server.closed(); });
-                pump_for(client, 50);
-            } else {
-                // Must-not-happen window for the rename.
-                pump_for(client, 200);
-                EXPECT_FALSE(server.closed());
-            }
-            EXPECT_TRUE(listener.names.empty());
-            EXPECT_EQ(client.name(), "Configured Name");
-        }
-        client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
-        pump_for(client, 100);
-    }
+    const std::string cleaned = "Living room   ";
+    ASSERT_TRUE(server->send_app_json(set_name_json(R"(Living\troom\u0001\u009b)")));
+    pump_until(client, [&] {
+        const auto now = reported_client(*server);
+        return now.has_value() && now->first == cleaned;
+    });
+    EXPECT_EQ(client.name(), cleaned);
+    EXPECT_EQ(listener.names, std::vector<std::string>{cleaned});
+
+    client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
+    pump_for(client, 100);
 }
 
-// A stored name whose length byte is over 64, or that the client could not send
-// (is_sendable_text()), loads as absent, so the client starts with its configured name.
-TEST(EncryptedLifecycle, AStoredNameTheClientCouldNotSendLoadsAsAbsent) {
+// A stored name whose length byte is over 64, or that is not UTF-8, loads as absent, so the client
+// starts with its configured name. Control characters in one are replaced.
+TEST(EncryptedLifecycle, AStoredNameLoadsCleanedOrNotAtAll) {
     // A blob written as is: a length byte over 64 is one client_name_blob() cannot produce
     const auto raw_blob = [](uint8_t length) {
         std::vector<uint8_t> blob(persistence_keys::CLIENT_NAME_SIZE, 'n');
@@ -5302,10 +5351,10 @@ TEST(EncryptedLifecycle, AStoredNameTheClientCouldNotSendLoadsAsAbsent) {
         {"Control: a stored name", client_name_blob("Stored Name"), "Stored Name"},
         {"Control: a raw blob of the longest name", raw_blob(64), std::string(64, 'n')},
         {"a lone lead byte at the end", client_name_blob("Stored Name\xC3"), "Configured Name"},
-        {"a control character without a short escape",
+        {"control characters",
          client_name_blob("Stored\x01"
-                          "Name"),
-         "Configured Name"},
+                          "Name\xC2\x9B"),
+         "Stored Name  "},
         {"a length byte of 65", raw_blob(65), "Configured Name"},
         {"a length byte of 255", raw_blob(255), "Configured Name"},
     };

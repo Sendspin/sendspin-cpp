@@ -1914,6 +1914,34 @@ TEST(ArtworkDisplayLateness, HugeLatenessSaturatesAtUint32Max) {
 }
 
 // ============================================================================
+// start(): a channel without a size refuses to run
+// ============================================================================
+
+// roles/artwork/v1.md "client/state artwork object": a channel whose source is not 'none' reports
+// the size its images are delivered at, so start() refuses one with no pixels. Each row's channel
+// follows a valid one.
+TEST(ArtworkStartValidation, AChannelWithoutASizeRefusesToStart) {
+    struct Row {
+        const char* name;
+        ImageSlotPreference channel;
+        bool starts;
+    };
+    const Row rows[] = {
+        {"Control: one pixel", {.width = 1, .height = 1}, true},
+        {"no width", {.height = 1}, false},
+        {"no height", {.width = 1}, false},
+        {"Control: source NONE needs no size", {.source = SendspinImageSource::NONE}, true},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        ArtworkRoleConfig config = make_single_slot_config(false);
+        config.preferred_formats.push_back(row.channel);
+        auto impl = make_impl(std::move(config));
+        EXPECT_EQ(start(*impl), row.starts);
+    }
+}
+
+// ============================================================================
 // client/hello and client/state channel reporting
 // ============================================================================
 

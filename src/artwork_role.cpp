@@ -109,6 +109,17 @@ void ArtworkRole::Impl::attach_inbox(Inbox& inbox) const {
 }
 
 bool ArtworkRole::Impl::start(InboundRing* ring) {
+    // roles/artwork/v1.md "client/state artwork object": width and height are the size in pixels
+    // the server delivers a channel's images at, so a 0 asks for an image that cannot exist. A
+    // channel whose source is 'none' reports neither.
+    for (size_t i = 0; i < this->artwork_channels.size(); ++i) {
+        const auto& channel = this->artwork_channels[i];
+        if (channel.source != SendspinImageSource::NONE &&
+            (channel.width == 0 || channel.height == 0)) {
+            SS_LOGE(TAG, "Artwork channel %zu needs a width and height of at least 1", i);
+            return false;
+        }
+    }
     if (this->drain_task->drain_thread.joinable()) {
         return true;  // Already running
     }
