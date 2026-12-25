@@ -18,8 +18,9 @@ BASE="$(git -C "$TOOL_DIR" rev-parse --verify "$1^{commit}")"
 HEAD="$(git -C "$TOOL_DIR" rev-parse --verify "$2^{commit}")"
 mkdir -p "$3"
 WORK_DIR="$(cd "$3" && pwd)"
-# ESP-IDF names a component after its directory
-COMPONENT="$WORK_DIR/sendspin-cpp"
+# ESP-IDF names a component after its directory. It is deleted for each commit, so it sits in a
+# directory of its own: WORK_DIR may hold a checkout of that name.
+COMPONENT="$WORK_DIR/stack-src/sendspin-cpp"
 rm -f "$WORK_DIR/report.md"
 
 for level in Os Og; do
@@ -50,7 +51,7 @@ run_idf() { # PROJECT LOG ACTION...
 
 measure() { # NAME COMMIT
     rm -rf "$COMPONENT"
-    mkdir "$COMPONENT"
+    mkdir -p "$COMPONENT"
     git -C "$TOOL_DIR/../.." archive "$2" | tar -x -m -C "$COMPONENT"
     local level
     for level in Os Og; do
@@ -72,7 +73,7 @@ measure() { # NAME COMMIT
         # The CELT-only encoder never runs SILK, which a floating-point build's graph reaches
         find "$project/build" -path '*silk/enc_API.c.ci' -delete
         PYTHONHASHSEED=0 python3 -u "$TOOL_DIR/stack_usage.py" "$project/build" \
-            --path --frameless > "$out" 2>&1 || { cat "$out"; return 1; }
+            --path --frameless --cycles > "$out" 2>&1 || { cat "$out"; return 1; }
         grep -E '^[a-z_]+: [0-9]+ bytes' "$out"
     done
 }

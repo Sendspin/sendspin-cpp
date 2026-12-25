@@ -29,48 +29,51 @@ from pathlib import Path
 LEVELS = ("Os", "Og")
 # README.md, "Margin and rounding"
 MARGIN = 384
-# The band splits quant_partition() nests beyond the one pass a total charges (README.md)
-OPUS_RECURSION = 576
-# pthread_task_func() and std::thread's _M_run(), above the thread_entry() a total starts from
-THREAD_ENTRY = 64
-# Row name in README.md's "Current figures", task in tasks.json, default, and bytes to add
+# Row name in README.md's "Current figures", task in tasks.json, and stack size
 ROWS = (
-    ("httpd", "httpd", "DEFAULT_HTTPD_STACK_SIZE", 0),
-    ("websocket client", "websocket_client", "DEFAULT_WEBSOCKET_STACK_SIZE", 0),
-    ("protocol task", "protocol_task", "DEFAULT_PROTOCOL_TASK_STACK_SIZE", 0),
-    ("sync task", "sync_task", "SYNC_TASK_STACK_SIZE", THREAD_ENTRY + OPUS_RECURSION),
-    ("source, PCM", "source_pcm", "DEFAULT_SOURCE_TASK_STACK_SIZE", THREAD_ENTRY),
-    ("source, Opus", "source_task", "DEFAULT_OPUS_SOURCE_TASK_STACK_SIZE",
-     THREAD_ENTRY + OPUS_RECURSION),
-    ("source, FLAC", "source_flac", "DEFAULT_FLAC_SOURCE_TASK_STACK_SIZE", THREAD_ENTRY),
+    ("httpd", "httpd", "DEFAULT_HTTPD_STACK_SIZE"),
+    ("websocket client", "websocket_client", "DEFAULT_WEBSOCKET_STACK_SIZE"),
+    ("protocol task", "protocol_task", "DEFAULT_PROTOCOL_TASK_STACK_SIZE"),
+    ("sync task", "sync_task", "SYNC_TASK_STACK_SIZE"),
+    ("source, PCM", "source_pcm", "DEFAULT_SOURCE_TASK_STACK_SIZE"),
+    ("source, Opus", "source_task", "DEFAULT_OPUS_SOURCE_TASK_STACK_SIZE"),
+    ("source, FLAC", "source_flac", "DEFAULT_FLAC_SOURCE_TASK_STACK_SIZE"),
+    ("artwork", "artwork", "ARTWORK_THREAD_STACK_SIZE"),
+    ("visualizer", "visualizer", "VISUALIZER_THREAD_STACK_SIZE"),
 )
 
 TOTAL_RE = re.compile(r"^(\w+): (\d+) bytes from ")
 # A frame of --path: bytes, its qualifier, the function
 FRAME_RE = re.compile(r"^ +(\d+) (?:objdump entry|\S+) +(.+)$")
-GAP_RE = re.compile(r"^ *(?:warning: )?((?:edge (?:source|target) .* matches nothing"
-                    r"|no frame for .*))$")
+# What a total leaves out: calls and frames the measurement cannot see or bound
+GAP_RE = re.compile(r"^ *warning: ((?:edge (?:source|target)|extra frame) .* matches nothing"
+                    r"|no (?:frame|fixed size) for .*)$")
+CYCLE_RE = re.compile(r"^  cycle (?:ON PATH|off path) +\d+ functions: (.*)$")
 DEFAULT_RE = re.compile(r"^static constexpr size_t (\w+_STACK_SIZE) = (\d+)U?;", re.MULTILINE)
 
 
 def read_result(path):
     """The totals and deepest chains by task, and the gaps in the measurement."""
     totals, chains, gaps = {}, {}, set()
-    chain = []
+    chain, task = [], None
     for line in path.read_text().splitlines():
         if match := TOTAL_RE.match(line):
-            chain = chains[match[1]] = []
-            totals[match[1]] = int(match[2])
+            task = match[1]
+            chain = chains[task] = []
+            totals[task] = int(match[2])
         elif match := FRAME_RE.match(line):
             chain.append(f"{match[1]:>5} {match[2]}")
         elif match := GAP_RE.match(line):
-            gaps.add(match[1])
+            gaps.add(f"{task}: {match[1]}" if task else match[1])
+        elif match := CYCLE_RE.match(line):
+            gaps.add(f"{task}: recursion charged one pass: {match[1]}")
     return totals, chains, gaps
 
 
 def read_defaults(source):
     defaults = {}
-    for name in ("include/sendspin/config.h", "src/sync_task.cpp"):
+    for name in ("include/sendspin/config.h", "src/sync_task.cpp", "src/artwork_role.cpp",
+                 "src/visualizer_role.cpp"):
         text = re.sub(r"^ +", "", (source / name).read_text(), flags=re.MULTILINE)
         defaults.update((name, int(size)) for name, size in DEFAULT_RE.findall(text))
     return defaults
@@ -108,14 +111,14 @@ def main():
              "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
     chain_diffs, too_deep, stale = {}, [], []
     changed = False
-    for row, task, default_name, extra in ROWS:
+    for row, task, default_name in ROWS:
         before = [results["base", level][0].get(task) for level in LEVELS]
         after = [results["head", level][0].get(task) for level in LEVELS]
         if None in after:
             sys.exit(f"{task}: its root in tasks.json matches no function")
         changed |= before != after
         default = defaults[default_name]
-        room = default - max(after) - extra - MARGIN
+        room = default - max(after) - MARGIN
         if room < 0:
             too_deep.append(f"- **{row}** no longer fits: `{default_name}` is {default:,} and it "
                             f"needs {default - room:,}.")
@@ -140,21 +143,19 @@ def main():
     report += too_deep + [""] if too_deep else []
     if changed or chain_diffs or too_deep:
         report += [*table, "",
-                   "Bytes on esp32. Room left is the default minus the larger total, the "
-                   f"{MARGIN}-byte margin, {THREAD_ENTRY} bytes above `thread_entry()` for the "
-                   f"sync and source tasks, and {OPUS_RECURSION} bytes of `quant_partition()` "
-                   "recursion for the sync and Opus source tasks. The sync task's also has to "
-                   "hold the listener's `on_audio_output()`.", ""]
+                   "Bytes on esp32. Room left is the default minus the larger total and the "
+                   f"{MARGIN}-byte margin. The sync, artwork and visualizer tasks also run the "
+                   "application's callbacks, which no total counts.", ""]
     else:
-        report += ["No task's deepest call chain changed, at -Os or -Og, and every task fits its "
+        report += ["No task's deepest call chain changed, at -Os or -Og, and every total fits its "
                    "default.", ""]
     for diff, where in chain_diffs.items():
         report += [f"<details><summary>Deepest chain: {', '.join(where)}</summary>", "",
                    "```diff", diff, "```", "", "</details>", ""]
-    for ref, meaning in (("base", "Only the base is missing these calls or frames, so the before "
-                          "figures may be too low"),
-                         ("head", "This change is newly missing these calls or frames, so the "
-                          "after figures may be too low")):
+    for ref, meaning in (("base", "Gone with this change, and not fully counted in the before "
+                          "figures"),
+                         ("head", "New with this change, and not fully counted in the after "
+                          "figures, so check them by hand")):
         if gaps[ref]:
             report += [f"{meaning} (see \"Keeping the tables current\" in "
                        "`tools/stack_usage/README.md`):", "",

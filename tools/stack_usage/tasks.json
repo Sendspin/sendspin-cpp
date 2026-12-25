@@ -1,7 +1,8 @@
 {
  "_comment": [
   "Each task's stack roots: the function its FreeRTOS task starts in.",
-  "\"without\" leaves out functions the task never runs in that configuration: source_flac and source_pcm are the source task without the encoders their codec does not use."
+  "\"without\" leaves out functions the task never runs in that configuration: source_flac and source_pcm are the source task without the encoders their codec does not use.",
+  "\"extra\" counts frames the deepest path does not: pthread_task_func() and std::thread's _M_run() above the root, and quant_partition()'s other four levels (README.md)."
  ],
  "protocol_task": [
   "pthread_task_func"
@@ -12,12 +13,26 @@
  "websocket_client": [
   "esp_websocket_client_task"
  ],
- "sync_task": [
-  "sym:SyncTask12thread_entry"
- ],
- "source_task": [
-  "sym:SourceTask12thread_entry"
- ],
+ "sync_task": {
+  "roots": [
+   "sym:SyncTask12thread_entry"
+  ],
+  "extra": {
+   "pthread_task_func": 1,
+   "sym:_State_impl.*_M_runEv$": 1,
+   "quant_partition": 4
+  }
+ },
+ "source_task": {
+  "roots": [
+   "sym:SourceTask12thread_entry"
+  ],
+  "extra": {
+   "pthread_task_func": 1,
+   "sym:_State_impl.*_M_runEv$": 1,
+   "quant_partition": 4
+  }
+ },
  "httpd_frame_receive": [
   "sym:SendspinServerConnection11handle_data"
  ],
@@ -30,7 +45,11 @@
   ],
   "without": [
    "sym:OpusSourceEncoder"
-  ]
+  ],
+  "extra": {
+   "pthread_task_func": 1,
+   "sym:_State_impl.*_M_runEv$": 1
+  }
  },
  "source_pcm": {
   "roots": [
@@ -39,6 +58,28 @@
   "without": [
    "sym:OpusSourceEncoder",
    "sym:FlacSourceEncoder"
-  ]
+  ],
+  "extra": {
+   "pthread_task_func": 1,
+   "sym:_State_impl.*_M_runEv$": 1
+  }
+ },
+ "artwork": {
+  "roots": [
+   "sym:^_ZN8sendspin11ArtworkRole4Impl17drain_thread_func"
+  ],
+  "extra": {
+   "pthread_task_func": 1,
+   "sym:_State_impl.*_M_runEv$": 1
+  }
+ },
+ "visualizer": {
+  "roots": [
+   "sym:^_ZN8sendspin14VisualizerRole4Impl17drain_thread_func"
+  ],
+  "extra": {
+   "pthread_task_func": 1,
+   "sym:_State_impl.*_M_runEv$": 1
+  }
  }
 }

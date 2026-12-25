@@ -87,6 +87,9 @@ static_assert(fits_advertised_fraction(BEAT_PAYLOAD_SIZE) &&
                   fits_advertised_fraction(F_PEAK_PAYLOAD_SIZE),
               "the advertised buffer_capacity would exceed the visualizer's quota");
 
+// Bounded in tools/stack_usage/README.md
+static constexpr size_t VISUALIZER_THREAD_STACK_SIZE = 4096;
+
 // Drain thread command bits, signalled on its item list's flags (InboundItemList::signal())
 static constexpr uint32_t COMMAND_STOP = sendspin::InboundItemList::FIRST_CONSUMER_BIT;
 // boundary_ordinal moved on (move_boundary(), recall_frames()).
@@ -230,8 +233,8 @@ bool VisualizerRole::Impl::start(InboundRing* ring) {
     // abort on failure; a consumer that requests no spectrum reserves nothing.
     this->drain_task->spectrum_bins.reserve(this->configured_spectrum_bins());
 
-    platform_configure_thread("SsVis", 4096, static_cast<int>(this->config.priority),
-                              this->config.psram_stack);
+    platform_configure_thread("SsVis", VISUALIZER_THREAD_STACK_SIZE,
+                              static_cast<int>(this->config.priority), this->config.psram_stack);
     this->drain_task->drain_thread = std::thread(drain_thread_func, this);
     return true;
 }
