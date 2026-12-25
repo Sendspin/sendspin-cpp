@@ -46,8 +46,8 @@ TOTAL_RE = re.compile(r"^(\w+): (\d+) bytes from ")
 # A frame of --path: bytes, its qualifier, the function
 FRAME_RE = re.compile(r"^ +(\d+) (?:objdump entry|\S+) +(.+)$")
 # What a total leaves out: calls and frames the measurement cannot see or bound
-GAP_RE = re.compile(r"^ *warning: ((?:edge (?:source|target)|extra frame) .* matches nothing"
-                    r"|no (?:frame|fixed size) for .*)$")
+TABLE_GAP_RE = re.compile(r"^warning: ((?:edge (?:source|target)|extra frame) .* matches nothing)$")
+TASK_GAP_RE = re.compile(r"^  warning: (no (?:frame|fixed size) for .*)$")
 CYCLE_RE = re.compile(r"^  cycle (?:ON PATH|off path) +\d+ functions: (.*)$")
 DEFAULT_RE = re.compile(r"^static constexpr size_t (\w+_STACK_SIZE) = (\d+)U?;", re.MULTILINE)
 
@@ -58,13 +58,16 @@ def read_result(path):
     chain, task = [], None
     for line in path.read_text().splitlines():
         if match := TOTAL_RE.match(line):
-            task = match[1]
-            chain = chains[task] = []
-            totals[task] = int(match[2])
+            # A root can match several functions (a compiler's clone): the deepest one counts
+            task, total, chain = match[1], int(match[2]), []
+            if total > totals.get(task, -1):
+                totals[task], chains[task] = total, chain
         elif match := FRAME_RE.match(line):
             chain.append(f"{match[1]:>5} {match[2]}")
-        elif match := GAP_RE.match(line):
-            gaps.add(f"{task}: {match[1]}" if task else match[1])
+        elif match := TABLE_GAP_RE.match(line):
+            gaps.add(match[1])
+        elif match := TASK_GAP_RE.match(line):
+            gaps.add(f"{task}: {match[1]}")
         elif match := CYCLE_RE.match(line):
             gaps.add(f"{task}: recursion charged one pass: {match[1]}")
     return totals, chains, gaps
