@@ -50,6 +50,8 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <functional>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
@@ -2525,6 +2527,415 @@ TEST(PlayerChunkPieces, AnErrorPartwayKeepsWhatAlreadyPlayed) {
     EXPECT_EQ(f.context.encoded_item, nullptr);
     EXPECT_EQ(f.returns(), 1);
     EXPECT_EQ(f.context.decoder->get_current_codec(), SendspinCodecFormat::UNSUPPORTED);
+}
+
+// ============================================================================
+// Alignment against an output that plays, latency included
+// ============================================================================
+
+namespace {
+
+// An output with a device behind its queue: every PERIOD_FRAMES it hands the device what it has, up
+// to a period, which plays LATENCY_US later, and reports it at once with that later finish time. A
+// period it has too little audio for is filled up with silence. Time is the test's: it moves on with
+// each pass of the sync thread and while a write waits for room. Every frame of audio (PlayedStream)
+// that plays is recorded.
+struct PeriodOutput : PlayerRoleListener {
+    static constexpr int64_t PERIOD_FRAMES = 1024;
+    static constexpr int64_t LATENCY_US = 45'000;
+    static constexpr size_t CAPACITY_FRAMES = 8192;  // 171 ms
+
+    struct Played {
+        int16_t index;    // The frame's place in its section, PlayedStream::INDEX_RANGE at most
+        int16_t section;  // Which seek it follows, from 1
+        double at_us;     // When it plays
+    };
+
+    size_t on_audio_output(std::span<const uint8_t> pcm, const AudioFormat& /*format*/,
+                           uint32_t timeout_ms) override {
+        if (this->on_write) {
+            this->on_write();
+        }
+        const int64_t give_up_us = this->now_us + timeout_ms * 1'000LL;
+        while (this->queue.size() >= this->capacity && this->now_us < give_up_us) {
+            this->run_until(this->now_us + 1'000);
+        }
+        const size_t frames =
+            std::min(pcm.size() / sizeof(uint32_t), this->capacity - this->queue.size());
+        for (size_t i = 0; i < frames; ++i) {
+            uint32_t frame = 0;
+            std::memcpy(&frame, pcm.data() + i * sizeof(frame), sizeof(frame));
+            this->queue.push_back(frame);
+        }
+        this->most_queued = std::max(this->most_queued, this->queue.size());
+        return frames * sizeof(uint32_t);
+    }
+
+    void run_until(int64_t until_us) {
+        for (; this->period_us() <= until_us; this->device_frames += PERIOD_FRAMES) {
+            this->now_us = std::max(this->now_us, this->period_us());
+            this->hand_over_period();
+        }
+        this->now_us = std::max(this->now_us, until_us);
+    }
+    // Everything not handed over yet plays `us` later, as after the device was opened anew.
+    void delay(int64_t us) {
+        this->start_us += us;
+    }
+
+    int64_t start_us{0};  // When the first period is handed over
+    int64_t now_us{0};
+    size_t capacity{CAPACITY_FRAMES};
+    bool reports{true};
+    int wrong_reports{0};  // How many reports from now on are off by `wrong_us`
+    int64_t wrong_us{0};
+    SyncTask* task{nullptr};
+    std::function<void()> on_write;  // Called with each write, before it is taken
+
+    std::deque<uint32_t> queue;
+    size_t most_queued{0};
+    std::vector<Played> played;
+
+private:
+    int64_t period_us() const {
+        return this->start_us + this->device_frames * 1'000'000 / PIECE_RATE;
+    }
+    void hand_over_period() {
+        const size_t frames = std::min<size_t>(this->queue.size(), PERIOD_FRAMES);
+        const double plays_us =
+            static_cast<double>(this->start_us + LATENCY_US) + this->device_frames * FRAME_US;
+        for (size_t i = 0; i < frames; ++i) {
+            int16_t sample[2];
+            std::memcpy(sample, &this->queue.front(), sizeof(sample));
+            this->queue.pop_front();
+            if (sample[1] != 0) {
+                this->played.push_back(
+                    {sample[0], sample[1], plays_us + static_cast<double>(i) * FRAME_US});
+            }
+        }
+        if (frames > 0 && this->reports) {
+            const int64_t off_us = this->wrong_reports > 0 ? this->wrong_us : 0;
+            this->wrong_reports -= this->wrong_reports > 0 ? 1 : 0;
+            this->task->notify_audio_played(
+                static_cast<uint32_t>(frames),
+                std::llround(plays_us + static_cast<double>(frames) * FRAME_US) + off_us);
+        }
+    }
+
+    static constexpr double FRAME_US = 1e6 / PIECE_RATE;
+    int64_t device_frames{0};
+};
+
+// A stream played through a PeriodOutput from its codec header on, the inner loop of the sync thread
+// run on the test thread (SyncTask's handle_*() steps, process_playback_progress() and
+// discard_to_clear_marker()). The clock is synced from the start with no offset (ConnectionManager's
+// published_), so server timestamps are the output's. Each frame says where it belongs: its place in
+// its section on the left, the section on the right.
+//
+// No result depends on how fast the test runs: the output's time is AHEAD_US ahead of the real one,
+// which the library reads, so that it never finds the output dry.
+struct PlayedStream {
+    static constexpr int INDEX_RANGE = 1 << 15;
+    static constexpr int64_t CHUNK_US = 20'000;
+    static constexpr int64_t AHEAD_US = 60'000'000;
+
+    PlayedStream() {
+        this->impl->listener = &this->output;
+        this->output.task = &this->task;
+        this->output.on_write = [this] {
+            if (this->arrives_us != 0) {
+                this->receive();
+            }
+        };
+        this->output.now_us = this->output.start_us = platform_time_us() + AHEAD_US;
+        ConnectionManager& manager = *this->impl->client->connection_manager_;
+        {
+            std::lock_guard<std::mutex> lock(manager.published_mutex_);
+            manager.published_.primary_slot = 0;
+            manager.published_.clocks[0] = TimeTransform{.synced = true};
+        }
+        const EncodedStream stream = pcm_chunk(1);
+        const PlayerStreamParams& params = stream.start.params;
+        this->impl->config.audio_formats = {
+            {*params.codec, *params.channels, *params.sample_rate, *params.bit_depth}};
+        start_context(this->task, this->context);
+        this->context.initial_decode = true;
+        this->impl->handle_stream_start(stream.start);
+        decode_next_item(this->task, this->context);  // The codec header
+    }
+
+    // The server's audio from now on: a new section, due from `due_us` on, `chunks` long.
+    void send_from(int64_t due_us, int chunks) {
+        this->due_us = due_us;
+        this->chunks = chunks;
+        this->sent = 0;
+        ++this->section;
+    }
+    void seek(int64_t due_us, int chunks) {
+        this->impl->handle_stream_clear();
+        this->task.discard_to_clear_marker(this->context);
+        this->state = SyncTaskState::INITIAL_SYNC;
+        this->send_from(due_us, chunks);
+    }
+
+    // One pass of the inner loop.
+    void step() {
+        this->output.run_until(this->output.now_us + 100);
+        this->task.process_playback_progress(this->context);
+        switch (this->state) {
+            case SyncTaskState::INITIAL_SYNC:
+                this->state = this->task.handle_initial_sync(this->context);
+                break;
+            case SyncTaskState::LOAD_CHUNK:
+                this->load_chunk();
+                break;
+            case SyncTaskState::SYNCHRONIZE_AUDIO:
+                this->state = this->task.handle_synchronize_audio(this->context);
+                break;
+            case SyncTaskState::TRANSFER_AUDIO:
+                this->state = this->task.handle_transfer_audio(this->context);
+                break;
+        }
+    }
+    // Passes until `done` or for 10 s of the output's time.
+    void run_until(const std::function<bool()>& done) {
+        const int64_t give_up_us = this->output.now_us + 10'000'000;
+        while (!done()) {
+            ASSERT_LT(this->output.now_us, give_up_us) << "still in section " << this->section;
+            this->step();
+        }
+    }
+    // Until all that was sent has played.
+    void play_out() {
+        this->run_until([this] {
+            return this->sent == this->chunks && this->state == SyncTaskState::LOAD_CHUNK &&
+                   this->context.encoded_item == nullptr && this->output.queue.empty();
+        });
+    }
+
+    // The frames of `section` that played.
+    std::vector<PeriodOutput::Played> heard(int section) const {
+        std::vector<PeriodOutput::Played> frames;
+        std::copy_if(this->output.played.begin(), this->output.played.end(),
+                     std::back_inserter(frames),
+                     [section](const auto& frame) { return frame.section == section; });
+        return frames;
+    }
+    // How much later than due `frame` of the latest section played.
+    double late_us(const PeriodOutput::Played& frame) const {
+        return frame.at_us - static_cast<double>(this->due_us) - frame.index * 1e6 / PIECE_RATE;
+    }
+
+    PeriodOutput output;
+    std::unique_ptr<PlayerRole::Impl> impl = make_impl();
+    SyncTask& task = *impl->sync_task;
+    SyncContext context;
+    SyncTaskState state{SyncTaskState::INITIAL_SYNC};
+    int64_t due_us{0};
+    int chunks{0};
+    int sent{0};
+    int section{0};
+    int64_t arrives_us{0};  // When the server's next chunk arrives, 0 for as soon as there is room
+
+private:
+    // The next chunk, once it is there and the one before it is taken.
+    void receive() {
+        if (this->sent < this->chunks && this->output.now_us >= this->arrives_us &&
+            this->task.inbound().items().is_empty()) {
+            this->arrives_us = 0;
+            take_in_ring_order(*this->task.inbound().ring());
+            this->send_chunk();
+        }
+    }
+    void load_chunk() {
+        this->receive();
+        if (this->sent == this->chunks && this->task.inbound().items().is_empty() &&
+            this->context.encoded_item == nullptr) {
+            // The wait for a chunk that does not come
+            this->output.run_until(this->output.now_us + 15'000);
+            return;
+        }
+        this->state = this->task.handle_load_chunk(this->context);
+    }
+    void send_chunk() {
+        constexpr int CHUNK_FRAMES = PIECE_RATE * CHUNK_US / 1'000'000;
+        std::vector<int16_t> samples;
+        for (int i = 0; i < CHUNK_FRAMES; ++i) {
+            samples.push_back(static_cast<int16_t>((this->sent * CHUNK_FRAMES + i) % INDEX_RANGE));
+            samples.push_back(static_cast<int16_t>(this->section));
+        }
+        std::vector<uint8_t> pcm(samples.size() * sizeof(int16_t));
+        std::memcpy(pcm.data(), samples.data(), pcm.size());
+        std::vector<uint8_t> chunk = audio_chunk_of(pcm, this->due_us + this->sent * CHUNK_US);
+        InboundMessage message = message_over(chunk);
+        this->impl->handle_binary(message, true);
+        ++this->sent;
+    }
+};
+
+// `frames` is one stretch of a section with nothing missing, from its first frame on.
+void expect_whole(const std::vector<PeriodOutput::Played>& frames) {
+    ASSERT_FALSE(frames.empty());
+    EXPECT_EQ(frames.front().index, 0) << "the beginning is missing";
+    for (size_t i = 1; i < frames.size(); ++i) {
+        ASSERT_EQ(frames[i].index - frames[i - 1].index, 1) << "after frame " << i;
+    }
+}
+
+}  // namespace
+
+// roles/player/v1.md "stream/clear player": the audio after a seek plays from its first frame on. The
+// output plays later than before once its device was opened anew, or its first reports are off, and
+// either shows only while the silence ahead of the audio is being written. Silence written after
+// that is measured anew, so none of the audio is late.
+TEST(PlayerStartAlignment, ASeekKeepsItsBeginning) {
+    struct Row {
+        const char* name;
+        int64_t reopened_us;  // How much later the output plays from the seek on
+        int64_t early_us;     // How much too early the first reports after it are
+    };
+    const Row rows[] = {
+        {"Control: the output plays on", 0, 0},
+        {"32 ms later", 32'000, 0},
+        {"85 ms later", 85'000, 0},
+        {"150 ms later", 150'000, 0},
+        {"reports 32 ms early", 0, 32'000},
+        {"reports 85 ms early", 0, 85'000},
+        {"reports 150 ms early", 0, 150'000},
+        {"later, and reports early", 85'000, 32'000},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        PlayedStream s;
+        s.send_from(s.output.now_us + 500'000, 20);
+        ASSERT_NO_FATAL_FAILURE(s.run_until([&] { return s.output.played.size() > 4'800; }));
+
+        s.output.delay(row.reopened_us);
+        s.output.wrong_reports = 4;
+        s.output.wrong_us = -row.early_us;
+        s.seek(s.output.now_us + 500'000, 20);
+        ASSERT_NO_FATAL_FAILURE(s.play_out());
+        expect_whole(s.heard(2));
+    }
+}
+
+// The same at the start of a stream, where the output plays later once the gap ahead of the audio was
+// first measured.
+TEST(PlayerStartAlignment, TheFirstFrameOfATrackIsNeverDropped) {
+    for (const int64_t reopened_us : {0, 32'000, 85'000, 150'000}) {
+        SCOPED_TRACE(testing::Message() << reopened_us << " us later");
+        PlayedStream s;
+        s.send_from(s.output.now_us + 700'000, 20);
+        ASSERT_NO_FATAL_FAILURE(s.run_until([&] {
+            return s.context.decode_buffer.available() > 0 && s.context.silence_remaining > 0;
+        }));
+        s.output.delay(reopened_us);
+        ASSERT_NO_FATAL_FAILURE(s.play_out());
+        expect_whole(s.heard(1));
+    }
+}
+
+// While no audio is there after a seek, the output is fed silence, which ends with the write during
+// which audio arrives. What is left of that silence is no longer due: written ahead of the audio, it
+// would make it late by as much.
+TEST(PlayerStartAlignment, AudioThatArrivesWhileSilenceIsWrittenStartsOnTime) {
+    constexpr double MOST_US = 500 + 1.5e6 / PIECE_RATE;  // The settle threshold, whole frames
+    for (const int64_t lead_us : {50'000, 120'000, 150'000, 400'000}) {
+        SCOPED_TRACE(testing::Message() << "due " << lead_us << " us after the seek");
+        PlayedStream s;
+        s.send_from(s.output.now_us + 500'000, 20);
+        ASSERT_NO_FATAL_FAILURE(s.run_until([&] { return s.output.played.size() > 4'800; }));
+
+        s.seek(s.output.now_us + lead_us, 30);
+        s.arrives_us = s.output.now_us + 20'000;
+        ASSERT_NO_FATAL_FAILURE(s.run_until([&] { return s.sent > 0; }));
+        ASSERT_GT(s.context.silence_remaining, 0U) << "it arrived between two fills";
+        ASSERT_NO_FATAL_FAILURE(s.play_out());
+        const std::vector<PeriodOutput::Played> frames = s.heard(2);
+        ASSERT_FALSE(frames.empty());
+        EXPECT_LE(std::abs(s.late_us(frames.front())), MOST_US);
+        EXPECT_EQ(frames.back().index - frames.front().index + 1,
+                  static_cast<int>(frames.size()))
+            << "cut again after it started";
+    }
+}
+
+// A gap is measured again after 20 ms of silence at most, and filled to the frame all the same: what
+// is left for the last step is never so little that it passes for in sync.
+TEST(PlayerStartAlignment, AGapIsFilledToTheFrameInSteps) {
+    // Takes at most `most` bytes a write
+    struct NarrowSink : RecordingSink {
+        size_t on_audio_output(std::span<const uint8_t> pcm, const AudioFormat& format,
+                               uint32_t timeout_ms) override {
+            return RecordingSink::on_audio_output(pcm.first(std::min(pcm.size(), this->most)),
+                                                  format, timeout_ms);
+        }
+        size_t most{SIZE_MAX};
+    };
+    struct Row {
+        const char* name;
+        uint32_t rate;
+        uint32_t most_frames;  // 20 ms
+        size_t most_taken;     // In bytes
+    };
+    for (const Row& row : {Row{"48 kHz", 48'000, 960, SIZE_MAX},
+                           Row{"44.1 kHz", 44'100, 882, SIZE_MAX},
+                           Row{"48 kHz, 64 frames a write", 48'000, 960, 256},
+                           Row{"44.1 kHz, 64 frames a write", 44'100, 882, 256}}) {
+        EncodedStream stream = pcm_chunk(PIECE_FRAMES);
+        stream.start.params.sample_rate = row.rate;
+        for (const int64_t gap_us : {6'000, 20'000, 20'300, 40'300, 500'000}) {
+            SCOPED_TRACE(testing::Message() << row.name << ", " << gap_us << " us");
+            PieceFixture f(stream);
+            NarrowSink sink;
+            sink.most = row.most_taken;
+            f.impl->listener = &sink;
+            ASSERT_NO_FATAL_FAILURE(f.load(stream.chunk, gap_us));
+            for (int i = 0; i < 2'000 && f.state != SyncTaskState::LOAD_CHUNK; ++i) {
+                ASSERT_NO_FATAL_FAILURE(f.step());
+                EXPECT_LE(f.context.silence_remaining, row.most_frames * PIECE_FRAME_BYTES);
+            }
+            const auto silence_frames =
+                static_cast<double>(sink.written.size() / PIECE_FRAME_BYTES) - PIECE_FRAMES;
+            // With no report to correct it, the estimate loses the fraction of a microsecond per
+            // write.
+            const double lost_us = static_cast<double>(sink.writes.size());
+            EXPECT_NEAR(silence_frames, static_cast<double>(gap_us) * row.rate / 1e6,
+                        1.5 + lost_us * row.rate / 1e6);
+        }
+    }
+}
+
+// Measuring the gap again costs no time: audio due soon after a seek is heard as early as when all
+// of its silence was written at once (`silence_us`, measured then; one frame is none).
+TEST(PlayerStartAlignment, ASeekWithAShortLeadIsNoSlowerThanBefore) {
+    struct Row {
+        int64_t lead_us;
+        int64_t reopened_us;
+        double silence_us;
+    };
+    const Row rows[] = {
+        {0, 0, 21},
+        {100'000, 0, 21},
+        {250'000, 0, 24'708},
+        {0, 85'000, 21},
+        {100'000, 85'000, 21},
+        {250'000, 85'000, 24'708},
+        {300'000, 150'000, 74'708},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(testing::Message() << row.lead_us << " us ahead, the output "
+                                        << row.reopened_us << " us later");
+        PlayedStream s;
+        s.send_from(s.output.now_us + 500'000, 20);
+        ASSERT_NO_FATAL_FAILURE(s.run_until([&] { return s.output.played.size() > 4'800; }));
+        s.output.delay(row.reopened_us);
+        s.seek(s.output.now_us + row.lead_us, 30);
+        ASSERT_NO_FATAL_FAILURE(s.play_out());
+        ASSERT_FALSE(s.heard(2).empty());
+        // A step of the output's time moves the seek by up to a millisecond.
+        EXPECT_LE(s.heard(2).front().at_us - s.heard(1).back().at_us, row.silence_us + 1'000);
+    }
 }
 
 namespace {
