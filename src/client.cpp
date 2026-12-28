@@ -393,6 +393,11 @@ SendspinClient::~SendspinClient() {
             this->player_->impl_->store_pending_multichannel_group();
         }
 #endif
+#ifdef SENDSPIN_ENABLE_SOURCE
+        if (this->source_) {
+            this->source_->impl_->store_pending_name();
+        }
+#endif
         // The role threads next, as stop() does: each returns the items it holds and unbinds its
         // list from the ring, so the ring's reset below never reaches a list the role resets
         // destroy (a LOCAL item its holder returned but the protocol task never took is counted
@@ -603,7 +608,8 @@ bool SendspinClient::start() {
 #endif
 #ifdef SENDSPIN_ENABLE_SOURCE
     if (roles_started && this->source_) {
-        roles_started = this->source_->impl_->start(this->protocol_task_.get());
+        roles_started =
+            this->source_->impl_->start(this->persistence_provider_, this->protocol_task_.get());
     }
 #endif
 #ifdef SENDSPIN_ENABLE_METADATA
@@ -1136,8 +1142,8 @@ void SendspinClient::drain_inbox() {
 
     // --- Role events: bit-gated so an idle tick performs zero inbox mutex acquisitions here ---
     // Each role drain but the visualizer's, which skips the held events a teardown has overtaken,
-    // takes its slot first and catches the role up on its teardowns before applying anything (see
-    // TeardownTracker).
+    // and the source's, whose name slot a teardown leaves alone, takes its slot first and catches
+    // the role up on its teardowns before applying anything (see TeardownTracker).
 #ifdef SENDSPIN_ENABLE_PLAYER
     if (this->player_ && this->player_->impl_->needs_drain(slot_bits)) {
         this->player_->impl_->drain_events();
@@ -1156,6 +1162,11 @@ void SendspinClient::drain_inbox() {
 #ifdef SENDSPIN_ENABLE_COLOR
     if (this->color_ && this->color_->impl_->needs_drain(slot_bits)) {
         this->color_->impl_->drain_events();
+    }
+#endif
+#ifdef SENDSPIN_ENABLE_SOURCE
+    if (this->source_ && this->source_->impl_->needs_drain(slot_bits)) {
+        this->source_->impl_->drain_events();
     }
 #endif
 #ifdef SENDSPIN_ENABLE_ARTWORK
@@ -1609,6 +1620,15 @@ void SendspinClient::publish_client_state(SendspinConnection* conn) {
     const bool lists_set_name =
         state_msg.client.has_value() &&
         state_msg.client->supported_commands.contains(ClientCommand::SET_NAME);
+#ifdef SENDSPIN_ENABLE_SOURCE
+    // roles/source/v1.md "Input name": likewise the source's set_name
+    if (state_msg.source.has_value() && !this->offers_source_name(*conn)) {
+        state_msg.source->supported_commands.erase(SourceCommand::SET_NAME);
+    }
+    const bool lists_source_name =
+        state_msg.source.has_value() &&
+        state_msg.source->supported_commands.contains(SourceCommand::SET_NAME);
+#endif
     JsonDocument json = make_json_document(*this->json_arena_);
     build_client_state_message(&state_msg, json);
     // send_json() can refuse without closing the connection, which leaves the server with the
@@ -1618,6 +1638,9 @@ void SendspinClient::publish_client_state(SendspinConnection* conn) {
         entry->player_commands_listed = state_msg.player.has_value()
                                             ? state_msg.player->supported_commands
                                             : EnumSet<SendspinPlayerCommand>{};
+#ifdef SENDSPIN_ENABLE_SOURCE
+        entry->source_name_listed = lists_source_name;
+#endif
     }
 }
 
@@ -1690,6 +1713,11 @@ bool SendspinClient::listing_stale(const SendspinConnection& conn) const {
     if (entry->set_name_listed != this->offers_set_name(conn)) {
         return true;
     }
+#ifdef SENDSPIN_ENABLE_SOURCE
+    if (entry->source_name_listed != this->offers_source_name(conn)) {
+        return true;
+    }
+#endif
     // The player's commands count only where client/state carries the player object
     // (publish_client_state()).
     const std::optional<ClientStateMessage>& client_state = this->task_state_->client_state;
@@ -1703,6 +1731,21 @@ bool SendspinClient::listing_stale(const SendspinConnection& conn) const {
     }
     return entry->player_commands_listed != offered;
 }
+
+#ifdef SENDSPIN_ENABLE_SOURCE
+bool SendspinClient::offers_source_name(const SendspinConnection& conn) const {
+    // The source MUST keep the name across reboots (roles/source/v1.md "Input name")
+    return this->source_ && this->source_->impl_->config.name_adjustable &&
+           this->persistence_provider_ != nullptr &&
+           this->connection_manager_->owns_role(&conn, SendspinRole::SOURCE) &&
+           !this->withholds_paired_only_commands(conn);
+}
+
+bool SendspinClient::takes_source_name(const SendspinConnection& conn) const {
+    const AdmittedEntry* entry = this->connection_manager_->find_admitted(&conn);
+    return entry != nullptr && entry->source_name_listed && this->offers_source_name(conn);
+}
+#endif
 
 void SendspinClient::handle_set_name(std::string_view name) {
     // A name of at most MAX_FRIENDLY_NAME_BYTES (process_server_command_client()), so it fits

@@ -733,6 +733,21 @@ bool process_server_command_source(JsonObject root, ServerSourceCommandObject* s
     return true;
 }
 
+FieldOutcome source_name_from_wire(JsonVariantConst var, std::string_view* out) {
+    if (!var.is<const char*>()) {
+        SS_LOGW(TAG, "Rejecting source set_name: 'name' is missing or not a string");
+        return FieldOutcome::ABSENT;
+    }
+    const auto text = var.as<std::string_view>();
+    if (text.size() > MAX_FRIENDLY_NAME_BYTES) {
+        SS_LOGW(TAG, "Invalid source set_name name: longer than %zu bytes; closing connection",
+                MAX_FRIENDLY_NAME_BYTES);
+        return FieldOutcome::REJECTED;
+    }
+    *out = text;
+    return FieldOutcome::KEPT;
+}
+
 // A standalone section parser, like process_server_command_source().
 ClientCommandOutcome process_server_command_client(JsonObject root, FriendlyName* name) {
     if (!root["payload"]["client"].is<JsonObject>()) {
@@ -1440,9 +1455,20 @@ void build_client_state_message(const ClientStateMessage* msg, JsonDocument& doc
         }
     }
 
-    // roles/source/v1.md "client/state source object": signal is required.
+    // roles/source/v1.md "client/state source object": signal is required; supported_commands and
+    // name are absent while there is none.
     if (msg->source.has_value()) {
-        payload["source"]["signal"] = to_cstr(msg->source.value().signal);
+        const ClientSourceStateObject& source = msg->source.value();
+        JsonObject source_json = payload["source"].to<JsonObject>();
+        source_json["signal"] = to_cstr(source.signal);
+        if (source.supported_commands != EnumSet<SourceCommand>{}) {
+            JsonArray commands_list = source_json["supported_commands"].to<JsonArray>();
+            source.supported_commands.for_each(
+                [&commands_list](SourceCommand cmd) { commands_list.add(to_cstr(cmd)); });
+        }
+        if (source.name.has_value()) {
+            source_json["name"] = source.name->view();
+        }
     }
 }
 

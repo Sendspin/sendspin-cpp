@@ -125,6 +125,12 @@ inline constexpr const char* MULTICHANNEL_GROUP = "mc_group";
 /// Size of the `MULTICHANNEL_GROUP` blob.
 inline constexpr size_t MULTICHANNEL_GROUP_SIZE = 373;
 
+/// Raw bytes: the source's input name (SourceRoleConfig::name_adjustable), as a server or the
+/// device (SourceRole::update_name()) set it, laid out as `CLIENT_NAME`; length 0 for no name.
+inline constexpr const char* SOURCE_NAME = "source_name";
+/// Size of the `SOURCE_NAME` blob.
+inline constexpr size_t SOURCE_NAME_SIZE = CLIENT_NAME_SIZE;
+
 }  // namespace persistence_keys
 
 }  // namespace sendspin

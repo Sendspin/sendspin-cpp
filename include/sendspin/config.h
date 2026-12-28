@@ -835,6 +835,11 @@ struct SourceRoleConfig {
     /// in v0.12.0.
     [[deprecated("ignored; delete the assignment, removed in v0.12.0")]] bool line_sense{false};
     bool psram_stack{false};  ///< Allocate the source task stack in PSRAM (ESP-IDF only)
+    /// @brief Lets servers name the input with set_name (roles/source/v1.md "Input name"),
+    /// offered only while a persistence provider is set. The name is persisted under
+    /// persistence_keys::SOURCE_NAME. See docs/integration-guide.md "Letting Servers Name the
+    /// Input".
+    bool name_adjustable{false};
 };
 
 #pragma GCC diagnostic pop

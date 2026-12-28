@@ -195,9 +195,10 @@ public:
 /// `SendspinClientConfig::pairing_psk` is unset. After a server renamed the client,
 /// `start()` also writes `CLIENT_NAME` into a provider that differs from the previous `start()`'s
 /// and holds none. With PlayerRoleConfig::multichannel_group_adjustable on, it does the same with
-/// `MULTICHANNEL_GROUP` for the group the player has, and also writes a group
-/// PlayerRole::update_multichannel_group() set while the client was stopped, unless the provider
-/// already stores it.
+/// `MULTICHANNEL_GROUP` for the group the player has, and with SourceRoleConfig::name_adjustable on
+/// with `SOURCE_NAME` for the input's name. It also writes a group
+/// PlayerRole::update_multichannel_group() or a name SourceRole::update_name() set while the client
+/// was stopped, unless the provider already stores it.
 ///
 /// Re-entrancy: implementations must not call back into the library from inside
 /// read_blob/write_blob/commit. Every call is made from the middle of a library step that is
@@ -1012,9 +1013,20 @@ private:
     /// set_name, and it is still offered (offers_set_name()). Protocol task only.
     bool takes_set_name(const SendspinConnection& conn) const;
 
-    /// @brief Whether the client or player commands the last client/state sent to `conn` listed
-    /// differ from those it is offered now. Protocol task only.
+    /// @brief Whether the client, player or source commands the last client/state sent to `conn`
+    /// listed differ from those it is offered now. Protocol task only.
     bool listing_stale(const SendspinConnection& conn) const;
+
+#ifdef SENDSPIN_ENABLE_SOURCE
+    /// @brief Whether `conn` is offered the source's set_name now (roles/source/v1.md "Input
+    /// name"): the input name is adjustable with a persistence provider set, and `conn` owns the
+    /// active source role and is not withheld the paired-only commands. Protocol task only.
+    bool offers_source_name(const SendspinConnection& conn) const;
+
+    /// @brief Whether the source's set_name from `conn` is taken: the last client/state sent to it
+    /// listed the command, and it is still offered (offers_source_name()). Protocol task only.
+    bool takes_source_name(const SendspinConnection& conn) const;
+#endif
 
     /// @brief Hands the name of a set_name from a connection that takes it (takes_set_name()) to
     /// the main loop, which persists, reports and publishes it. Protocol task only.

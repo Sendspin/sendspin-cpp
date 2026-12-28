@@ -220,6 +220,14 @@ TEST(Protocol, EnumWireStringsRoundTrip) {
                },
                player_command_from_string, "unknown");
 
+    round_trip("SourceCommand",
+               std::array{
+                   std::pair{SourceCommand::START, "start"},
+                   std::pair{SourceCommand::STOP, "stop"},
+                   std::pair{SourceCommand::SET_NAME, "set_name"},
+               },
+               source_command_from_string, "unknown");
+
     round_trip("SendspinRepeatMode",
                std::array{
                    std::pair{SendspinRepeatMode::OFF, "off"},
@@ -3126,6 +3134,88 @@ TEST(Protocol, FormatClientStatePlayerMultichannelGroup) {
         ASSERT_EQ(group["speakers"].as<JsonArrayConst>().size(), 2U);
         EXPECT_EQ(group["speakers"][0]["channel"].as<std::string>(), "front_left");
         EXPECT_EQ(group["speakers"][1]["channel"].as<std::string>(), "lfe");
+    }
+}
+
+// roles/source/v1.md "server/command source object": set_name carries the input's new name, plain
+// text of at most 64 bytes, an empty one removing it. A longer one is a protocol error
+// (messaging.md "Out-of-range values"), and a set_name without a name string is ignored. The name is
+// a view of the document, its control characters left to handle_set_name() to replace.
+TEST(Protocol, SourceSetNameValidation) {
+    const std::string longest(MAX_FRIENDLY_NAME_BYTES, 'n');
+    struct Row {
+        const char* name;
+        std::string source;
+        FieldOutcome outcome;
+        std::string set_to;
+    };
+    const Row rows[] = {
+        {"Control: a name", R"({"command":"set_name","name":"Record player"})",
+         FieldOutcome::KEPT, "Record player"},
+        {"an empty name", R"({"command":"set_name","name":""})", FieldOutcome::KEPT, ""},
+        {"a name at the cap", R"({"command":"set_name","name":")" + longest + R"("})",
+         FieldOutcome::KEPT, longest},
+        {"a name over the cap", R"({"command":"set_name","name":")" + longest + R"(n"})",
+         FieldOutcome::REJECTED, ""},
+        {"no name", R"({"command":"set_name"})", FieldOutcome::ABSENT, ""},
+        {"a name that is not a string", R"({"command":"set_name","name":5})",
+         FieldOutcome::ABSENT, ""},
+        {"a name with a control character", R"({"command":"set_name","name":"Record\tplayer"})",
+         FieldOutcome::KEPT, "Record\tplayer"},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        JsonDocument doc;
+        JsonObject root;
+        ASSERT_TRUE(parse(R"({"type":"server/command","payload":{"source":)" + row.source + "}}",
+                          doc, root));
+        ServerSourceCommandObject command;
+        ASSERT_TRUE(process_server_command_source(root, &command));
+        EXPECT_EQ(command.command, SourceCommand::SET_NAME);
+        std::string_view name;
+        EXPECT_EQ(source_name_from_wire(root["payload"]["source"]["name"], &name), row.outcome);
+        if (row.outcome == FieldOutcome::KEPT) {
+            EXPECT_EQ(name, row.set_to);
+        }
+    }
+}
+
+// roles/source/v1.md "client/state source object": supported_commands and name are absent while
+// the source accepts no command besides start and stop and while the input has no name.
+TEST(Protocol, FormatClientStateSourceNameAndCommands) {
+    struct Row {
+        const char* name;
+        bool lists_set_name;
+        bool named;
+    };
+    const Row rows[] = {
+        {"Control: set_name listed and a name", true, true},
+        {"a name without set_name, such as an optical input", false, true},
+        {"set_name listed, no name yet", true, false},
+        {"neither", false, false},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        ClientStateMessage msg;
+        msg.source = ClientSourceStateObject{};
+        if (row.lists_set_name) {
+            msg.source->supported_commands.insert(SourceCommand::SET_NAME);
+        }
+        if (row.named) {
+            ASSERT_TRUE(msg.source->name.emplace().assign("Record player"));
+        }
+        JsonDocument doc;
+        ASSERT_FALSE(deserializeJson(doc, built_text([&](JsonDocument& message) {
+                                         build_client_state_message(&msg, message);
+                                     })));
+        JsonVariantConst source = doc["payload"]["source"];
+        ASSERT_FALSE(source.isNull()) << "the source object is sent even empty";
+        ASSERT_EQ(!source["supported_commands"].isNull(), row.lists_set_name);
+        if (row.lists_set_name) {
+            ASSERT_EQ(source["supported_commands"].as<JsonArrayConst>().size(), 1U);
+            EXPECT_EQ(source["supported_commands"][0].as<std::string>(), "set_name");
+        }
+        EXPECT_EQ(source["name"] | std::string("(absent)"), row.named ? "Record player" : "(absent)");
     }
 }
 

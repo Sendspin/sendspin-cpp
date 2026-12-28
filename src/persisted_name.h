@@ -13,7 +13,7 @@
 // limitations under the License.
 
 /// @file persisted_name.h
-/// @brief Codec for the stored client name (persistence_keys::CLIENT_NAME)
+/// @brief Codec for a stored name (persistence_keys::CLIENT_NAME, SOURCE_NAME)
 
 #pragma once
 

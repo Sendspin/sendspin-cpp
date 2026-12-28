@@ -139,6 +139,9 @@ struct AdmittedEntry {
     bool set_name_listed{false};
     /// The player commands the last client/state sent to this connection listed.
     EnumSet<SendspinPlayerCommand> player_commands_listed{};
+    /// The last client/state sent to this connection listed the source's set_name
+    /// (SendspinClient::takes_source_name()).
+    bool source_name_listed{false};
     /// This connection's time burst holds a high-performance request: from the tick its burst
     /// came due until no burst runs once it is granted, or the connection leaves the slot. The
     /// burst sends nothing until the main loop has granted the request (see run_time_sync()).
