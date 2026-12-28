@@ -296,7 +296,7 @@ struct SendspinClientConfig {
 
     /// @brief Default protocol task stack size in bytes (ESP-IDF only). Derived in
     /// tools/stack_usage/README.md.
-    static constexpr size_t DEFAULT_PROTOCOL_TASK_STACK_SIZE = 7680U;
+    static constexpr size_t DEFAULT_PROTOCOL_TASK_STACK_SIZE = 7168U;
 
     size_t protocol_task_stack_size{
         DEFAULT_PROTOCOL_TASK_STACK_SIZE};  ///< Protocol task stack size in bytes (ESP-IDF only).
@@ -509,6 +509,12 @@ struct PlayerRoleConfig {
     /// @brief Memory placement for the decode buffer (ESP-IDF only; ignored on host).
     /// Defaults to PREFER_EXTERNAL (SPIRAM).
     MemoryLocation decode_buffer_location{MemoryLocation::PREFER_EXTERNAL};
+
+    /// @brief Lets servers set the player's multichannel group with set_multichannel_group
+    /// (roles/player/v1.md "Multichannel Groups"), offered only while a persistence provider is
+    /// set. The group is persisted under persistence_keys::MULTICHANNEL_GROUP. See
+    /// docs/integration-guide.md "Letting Servers Set the Multichannel Group".
+    bool multichannel_group_adjustable{false};
 };
 
 // ============================================================================

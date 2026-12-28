@@ -115,6 +115,31 @@ Each `AudioSupportedFormatObject` declares a codec/channels/sample_rate/bit_dept
 
 The format of the decoded audio comes with each write to the listener (see [PlayerRoleListener](#playerrolelistener-required-if-using-player-role)).
 
+#### Letting Servers Set the Multichannel Group
+
+Set `PlayerRoleConfig::multichannel_group_adjustable` to let servers store the player's multichannel
+group, such as a stereo pair, on the player (roles/player/v1.md "Multichannel Groups"). It takes
+effect only while a persistence provider is set (see
+[SendspinPersistenceProvider](#sendspinpersistenceprovider-optional)). The group a server sets is
+persisted under `persistence_keys::MULTICHANNEL_GROUP` and reported through
+`PlayerRoleListener::on_multichannel_group_changed()`. The player only keeps and reports the group:
+it never selects or remaps the channels of a stream. A group the device holds itself is set with
+`update_multichannel_group()`, whether or not servers may set it (see
+[Updating Player State](#updating-player-state)).
+
+Of the groups servers set between two `loop()` calls only the last is written; `stop()` and the
+destructor write one still pending. A `start()` with the same provider as the previous one keeps the
+current group even if its write was rejected; one with a different provider loads the group stored
+there, or its stored removal, unless `update_multichannel_group()` set a group while the client was
+stopped: that one is kept and stored.
+
+A server can set the group only while its player role is active, and only on a paired session once
+the client holds a pairing record (see [Paired Sessions](#paired-sessions)); any other
+`set_multichannel_group` is ignored. Where it is offered, a group whose id is not 43 base64url
+characters or that has a value outside its limits closes the connection (messaging.md "Out-of-range
+values"); one malformed in another way, or with a channel `update_multichannel_group()` would
+refuse, is ignored.
+
 ### Controller Role (Playback Commands)
 
 Lets your application send transport commands (play, pause, next, etc.) and receive the server's controller state (volume, mute, repeat, shuffle, supported commands).
@@ -265,20 +290,22 @@ already ended; the artwork, metadata, controller and color roles carry on.
 
 Every string the library hands you from a server is that server's own text: `TrackMetadata`'s text
 fields (`artwork_url` among them), `GroupState::group_name`, `ServerInformation::name`, a name a
-server set (`SendspinClient::name()`, `on_name_changed()`) and, with the message trace, each traced
-message's `plaintext`. With unpaired access on, any server on the network can send it. The library
-bounds each field and checks that it is UTF-8, except `plaintext`, which is traced as it arrived. In
-the others, `artwork_url` aside, it also replaces each control character with a space (U+0000-U+001F
-and U+007F) or two (U+0080-U+009F), but it escapes nothing. Before you use one:
+server set (`SendspinClient::name()`, `on_name_changed()`), the name and channels of a multichannel
+group a server set (`MultichannelGroup`) and, with the message trace, each traced message's
+`plaintext`. With unpaired access on, any server on the network can send it. The library bounds each
+field and checks that it is UTF-8, except `plaintext`, which is traced as it arrived. In the others,
+`artwork_url` and a group's channels aside, it also replaces each control character with a space
+(U+0000-U+001F and U+007F) or two (U+0080-U+009F), but it escapes nothing. Before you use one:
 
 - Escape it for whatever shows it: HTML-escape it for a web page, never act on links or markup in
   it, and drop or replace what a display cannot draw.
-- Escape `artwork_url` and `plaintext` before writing them to a terminal or a log: they may hold
-  control characters and embedded NULs. Written as it is, an ESC or a C1 CSI (U+009B) starts an
-  escape sequence that can recolor or rewrite earlier output, set the window title, write the
-  clipboard or plant a link, and a CR or LF forges a log line of its own. Replace every C0 control,
-  DEL and C1 control with a visible form such as `\x1b`, as `escape_for_terminal()` in
-  `examples/common/terminal_text.h` does, and only then print with `%.*s`, which stops at a NUL.
+- Escape `artwork_url`, a group's channels and `plaintext` before writing them to a terminal or a
+  log: they may hold control characters and embedded NULs. Written as it is, an ESC or a C1 CSI
+  (U+009B) starts an escape sequence that can recolor or rewrite earlier output, set the window
+  title, write the clipboard or plant a link, and a CR or LF forges a log line of its own. Replace
+  every C0 control, DEL and C1 control with a visible form such as `\x1b`, as
+  `escape_for_terminal()` in `examples/common/terminal_text.h` does, and only then print with
+  `%.*s`, which stops at a NUL.
 - Treat each view as length-delimited bytes, not a C string: no NUL need follow it.
 - Check `artwork_url` before fetching it: accept only the schemes you fetch (`http`, `https`) and
   only a host you expect, such as the server's own address. Otherwise a server can point the device
@@ -342,6 +369,9 @@ struct MyPlayerListener : PlayerRoleListener {
 
     // Optional: Called when the server changes the output delay.
     void on_output_delay_changed(uint16_t delay_ms) override { }
+
+    // Optional: Called when a server set the multichannel group, or removed it (nullopt).
+    void on_multichannel_group_changed(std::optional<MultichannelGroup> group) override { }
 
     AudioFormat output_format;  // Sync task thread only
 };
@@ -659,7 +689,10 @@ Provisioning writes from inside `start()` rather than in response to a runtime e
 `write_blob(persistence_keys::PAIRING_PSK, ...)` when no Pairing PSK is stored and none is
 configured. After a server renamed the client, `start()` also calls
 `write_blob(persistence_keys::CLIENT_NAME, ...)` on a provider that differs from the previous
-`start()`'s and holds none.
+`start()`'s and holds none. With `PlayerRoleConfig::multichannel_group_adjustable` on, it does the
+same with `MULTICHANNEL_GROUP` for the group the player has, and also writes a group
+`update_multichannel_group()` set while the client was stopped, unless the provider already
+stores it.
 
 #### Keyspace
 
@@ -684,6 +717,7 @@ byte order: a blob is only ever read back by the device that wrote it.
 | `persistence_keys::LAST_PLAYED` | `LAST_PLAYED_SIZE` (32) | The X25519 public key of the last-playback server, the key its base64url `server_id` encodes. |
 | `persistence_keys::OUTPUT_DELAY` | `OUTPUT_DELAY_SIZE` (2) | A `uint16_t`: the player's output delay in milliseconds. |
 | `persistence_keys::CLIENT_NAME` | `CLIENT_NAME_SIZE` (65) | The client's name as a server set it: a length byte, then that many bytes of UTF-8, zero padded. Read and written only with `SendspinClientConfig::name_adjustable` set. |
+| `persistence_keys::MULTICHANNEL_GROUP` | `MULTICHANNEL_GROUP_SIZE` (373) | The player's multichannel group, or its removal, laid out as `sendspin/persistence_keys.h` describes. Read and written only with `PlayerRoleConfig::multichannel_group_adjustable` set. |
 
 `sendspin/persistence_codec.h` is public so a custom provider (or a test) can inspect or seed
 the record slot / `PAIRING_PSK` content in exactly the format the library itself
@@ -715,7 +749,7 @@ recency writes only the order.
 - `commit()` makes every accepted write durable. The library calls it once after a batch of
   accepted writes that holds pairing material (`KEYPAIR`, `PAIRING_PSK`, or a record slot) and,
   for a pairing, does so before `on_paired` fires. Writes to `RECORD_ORDER`,
-  `LAST_PLAYED`, `OUTPUT_DELAY` and `CLIENT_NAME` never trigger it, so a provider that queues its writes may
+  `LAST_PLAYED`, `OUTPUT_DELAY`, `CLIENT_NAME` and `MULTICHANNEL_GROUP` never trigger it, so a provider that queues its writes may
   batch those on its own schedule. A provider that writes through in `write_blob()` keeps the
   default, which returns `true`. A `false` return is logged like a rejected write and not
   retried.
@@ -1129,7 +1163,8 @@ post-pairing rekey completes. Read it before `is_connected()`: between a re-hand
 reads `false`, and a `true` `is_connected()` read after it means that session is activated.
 
 A client that holds a pairing record offers the commands that change a setting it keeps only on
-paired sessions: `set_output_delay` (roles/player/v1.md "Output delay") and `set_name`
+paired sessions: `set_output_delay` (roles/player/v1.md "Output delay"),
+`set_multichannel_group` (roles/player/v1.md "client/state player object") and `set_name`
 (messaging.md "server/command" "Name"). On an unpaired session its `client/state` leaves them out
 and the library ignores them. A client that holds no record offers them on every session.
 
@@ -1242,6 +1277,14 @@ player.update_output_delay(50);  // User-adjustable delay in ms
 // is not applied to sync timing and is reported as 0 in client state.
 player.set_output_delay_adjustable(true);
 
+// A multichannel group the device holds itself, such as one set up in firmware; false when it is
+// refused. The id below is only an illustration. A real one is 32 bytes from a cryptographically
+// secure generator, base64url encoded, made once by whoever forms the group, stored, and shared
+// only by that group's members: two installations that copy one id are treated as one group.
+const MultichannelSpeaker speakers[] = {{.channel = "front_left"}};
+player.update_multichannel_group(MultichannelGroup{
+    .id = "dkq0o1sWbDR216UH6JWUM70eQpyjPgJqPaGo-PGWC88", .name = "Living room", .speakers = speakers});
+
 // Volume and mute are server-adjustable by default. Disable either for a fixed-level output
 // (e.g. line out to an amplifier): client state omits its value and the server's command is ignored.
 player.set_volume_adjustable(false);
@@ -1314,6 +1357,7 @@ uint8_t vol = player.get_volume();
 bool muted = player.get_muted();
 uint16_t delay = player.get_output_delay_ms();
 auto stream = player.stream_info();             // Main loop only; nullopt while no stream is active
+auto multichannel_group = player.multichannel_group();  // Main loop only; nullopt in none
 
 // Controller state
 auto& ctrl = controller.get_controller_state();  // volume, muted, repeat, shuffle, supported_commands, seek_max_ms
@@ -1539,7 +1583,7 @@ X25519 keypair and read back via `client.client_id()` after `start()`.
 | `websocket_stack_size` | `size_t` | `4608` | esp_websocket_client task stack size in bytes (ESP-IDF only), the outbound connection's transport task. Derived as for `httpd_stack_size`. Values below the default are clamped up to it with a warning. Raising it is allowed. |
 | `protocol_task_psram_stack` | `bool` | `false` | Allocate the protocol task (`SsProto`) stack in PSRAM (ESP-IDF only). The task never writes flash (the persistence provider runs on the main loop), so its stack may live in PSRAM; a consumer that already exposes `httpd_psram_stack` (ESPHome does) should pass this through beside it, which moves the largest library task stack out of internal RAM on a device with PSRAM. |
 | `protocol_task_priority` | `unsigned` | `5` | FreeRTOS priority for the protocol task (ESP-IDF only). Defaults to the httpd task's priority, below the player's sync task. |
-| `protocol_task_stack_size` | `size_t` | `7680` | Protocol task stack size in bytes (ESP-IDF only). Every Noise handshake (including the in-band re-handshake after pairing, with its X25519 crypto), the pairing exchange (CPace and SHA-512), the JSON parse, the role handlers and every send run on this task. Derived as for `httpd_stack_size`. Values below the default are clamped up to it with a warning. |
+| `protocol_task_stack_size` | `size_t` | `7168` | Protocol task stack size in bytes (ESP-IDF only). Every Noise handshake (including the in-band re-handshake after pairing, with its X25519 crypto), the pairing exchange (CPace and SHA-512), the JSON parse, the role handlers and every send run on this task. Derived as for `httpd_stack_size`. Values below the default are clamped up to it with a warning. |
 | `server_port` | `uint16_t` | `8928` | WebSocket server port |
 | `accept_inbound_connections` | `bool` | `true` | Whether to run the WebSocket server that servers connect to. `false` leaves `connect_to()` as the only way a server reaches the client, for a client that dials one configured server and must not be reachable by any other; `server_port` is then unused. |
 | `server_max_connections` | `uint8_t` | `4` | Maximum simultaneous WebSocket connections (one established, two unproven, and one spare so a surplus peer can be closed at once); at most 7 on ESP, where a larger value is clamped |
@@ -1575,6 +1619,7 @@ Configuration passed to `client.add_player()`.
 | `psram_stack` | `bool` | `false` | Allocate sync/decode task stack in PSRAM (ESP-IDF only) |
 | `priority` | `unsigned` | `6` | FreeRTOS priority for the sync/decode task (ESP-IDF only). The default value, `6`, is one above the default `httpd_priority` (`5`). If you customize priorities, keep this above `httpd_priority` so the HTTP server task cannot starve the decoder during the initial burst of encoded audio that fills the buffer at stream start. |
 | `decode_buffer_location` | `MemoryLocation` | `PREFER_EXTERNAL` | Memory placement preference for the decode buffer, about 4 KB allocated by `client.start()`, which fails and logs if it cannot be. `PREFER_EXTERNAL` tries SPIRAM first and falls back to internal RAM; `PREFER_INTERNAL` does the reverse. ESP-IDF only; ignored on host. |
+| `multichannel_group_adjustable` | `bool` | `false` | Lets servers set the player's multichannel group while a persistence provider is set; see [Letting Servers Set the Multichannel Group](#letting-servers-set-the-multichannel-group). |
 
 Each entry in `audio_formats` is an `AudioSupportedFormatObject`:
 
@@ -1757,8 +1802,9 @@ format arrives as the `format` argument of `on_pairing_code`.
 | `VOLUME` | Volume adjustment from the server |
 | `MUTE` | Mute state change from the server |
 | `SET_OUTPUT_DELAY` | Output delay adjustment from the server |
+| `SET_MULTICHANNEL_GROUP` | Multichannel group set or removed by the server |
 
-These represent commands the server can send to the player. The player advertises which commands it supports. `VOLUME` and `MUTE` are advertised unless disabled with `player.set_volume_adjustable(false)` / `player.set_mute_adjustable(false)`; enable `SET_OUTPUT_DELAY` with `player.set_output_delay_adjustable(true)`. An unpaired session is not offered `SET_OUTPUT_DELAY` while the client holds a pairing record.
+These represent commands the server can send to the player. The player advertises which commands it supports. `VOLUME` and `MUTE` are advertised unless disabled with `player.set_volume_adjustable(false)` / `player.set_mute_adjustable(false)`; enable `SET_OUTPUT_DELAY` with `player.set_output_delay_adjustable(true)`, and `SET_MULTICHANNEL_GROUP` with `PlayerRoleConfig::multichannel_group_adjustable` (see [Letting Servers Set the Multichannel Group](#letting-servers-set-the-multichannel-group)). An unpaired session is offered neither while the client holds a pairing record.
 
 ### SendspinGoodbyeReason
 

@@ -20,10 +20,13 @@
 #include "audio_types.h"
 #include "inbound_ring.h"
 #include "inbox.h"
+#include "protocol_messages.h"
+#include "sendspin/persistence_keys.h"
 #include "sendspin/player_role.h"
 #include "sync_task.h"
 #include "teardown_tracker.h"
 
+#include <array>
 #include <atomic>
 #include <memory>
 #include <optional>
@@ -80,7 +83,29 @@ struct PlayerRole::Impl : RoleTeardown {
         /// about to run, so a STREAM_END the drain holds for the sync task to go idle is
         /// re-examined then (see awaiting_sync_idle) rather than on every loop().
         InboxSlot<bool> sync_idle_slot;
+        /// A server's set_multichannel_group, nullopt for a removal, filled in place by the
+        /// protocol task (handle_set_multichannel_group()). Not generation-stamped: a group the
+        /// client took is kept even when a teardown follows.
+        InboxSlot<std::optional<MultichannelGroupState>> multichannel_group_slot;
     };
+
+    /// @brief A stored multichannel group blob (persistence_keys::MULTICHANNEL_GROUP)
+    using PersistedMultichannelGroup =
+        std::array<uint8_t, persistence_keys::MULTICHANNEL_GROUP_SIZE>;
+
+    /// @brief Encodes `group`, or no group, as a stored multichannel group blob into `blob`
+    static void encode_multichannel_group(const std::optional<MultichannelGroupState>& group,
+                                          PersistedMultichannelGroup& blob);
+
+    /// @brief Whether `blob` stores `group`, or no group for nullopt: what decoding it gives
+    static bool holds_multichannel_group(const PersistedMultichannelGroup& blob,
+                                         const std::optional<MultichannelGroupState>& group);
+
+    /// @brief Decodes a stored multichannel group blob into `out`
+    /// @return false, leaving `out` unchanged, when the blob is malformed or its name or a channel
+    ///         is not sendable (is_sendable_text()).
+    static bool decode_multichannel_group(const PersistedMultichannelGroup& blob,
+                                          std::optional<MultichannelGroupState>& out);
 
     // ========================================
     // Internal integration methods (called by SendspinClient)
@@ -120,6 +145,9 @@ struct PlayerRole::Impl : RoleTeardown {
     /// keeps the earlier audio playing.
     void handle_stream_clear_from(int64_t from_us) const;
     void handle_server_command(const ServerCommandMessage& cmd) const;
+    /// @brief Hands the main loop a set_multichannel_group's group, which
+    /// check_multichannel_group() found SET or REMOVE (absent).
+    void handle_set_multichannel_group(JsonVariantConst group) const;
     /// @brief Holds a PLAYER_STREAM event (code: PlayerStreamCallbackType; serial: a STREAM_START's
     /// stream ordinal) in awaiting_sync_idle_events. Main loop.
     void on_stream_ring_event(const InboxEvent& event);
@@ -129,14 +157,15 @@ struct PlayerRole::Impl : RoleTeardown {
         this->event_state->sync_idle_slot.write(true);
     }
     // True if this tick has drainable player work: a server command (volume/mute/output delay)
-    // in command_slot; the sync task having left a stream (sync_idle_slot) while a STREAM_END
-    // waits for it; or stream lifecycle events in awaiting_sync_idle_events, appended by
-    // on_stream_ring_event() during this tick's ring dispatch or by a teardown's catch-up
-    // (complete_teardown()), that are not held for the sync task. stream_params_slot's own topic
-    // bit needs no term: it is only ever consumed from the STREAM_START branch while that event
-    // sits in awaiting_sync_idle_events.
+    // in command_slot or a multichannel group in multichannel_group_slot; the sync task having left
+    // a stream (sync_idle_slot) while a STREAM_END waits for it; or stream lifecycle events in
+    // awaiting_sync_idle_events, appended by on_stream_ring_event() during this tick's ring
+    // dispatch or by a teardown's catch-up (complete_teardown()), that are not held for the sync
+    // task. stream_params_slot's own topic bit needs no term: it is only ever consumed from the
+    // STREAM_START branch while that event sits in awaiting_sync_idle_events.
     bool needs_drain(uint32_t pending_bits) const {
-        return (pending_bits & (INBOX_TOPIC_PLAYER_COMMAND | INBOX_TOPIC_PLAYER_SYNC_IDLE)) != 0 ||
+        return (pending_bits & (INBOX_TOPIC_PLAYER_COMMAND | INBOX_TOPIC_PLAYER_SYNC_IDLE |
+                                INBOX_TOPIC_PLAYER_MULTICHANNEL_GROUP)) != 0 ||
                (!this->awaiting_sync_idle_events.empty() && !this->awaiting_sync_idle);
     }
     void drain_events();
@@ -166,6 +195,7 @@ struct PlayerRole::Impl : RoleTeardown {
     void update_volume(uint8_t volume);
     void update_muted(bool muted);
     void update_output_delay(uint16_t delay_ms);
+    bool update_multichannel_group(std::optional<MultichannelGroup> group);
 
     // ========================================
     // Helpers
@@ -178,6 +208,34 @@ struct PlayerRole::Impl : RoleTeardown {
     void load_output_delay();
     void persist_output_delay() const;
     uint16_t get_effective_output_delay_ms() const;
+    /// @brief Loads the stored multichannel group while it is adjustable, or gives a provider
+    /// that holds none the player's group. Main loop, start(), when its persistence provider
+    /// differs from the previous start()'s (multichannel_group_loaded_from).
+    void load_multichannel_group();
+    /// @brief Makes received_multichannel_group the player's group when it differs, persisted
+    /// while adjustable.
+    /// @return Whether the group changed.
+    bool adopt_received_multichannel_group();
+    /// @brief adopt_received_multichannel_group(), then, for a change, published and reported to
+    /// the listener when a server set it.
+    void apply_received_multichannel_group(bool from_server);
+    /// @brief Stores a group a server set since the last drain, published nowhere and reported
+    /// to no listener. Client destructor, once the protocol task is joined.
+    void store_pending_multichannel_group();
+    /// @brief Writes multichannel_group through the persistence provider while it is adjustable.
+    /// Main loop only.
+    void persist_multichannel_group();
+    /// @brief persist_multichannel_group(), unless the stored group is already that one. Main
+    /// loop, start().
+    void store_multichannel_group_if_changed();
+    /// @brief The speakers of a multichannel group's view
+    using SpeakerViews = std::array<MultichannelSpeaker, MAX_MULTICHANNEL_SPEAKERS>;
+    /// @brief Views `group`, pointing `speakers` at its channels
+    static std::optional<MultichannelGroup> view_of(
+        const std::optional<MultichannelGroupState>& group, SpeakerViews& speakers);
+    /// @brief The multichannel group as PlayerRole::multichannel_group() hands it out. Main loop
+    /// only.
+    std::optional<MultichannelGroup> multichannel_group_view();
 
     // ========================================
     // Fields
@@ -187,6 +245,21 @@ struct PlayerRole::Impl : RoleTeardown {
     PlayerRoleConfig config;
     /// The stream the latest STREAM_START announced (stream_info()). Main loop only.
     PlayerStreamInfo stream_info{};
+    /// The multichannel group the player reports. Main loop only.
+    std::optional<MultichannelGroupState> multichannel_group;
+    /// A group taken from multichannel_group_slot or given to update_multichannel_group(), before
+    /// apply_received_multichannel_group() compares it with multichannel_group. Main loop only.
+    std::optional<MultichannelGroupState> received_multichannel_group;
+    /// The speakers multichannel_group() views. Main loop only.
+    SpeakerViews speaker_views{};
+    /// The group on_multichannel_group_changed() was last handed, and its speakers. Main loop
+    /// only.
+    std::optional<MultichannelGroupState> reported_multichannel_group;
+    SpeakerViews reported_speaker_views{};
+    /// The stored group blob the persistence calls encode into or read into, held here rather than
+    /// on the main loop's stack (docs/conventions.md "Embedded resource discipline"). Main loop
+    /// only.
+    PersistedMultichannelGroup multichannel_group_blob{};
     std::vector<InboxEvent> awaiting_sync_idle_events;
 
     // Pointer fields
@@ -195,6 +268,9 @@ struct PlayerRole::Impl : RoleTeardown {
     Inbox* inbox{nullptr};
     PlayerRoleListener* listener{nullptr};
     SendspinPersistenceProvider* persistence{nullptr};
+    /// The provider the multichannel group was last loaded from; nullopt before the first start().
+    /// Main loop only.
+    std::optional<SendspinPersistenceProvider*> multichannel_group_loaded_from;
     std::unique_ptr<SyncTask> sync_task;
 
     // size_t fields
@@ -217,6 +293,10 @@ struct PlayerRole::Impl : RoleTeardown {
     // to go idle; the drain then runs again when sync_idle_slot is written. Main loop only.
     bool awaiting_sync_idle{false};
     bool high_performance_requested_for_playback{false};
+    /// Whether update_multichannel_group() was called while the client was stopped: that group is
+    /// written nowhere until the next start(), which keeps it over the stored one and stores it.
+    /// Main loop only.
+    bool multichannel_group_set_while_stopped{false};
     bool mute_adjustable{true};
     bool muted{false};
     // True between the drained STREAM_START and STREAM_END callbacks (main-thread only); keeps

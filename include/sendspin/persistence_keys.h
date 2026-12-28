@@ -117,6 +117,14 @@ inline constexpr const char* CLIENT_NAME = "client_name";
 /// Size of the `CLIENT_NAME` blob: the length byte and the 64 bytes a name holds at most.
 inline constexpr size_t CLIENT_NAME_SIZE = 65;
 
+/// Raw bytes: the player's multichannel group (PlayerRoleConfig::multichannel_group_adjustable):
+/// its speaker count (0 for none), the 43 characters of its id, the length byte of its name (255
+/// for none) and 64 name bytes, then for each of 8 speakers the length byte of its channel and 32
+/// channel bytes. Unused bytes are zero.
+inline constexpr const char* MULTICHANNEL_GROUP = "mc_group";
+/// Size of the `MULTICHANNEL_GROUP` blob.
+inline constexpr size_t MULTICHANNEL_GROUP_SIZE = 373;
+
 }  // namespace persistence_keys
 
 }  // namespace sendspin

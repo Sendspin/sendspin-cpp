@@ -215,6 +215,8 @@ TEST(Protocol, EnumWireStringsRoundTrip) {
                    std::pair{SendspinPlayerCommand::VOLUME, "volume"},
                    std::pair{SendspinPlayerCommand::MUTE, "mute"},
                    std::pair{SendspinPlayerCommand::SET_OUTPUT_DELAY, "set_output_delay"},
+                   std::pair{SendspinPlayerCommand::SET_MULTICHANNEL_GROUP,
+                             "set_multichannel_group"},
                },
                player_command_from_string, "unknown");
 
@@ -624,7 +626,9 @@ namespace {
 constexpr auto VOLUME = SendspinPlayerCommand::VOLUME;
 constexpr auto MUTE = SendspinPlayerCommand::MUTE;
 constexpr auto SET_OUTPUT_DELAY = SendspinPlayerCommand::SET_OUTPUT_DELAY;
-const EnumSet<SendspinPlayerCommand> EVERY_PLAYER_COMMAND{VOLUME, MUTE, SET_OUTPUT_DELAY};
+constexpr auto SET_MULTICHANNEL_GROUP = SendspinPlayerCommand::SET_MULTICHANNEL_GROUP;
+const EnumSet<SendspinPlayerCommand> EVERY_PLAYER_COMMAND{VOLUME, MUTE, SET_OUTPUT_DELAY,
+                                                          SET_MULTICHANNEL_GROUP};
 
 // Wraps a player command object in a server/command envelope, parses it, and returns the parsed
 // player command (nullopt if the envelope or command failed to parse). The command object's fields
@@ -698,8 +702,25 @@ TEST(Protocol, PlayerCommandIsJudgedBeforeItsValues) {
          R"({"command":"volume","mute":true,"output_delay_ms":300})", P, {}, {}, {}},
         {"volume not taken, out of range", {MUTE, SET_OUTPUT_DELAY},
          R"({"command":"volume","volume":101})", I, {}, {}, {}},
-        {"a command the role does not offer", ALL,
-         R"({"command":"set_multichannel_group","volume":101})", I, {}, {}, {}},
+        {"set_multichannel_group beside the other values", ALL,
+         R"({"command":"set_multichannel_group","volume":50,"mute":true,"output_delay_ms":300})", P,
+         {}, {}, {}},
+        {"set_multichannel_group beside a volume out of range", ALL,
+         R"({"command":"set_multichannel_group","volume":101})", R, {}, {}, {}},
+        {"set_multichannel_group with a malformed group", ALL,
+         R"({"command":"set_multichannel_group","multichannel_group":5})", I, {}, {}, {}},
+        {"set_multichannel_group with a group out of range", ALL,
+         R"({"command":"set_multichannel_group","multichannel_group":{"speakers":[]}})", R, {}, {},
+         {}},
+        {"set_multichannel_group not taken, its group out of range", {VOLUME},
+         R"({"command":"set_multichannel_group","multichannel_group":{"speakers":[]}})", I, {}, {},
+         {}},
+        {"volume beside a malformed group", ALL,
+         R"({"command":"volume","volume":50,"multichannel_group":5})", P, 50, {}, {}},
+        {"volume beside a group out of range", ALL,
+         R"({"command":"volume","volume":50,"multichannel_group":{"speakers":[]}})", R, {}, {}, {}},
+        {"a command the role does not define", ALL, R"({"command":"set_balance","volume":101})", I,
+         {}, {}, {}},
         {"no command", ALL, R"({"volume":50})", I, {}, {}, {}},
     };
     for (const Row& row : rows) {
@@ -2880,6 +2901,231 @@ TEST(Protocol, ServerCommandClientValidation) {
         if (row.outcome == ClientCommandOutcome::SET_NAME) {
             EXPECT_EQ(name.view(), row.set_to);
         }
+    }
+}
+
+// is_sendable_text(): the JSON writer sends the text as valid JSON and UTF-8. Of the control
+// characters, it escapes the five JSON has a short escape for and passes the others through raw.
+TEST(Protocol, SendableTextIsUtf8WithOnlyShortEscapedControlCharacters) {
+    struct Row {
+        const char* name;
+        std::string text;
+        bool sendable;
+    };
+    const Row rows[] = {
+        {"Control: plain text", "Kitchen", true},
+        {"multi-byte UTF-8", "K\xC3\xBC"
+                             "che",
+         true},
+        {"the five short escapes", "\b\f\n\r\t", true},
+        {"a quote and a backslash", "\"\\", true},
+        {"a control character without a short escape", "a\x01"
+                                                       "b",
+         false},
+        {"the last control character", "a\x1F", false},
+        {"NUL", std::string("a\0b", 3), false},
+        {"a lone lead byte at the end", "Kitchen\xC3", false},
+        {"an overlong form", "\xC0\x80", false},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        EXPECT_EQ(is_sendable_text(row.text), row.sendable);
+        if (!row.sendable) {
+            continue;
+        }
+        JsonDocument doc;
+        doc["name"] = row.text;
+        std::string out;
+        serializeJson(doc, out);
+        EXPECT_TRUE(is_valid_utf8(out));
+        // Minified, so any byte below 0x20 would be a raw control character.
+        EXPECT_TRUE(std::none_of(out.begin(), out.end(),
+                                 [](char c) { return static_cast<unsigned char>(c) < 0x20; }))
+            << out;
+    }
+}
+
+// roles/player/v1.md "client/state player object" and "server/command player object": the
+// multichannel_group of a set_multichannel_group. An id that is not 43 base64url characters is a
+// protocol error, as is a name, a speaker count or a channel outside its limit (messaging.md
+// "Out-of-range values"); a malformed group is ignored, and so is one with a channel the client
+// could not send back unchanged (is_sendable_text()); leaving it out removes the stored one; a
+// channel this library does not know is kept as it is. A null field counts as absent, as for
+// every optional field this library reads: a null group removes, a null name is no name, and a
+// null id, speakers list or channel is a required field missing. A value out of its range is a
+// protocol error whatever defect beside it would only have the group ignored, in either order.
+TEST(Protocol, CheckMultichannelGroup) {
+    const std::string id = "dkq0o1sWbDR216UH6JWUM70eQpyjPgJqPaGo-PGWC88";
+    const auto group = [](const std::string& id_json, const std::string& rest) {
+        return R"({"id":)" + id_json + rest + "}";
+    };
+    const auto speakers = [](size_t count, const std::string& channel) {
+        std::string list = R"(,"speakers":[)";
+        for (size_t i = 0; i < count; ++i) {
+            list += (i == 0 ? "" : ",") + std::string(R"({"channel":")") + channel + R"("})";
+        }
+        return list + "]";
+    };
+    const std::string quoted_id = '"' + id + '"';
+    struct Row {
+        const char* name;
+        std::optional<std::string> group;
+        MultichannelGroupOutcome outcome;
+    };
+    const Row rows[] = {
+        {"Control: one named speaker",
+         group(quoted_id, R"(,"name":"Living room")" + speakers(1, "front_left")),
+         MultichannelGroupOutcome::SET},
+        {"eight speakers, a 64-byte name and 32-byte channels",
+         group(quoted_id, R"(,"name":")" + std::string(64, 'n') + '"' +
+                              speakers(8, std::string(32, 'c'))),
+         MultichannelGroupOutcome::SET},
+        {"a channel this library does not know", group(quoted_id, speakers(1, "front_wide")),
+         MultichannelGroupOutcome::SET},
+        {"no name", group(quoted_id, speakers(2, "lfe")), MultichannelGroupOutcome::SET},
+        {"a null name", group(quoted_id, R"(,"name":null)" + speakers(1, "lfe")),
+         MultichannelGroupOutcome::SET},
+        {"a name with control characters",
+         group(quoted_id, R"(,"name":"Living\u0001\troom")" + speakers(1, "lfe")),
+         MultichannelGroupOutcome::SET},
+        {"no multichannel_group", std::nullopt, MultichannelGroupOutcome::REMOVE},
+        {"a null multichannel_group", "null", MultichannelGroupOutcome::REMOVE},
+        {"an id of 42 characters", group('"' + id.substr(1) + '"', speakers(1, "lfe")),
+         MultichannelGroupOutcome::REJECTED},
+        {"an id that is not base64url", group('"' + id.substr(1) + "+\"", speakers(1, "lfe")),
+         MultichannelGroupOutcome::REJECTED},
+        {"an id that is not a string", group("5", speakers(1, "lfe")),
+         MultichannelGroupOutcome::REJECTED},
+        {"a name over 64 bytes",
+         group(quoted_id, R"(,"name":")" + std::string(65, 'n') + '"' + speakers(1, "lfe")),
+         MultichannelGroupOutcome::REJECTED},
+        {"no speakers", group(quoted_id, R"(,"speakers":[])"), MultichannelGroupOutcome::REJECTED},
+        {"nine speakers", group(quoted_id, speakers(9, "lfe")),
+         MultichannelGroupOutcome::REJECTED},
+        {"a channel over 32 bytes", group(quoted_id, speakers(1, std::string(33, 'c'))),
+         MultichannelGroupOutcome::REJECTED},
+        {"no id", R"({"speakers":[{"channel":"lfe"}]})", MultichannelGroupOutcome::IGNORED},
+        {"a null id", group("null", speakers(1, "lfe")), MultichannelGroupOutcome::IGNORED},
+        {"a null speakers list", group(quoted_id, R"(,"speakers":null)"),
+         MultichannelGroupOutcome::IGNORED},
+        {"a null channel", group(quoted_id, R"(,"speakers":[{"channel":null}])"),
+         MultichannelGroupOutcome::IGNORED},
+        {"a channel with a control character JSON has no short escape for",
+         group(quoted_id, speakers(1, R"(front\u0001left)")), MultichannelGroupOutcome::IGNORED},
+        {"a name that is not a string", group(quoted_id, R"(,"name":5)" + speakers(1, "lfe")),
+         MultichannelGroupOutcome::IGNORED},
+        {"no speakers list", group(quoted_id, ""), MultichannelGroupOutcome::IGNORED},
+        {"a speaker without a channel", group(quoted_id, R"(,"speakers":[{}])"),
+         MultichannelGroupOutcome::IGNORED},
+        {"a multichannel_group that is not an object", R"("front_left")",
+         MultichannelGroupOutcome::IGNORED},
+        {"a name that is not a string, then nine speakers",
+         group(quoted_id, R"(,"name":5)" + speakers(9, "lfe")),
+         MultichannelGroupOutcome::REJECTED},
+        {"nine speakers, then a name that is not a string",
+         group(quoted_id, speakers(9, "lfe") + R"(,"name":5)"),
+         MultichannelGroupOutcome::REJECTED},
+        {"no id, nine speakers", "{" + speakers(9, "lfe").substr(1) + "}",
+         MultichannelGroupOutcome::REJECTED},
+        {"nine speakers, then a null id", "{" + speakers(9, "lfe").substr(1) + R"(,"id":null})",
+         MultichannelGroupOutcome::REJECTED},
+        {"a name that is not a string, then a channel over 32 bytes",
+         group(quoted_id, R"(,"name":5)" + speakers(1, std::string(33, 'c'))),
+         MultichannelGroupOutcome::REJECTED},
+        {"a channel with a control character, then one over 32 bytes",
+         group(quoted_id, R"(,"speakers":[{"channel":"front\u0001left"},{"channel":")" +
+                              std::string(33, 'c') + R"("}])"),
+         MultichannelGroupOutcome::REJECTED},
+        {"a channel over 32 bytes, then one with a control character",
+         group(quoted_id, R"(,"speakers":[{"channel":")" + std::string(33, 'c') +
+                              R"("},{"channel":"front\u0001left"}])"),
+         MultichannelGroupOutcome::REJECTED},
+        {"a speaker without a channel, then a channel over 32 bytes",
+         group(quoted_id, R"(,"speakers":[{},{"channel":")" + std::string(33, 'c') + R"("}])"),
+         MultichannelGroupOutcome::REJECTED},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        const std::string player =
+            R"({"command":"set_multichannel_group")" +
+            (row.group.has_value() ? R"(,"multichannel_group":)" + row.group.value() : "") + "}";
+        JsonDocument doc;
+        JsonObject root;
+        ASSERT_TRUE(parse(R"({"type":"server/command","payload":{"player":)" + player + "}}",
+                          doc, root));
+        EXPECT_EQ(check_multichannel_group(root["payload"]["player"]["multichannel_group"]),
+                  row.outcome);
+    }
+}
+
+// roles/player/v1.md "server/command player object": a multichannel_group check_multichannel_group()
+// passed is copied whole, its id, its name and each speaker's channel in the order the speakers
+// come, a channel this library does not know included. The name is plain text, so its control
+// characters are replaced; a channel is kept as it came.
+TEST(Protocol, ReadMultichannelGroupCopiesTheWholeGroup) {
+    const std::string id = "dkq0o1sWbDR216UH6JWUM70eQpyjPgJqPaGo-PGWC88";
+    JsonDocument doc;
+    JsonObject root;
+    ASSERT_TRUE(parse(R"({"group":{"id":")" + id +
+                          R"(","name":"Living\u0001room","speakers":[{"channel":"front_wide"},)"
+                          R"({"channel":"front\tleft"}]}})",
+                      doc, root));
+    ASSERT_EQ(check_multichannel_group(root["group"]), MultichannelGroupOutcome::SET);
+    MultichannelGroupState read;
+    read_multichannel_group(root["group"], &read);
+    EXPECT_EQ(read.id.view(), id);
+    ASSERT_TRUE(read.name.has_value());
+    EXPECT_EQ(read.name->view(), "Living room");
+    ASSERT_EQ(read.channels.size(), 2U);
+    EXPECT_EQ(read.channels[0].view(), "front_wide");
+    EXPECT_EQ(read.channels[1].view(), "front\tleft");
+}
+
+// roles/player/v1.md "client/state player object": multichannel_group carries its id, its name
+// when it has one, and one speaker object per channel, in order; a player in no group leaves it
+// out.
+TEST(Protocol, FormatClientStatePlayerMultichannelGroup) {
+    struct Row {
+        const char* name;
+        bool grouped;
+        bool named;
+    };
+    const Row rows[] = {
+        {"Control: a named group", true, true},
+        {"a group with no name", true, false},
+        {"no group", false, false},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        ClientStateMessage msg;
+        msg.player = ClientPlayerStateObject{};
+        if (row.grouped) {
+            MultichannelGroupState group;
+            ASSERT_TRUE(group.id.assign("dkq0o1sWbDR216UH6JWUM70eQpyjPgJqPaGo-PGWC88"));
+            if (row.named) {
+                ASSERT_TRUE(group.name.emplace().assign("Living room"));
+            }
+            for (const char* channel : {"front_left", "lfe"}) {
+                InlineText<MAX_CHANNEL_BYTES> text;
+                ASSERT_TRUE(text.assign(channel));
+                group.channels.push_back(text);
+            }
+            msg.player->multichannel_group = group;
+        }
+        JsonDocument doc;
+        ASSERT_FALSE(deserializeJson(doc, built_text([&](JsonDocument& message) {
+                                         build_client_state_message(&msg, message);
+                                     })));
+        JsonVariantConst group = doc["payload"]["player"]["multichannel_group"];
+        ASSERT_EQ(!group.isNull(), row.grouped);
+        if (!row.grouped) {
+            continue;
+        }
+        EXPECT_EQ(group["id"].as<std::string>(), "dkq0o1sWbDR216UH6JWUM70eQpyjPgJqPaGo-PGWC88");
+        EXPECT_EQ(!group["name"].isNull(), row.named);
+        ASSERT_EQ(group["speakers"].as<JsonArrayConst>().size(), 2U);
+        EXPECT_EQ(group["speakers"][0]["channel"].as<std::string>(), "front_left");
+        EXPECT_EQ(group["speakers"][1]["channel"].as<std::string>(), "lfe");
     }
 }
 

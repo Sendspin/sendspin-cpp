@@ -156,12 +156,7 @@ uint32_t SendspinClient::protocol_tick() {
     }
 
     // 3. The newest client/state snapshot, sent to every admitted connection that can take it.
-    {
-        ClientStateMessage snapshot;
-        if (this->protocol_task_->take_state(snapshot)) {
-            this->adopt_client_state(snapshot);
-        }
-    }
+    this->adopt_client_state();
 
     // 4. client/init on the outbound connections whose upgrade completed: the server says
     //    nothing before it, so it goes ahead of the receive pass.
@@ -794,6 +789,16 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const 
                 if (take_player) {
                     player_outcome =
                         process_server_command_message(root, player_commands, &cmd_msg);
+                }
+                if (player_outcome == ParseOutcome::PARSED &&
+                    cmd_msg.player->command == SendspinPlayerCommand::SET_MULTICHANNEL_GROUP) {
+                    player_outcome = ParseOutcome::IGNORED;  // Not for handle_server_command()
+                    if (client_command != ClientCommandOutcome::REJECTED) {
+                        // Taken here: the group is read from the document, alive only inside
+                        // extract()
+                        this->player_->impl_->handle_set_multichannel_group(
+                            root["payload"]["player"]["multichannel_group"]);
+                    }
                 }
 #endif
 #ifdef SENDSPIN_ENABLE_SOURCE

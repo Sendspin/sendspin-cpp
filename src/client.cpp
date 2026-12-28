@@ -63,6 +63,7 @@
 #include <algorithm>
 #include <array>
 #include <cinttypes>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -301,6 +302,8 @@ struct SendspinClient::EventState {
     /// The persistence provider the name was last loaded from (load_name()); nullopt before the
     /// first start(). Main loop only.
     std::optional<SendspinPersistenceProvider*> name_loaded_from;
+    /// The client/state snapshot build_client_state() last built. Main loop only.
+    ClientStateMessage state_snapshot;
 
     /// @brief Appends `note` to the pairing slot. Every SendspinClient::note_*() method funnels
     /// through this so the append lives once. PairingNote is anonymous-namespace-private to this
@@ -382,9 +385,14 @@ SendspinClient::~SendspinClient() {
     // listeners must outlive the client.
     if (this->lifecycle_.load(std::memory_order_relaxed) != LifecycleState::STOPPED) {
         this->close_transports();
-        // A rename that arrived after the last loop() tick is still stored, though no listener
-        // hears of it.
+        // A name or group a server set after the last loop() tick is still stored, though no
+        // listener hears of it.
         (void)this->take_pending_name();
+#ifdef SENDSPIN_ENABLE_PLAYER
+        if (this->player_) {
+            this->player_->impl_->store_pending_multichannel_group();
+        }
+#endif
         // The role threads next, as stop() does: each returns the items it holds and unbinds its
         // list from the ring, so the ring's reset below never reaches a list the role resets
         // destroy (a LOCAL item its holder returned but the protocol task never took is counted
@@ -1384,8 +1392,10 @@ void SendspinClient::publish_state() {
     this->protocol_task_->publish_state(this->build_client_state());
 }
 
-ClientStateMessage SendspinClient::build_client_state() const {
-    ClientStateMessage state_msg;
+const ClientStateMessage& SendspinClient::build_client_state() {
+    // Rebuilt in place: a snapshot on the main loop's stack would cost the whole message, the
+    // player's multichannel group included.
+    ClientStateMessage& state_msg = *std::construct_at(&this->event_state_->state_snapshot);
     state_msg.available = this->available_;
     // messaging.md "client/state": a client that supports a client-level command reports the
     // client object.
@@ -1611,16 +1621,20 @@ void SendspinClient::publish_client_state(SendspinConnection* conn) {
     }
 }
 
-void SendspinClient::adopt_client_state(const ClientStateMessage& snapshot) {
+void SendspinClient::adopt_client_state() {
+    // Taken straight into the adopted snapshot: a copy on this task's stack would cost the whole
+    // snapshot, the player's multichannel group included.
+    if (!this->protocol_task_->take_state(this->task_state_->client_state)) {
+        return;
+    }
 #ifdef SENDSPIN_ENABLE_SOURCE
     // roles/source/v1.md "Source command semantics": a source that becomes unavailable clears its
     // authorization and ends its input stream before it reports available: false.
-    if (this->source_ && !snapshot.available) {
+    if (this->source_ && !this->adopted_state_available()) {
         this->source_->impl_->end_stream(
             this->connection_manager_->role_owner(SendspinRole::SOURCE));
     }
 #endif
-    this->task_state_->client_state = snapshot;
     this->connection_manager_->for_each_admitted(
         [this](AdmittedEntry& entry) { this->publish_client_state(entry.conn.get()); });
 }
