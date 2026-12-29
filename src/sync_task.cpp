@@ -62,6 +62,7 @@ static constexpr uint32_t ENCODED_CHUNK_RECEIVE_TIMEOUT_MS = 15U;
 /// @brief Silence (ms) queued per encoded-chunk underflow to keep the DAC fed between chunks. A bit
 /// above ENCODED_CHUNK_RECEIVE_TIMEOUT_MS so it spans one more load wait, though not a strict
 /// bound: the fill bails as soon as a chunk lands and is paced by sink backpressure.
+/// Also the most a hard sync inserts before it measures the gap again (gap_step_frames()).
 static constexpr uint32_t UNDERFLOW_SILENCE_KEEPALIVE_MS = 20U;
 
 /// @brief Timeout (ms) for on_audio_output pushes; bounds how long the sync task blocks on the
@@ -166,6 +167,18 @@ static size_t frame_aligned_silence_bytes(const AudioStreamInfo& stream_info,
                                           uint32_t duration_ms) {
     return stream_info.frames_to_bytes(
         stream_info.bytes_to_frames(stream_info.ms_to_bytes(duration_ms)));
+}
+
+/// @brief How much of a gap of `gap_frames` to fill before measuring it again, at most
+/// `max_frames`: the sink's reports go on moving the estimate while silence is written, most of all
+/// once a sink was opened anew for a seek, and silence already written past the gap costs the audio
+/// behind it. Never leaves less than half of `max_frames`, which could pass for in sync and stay
+/// unfilled.
+static uint32_t gap_step_frames(uint32_t gap_frames, uint32_t max_frames) {
+    if (gap_frames <= max_frames) {
+        return gap_frames;
+    }
+    return std::min(max_frames, gap_frames / 2);
 }
 
 /// @brief The format a sink write reports for PCM of `stream_info`: each sample at its container
@@ -441,6 +454,10 @@ SyncTaskState SyncTask::handle_load_chunk(SyncContext& sync_context) {
 }
 
 SyncTaskState SyncTask::handle_synchronize_audio(SyncContext& sync_context) {
+    // Pending here is only what fill_underflow_silence() had left when the chunk arrived. Written
+    // now, it would go out ahead of audio placed without it, and make that late.
+    sync_context.silence_remaining = 0;
+
     // roles/player/v1.md "Large errors and startup": recovery from an underrun snaps to the chunk's
     // timestamp, so measure from now rather than from where the last audio ended.
     const int64_t playtime =
@@ -479,7 +496,7 @@ SyncTaskState SyncTask::handle_synchronize_audio(SyncContext& sync_context) {
 
     if (raw_error > active_threshold) {
         // Buffer will run out before this chunk is supposed to play - insert silence to fill the
-        // gap
+        // gap, a step at a time
         sync_context.hard_syncing = true;
 
         // Compute silence directly in frames from microseconds (avoids ms truncation)
@@ -488,13 +505,16 @@ SyncTaskState SyncTask::handle_synchronize_audio(SyncContext& sync_context) {
              static_cast<uint64_t>(sync_context.current_stream_info.get_sample_rate())) /
             static_cast<uint64_t>(US_PER_SECOND));
         sync_context.silence_remaining =
-            sync_context.current_stream_info.frames_to_bytes(silence_frames);
+            sync_context.current_stream_info.frames_to_bytes(gap_step_frames(
+                silence_frames,
+                sync_context.current_stream_info.bytes_to_frames(frame_aligned_silence_bytes(
+                    sync_context.current_stream_info, UNDERFLOW_SILENCE_KEEPALIVE_MS))));
 
         // Playtime estimate is advanced by transfer_audio() when the silence is actually sent
         sync_context.release_chunk = false;  // Keep decoded audio for after the silence
 
         SS_LOGV(TAG,
-                "Hard sync: adding %" PRIu32 " frames of silence for %" PRId64 "us future error",
+                "Hard sync: filling %" PRIu32 " frames with silence for %" PRId64 "us future error",
                 silence_frames, raw_error);
     } else if (raw_error < -active_threshold) {
         // Chunk should have started playing already - drop only the late prefix from the front of
