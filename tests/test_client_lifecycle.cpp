@@ -4460,6 +4460,58 @@ TEST(ClientLifecycle, StreamEventsDrainedTogetherStartEachStreamOnItsOwnStart) {
     }
 }
 
+// A stream torn down right after a seek, while the sync task still waits for its start, does not
+// take the next stream with it: the sync task handles the end that arrives while it discards for the
+// seek before it starts the next stream, whose header that discard took and whose start is already
+// acknowledged. No public call holds the sync task inside the discard, so the test holds the ring's
+// mutex (InboundRing::ring_, SharedRingBuffer::mtx_), which the task needs to return the chunk it
+// discards; the chunk's released charge shows that it is there. Listing a header takes the same
+// mutex, so the next stream's is listed before the seek, where the waiting task does not look, and
+// the end and the acknowledgement are signalled to the task directly. A teardown recalls the
+// seek's marker, so none is listed. The last wait has no timeout: a next stream ended by the
+// earlier one's end never plays, and the suite watchdog names this test.
+TEST(ClientLifecycle, AStreamEndedDuringASeekBeforeItStartedLeavesTheNextOnePlaying) {
+    CountingPlayerListener listener;
+    TestNetworkProvider network;
+    SendspinClient client(make_config(0));
+    client.set_network_provider(&network);
+    client.add_player(make_pcm_player_config()).set_listener(&listener);
+    ASSERT_TRUE(client.start());
+    client.protocol_task_->stop();
+    PlayerRole::Impl& player = *client.player_->impl_;
+    SyncTask& sync = *player.sync_task;
+    InboundRing& ring = *sync.inbound().ring();
+    PlayerStreamParams params;
+    params.codec = SendspinCodecFormat::PCM;
+    params.sample_rate = 48000;
+    params.channels = 2;
+    params.bit_depth = 16;
+
+    player.handle_stream_start({params});
+    const uint16_t torn_down = player.stream_ordinal;
+    wait_until([&] { return sync.inbound().items().is_empty(); });
+    std::vector<uint8_t> chunk(17, 0);  // The 13 bytes ahead of the audio and one frame
+    chunk[0] = SENDSPIN_BINARY_PLAYER_AUDIO;
+    InboundMessage message = receive_into_ring(ring, chunk, 0);
+    ASSERT_TRUE(player.handle_binary(message, true));
+    ASSERT_GT(ring.quota(InboundHolder::PLAYER).outstanding(), 0U);
+    player.handle_stream_start({params});
+
+    {
+        std::lock_guard<std::mutex> hold(ring.ring_.mtx_);
+        sync.signal_stream_clear();
+        wait_until([&] { return ring.quota(InboundHolder::PLAYER).outstanding() == 0; });
+        sync.signal_stream_end(torn_down);
+        sync.signal_stream_start(player.stream_ordinal);
+    }
+
+    // One read of the flags: the task clears both on its way to idle.
+    wait_until([&] {
+        return (sync.event_flags_.get() & (TASK_RUNNING | COMMAND_STREAM_END)) == TASK_RUNNING;
+    });
+    client.stop();
+}
+
 // A codec header the sync task takes while the stream before it is still ACTIVE, the end of that
 // stream signalled and the next stream/start's header appended before the task's next take,
 // starts the next stream from IDLE instead of being decoded into the stream that ended. The test

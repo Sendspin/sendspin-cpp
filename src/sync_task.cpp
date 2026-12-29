@@ -949,6 +949,10 @@ bool SyncTask::wait_for_start_acknowledgement(SyncContext& sync_context) {
             if (sync_context.encoded_item == nullptr) {
                 return false;  // A stream/end landed first and ended the held header's stream
             }
+            // The discard may have taken the header of a later stream, listed behind an end that
+            // came after `flags` was read. That end has to be handled first, or it ends the later
+            // stream.
+            continue;
         }
         const uint16_t header_ordinal = inbound_item_header(sync_context.encoded_item)->serial;
         // Clear the wake before reading the ordinal (see signal_stream_start()). Whether one
