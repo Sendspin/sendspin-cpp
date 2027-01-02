@@ -168,6 +168,13 @@ static size_t frame_aligned_silence_bytes(const AudioStreamInfo& stream_info,
         stream_info.bytes_to_frames(stream_info.ms_to_bytes(duration_ms)));
 }
 
+/// @brief Whole frames that fit before a held chunk is due.
+static uint32_t gap_frames(const AudioStreamInfo& info, int64_t gap_us) {
+    return gap_us > 0 ? static_cast<uint32_t>(static_cast<uint64_t>(gap_us) *
+                                              info.get_sample_rate() / US_PER_SECOND)
+                      : 0;
+}
+
 /// @brief The format a sink write reports for PCM of `stream_info`: each sample at its container
 /// depth, the whole bytes it is stored in (PlayerRoleListener::on_audio_output())
 static AudioFormat audio_format_of(const AudioStreamInfo& stream_info) {
@@ -482,11 +489,7 @@ SyncTaskState SyncTask::handle_synchronize_audio(SyncContext& sync_context) {
         // gap
         sync_context.hard_syncing = true;
 
-        // Compute silence directly in frames from microseconds (avoids ms truncation)
-        uint32_t silence_frames = static_cast<uint32_t>(
-            (static_cast<uint64_t>(raw_error) *
-             static_cast<uint64_t>(sync_context.current_stream_info.get_sample_rate())) /
-            static_cast<uint64_t>(US_PER_SECOND));
+        const uint32_t silence_frames = gap_frames(sync_context.current_stream_info, raw_error);
         sync_context.silence_remaining =
             sync_context.current_stream_info.frames_to_bytes(silence_frames);
 
@@ -1118,6 +1121,17 @@ void SyncTask::process_playback_progress(SyncContext& sync_context) {
             sync_context.undisturbed_us = 0;
         }
         sync_context.new_audio_client_playtime = sync_context.sink_clock.playtime_us();
+
+        // The sink's latency can grow while it starts. Trim only the unwritten gap ahead of
+        // held audio, not priming silence. TRANSFER_AUDIO rechecks the chunk once the gap drains.
+        if (sync_context.aligning && sync_context.silence_remaining > 0 &&
+            sync_context.decode_buffer.available() > 0) {
+            const auto& info = sync_context.current_stream_info;
+            const int64_t gap_us =
+                sync_context.decoded_timestamp - sync_context.new_audio_client_playtime;
+            sync_context.silence_remaining = std::min(
+                sync_context.silence_remaining, info.frames_to_bytes(gap_frames(info, gap_us)));
+        }
     }
 }
 
