@@ -828,6 +828,9 @@ struct SourceRoleConfig {
     /// @deprecated Ignored: every source reports its signal (SourceRole::set_signal()). Removed
     /// in v0.12.0.
     [[deprecated("ignored; delete the assignment, removed in v0.12.0")]] bool line_sense{false};
+    /// @brief Allow SourceRole::set_metadata(): reserves its text block (about 3 KB, placed by
+    /// buffer_location) when the role is added
+    bool metadata{false};
     bool psram_stack{false};  ///< Allocate the source task stack in PSRAM (ESP-IDF only)
 };
 
