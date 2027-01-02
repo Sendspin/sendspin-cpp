@@ -2018,6 +2018,49 @@ TEST(PlayerChunkPieces, AChunkIsSyncedOnceHoweverManyPiecesItHas) {
     }
 }
 
+// The first latency reports can move the sink's endpoint while the opening chunk is waiting
+// behind silence. Only silence already accepted by the sink can make the chunk genuinely late.
+TEST(PlayerChunkPieces, AlignmentRevisitsUnwrittenSilenceWhenTheSinkReports) {
+    struct Row {
+        const char* name;
+        int64_t remaining_us;  // From the sink's new endpoint to the first sample's timestamp
+        size_t more_silence;   // Frames
+        size_t skipped;
+    };
+    const Row rows[] = {
+        {"Control: still early after latency grows", 450'000, 21'600, 0},
+        {"due now", 0, 0, 0},
+        {"already late by more than a piece", -37'484, 0, 1799},
+    };
+    const EncodedStream stream = pcm_chunk(3 * PIECE_FRAMES);
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        PieceFixture f(stream);
+        ASSERT_NO_FATAL_FAILURE(f.load(stream.chunk, 500'000));
+        f.context.aligning = true;
+        f.context.hard_syncing = true;
+        f.task.track_sent_audio(f.context, 2400 * PIECE_FRAME_BYTES);
+        f.task.notify_audio_played(2400, f.context.decoded_timestamp - 500'000);
+        f.task.process_playback_progress(f.context);
+        f.step();  // Judge the opening gap.
+        f.step();  // The sink takes the first block of silence.
+        const size_t sent = f.sink.written.size();
+        // The report leaves 1 ms in the queue; the next write plays after that, not at finish.
+        const auto frames = static_cast<uint32_t>(sent / PIECE_FRAME_BYTES);
+        ASSERT_GT(frames, 48U);
+        f.task.notify_audio_played(frames - 48,
+                                   f.context.decoded_timestamp - row.remaining_us - 1000);
+        f.task.process_playback_progress(f.context);
+        ASSERT_NO_FATAL_FAILURE(f.play());
+
+        std::vector<uint8_t> expected(sent + row.more_silence * PIECE_FRAME_BYTES, 0);
+        expected.insert(expected.end(), stream.pcm.begin() + row.skipped * PIECE_FRAME_BYTES,
+                        stream.pcm.end());
+        EXPECT_TRUE(f.sink.written == expected)
+            << f.sink.written.size() << " bytes written, expected " << expected.size();
+    }
+}
+
 // roles/player/v1.md "Correction quality": once 10 s have played with no disturbance, an error of
 // up to 14 ms is soft-synced, as a jump would be heard; before that, or past it, playback snaps.
 // Sets the context's undisturbed_us, as 10 s of audio do not fit the fixture's ring, and its
